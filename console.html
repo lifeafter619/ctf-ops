@@ -689,8 +689,8 @@ function buildCard(c) {
       <div class="dropzone">拖入或选择附件 · Ctrl+V 粘贴截图</div><div class="attrow"></div></div>
     <details class="adv"><summary>高级 · 模式 / 模型</summary>
       <div class="row3"><select name="mode"><option value="yolo">yolo 无人值守</option><option value="build">build 确认</option><option value="plan">plan 只读</option></select></div>
-      <div class="row3"><select name="mp"></select><input name="mm" list="mlist" placeholder="模型"><select name="mr"><option value="low">low</option><option value="high">high</option><option value="max">max</option></select></div>
-      <datalist id="mlist"></datalist>
+      <div class="row3"><select name="mp"></select><input name="mm" list="mlist-${c.id}" placeholder="模型"><select name="mr"><option value="low">low</option><option value="high">high</option><option value="max">max</option></select></div>
+      <datalist id="mlist-${c.id}"></datalist>
     </details>`;
   const disp = el('div', 'dispatchrow');
   disp.innerHTML = `<select class="vsel"></select><button class="btn acc" name="go">▶ 派发</button>`;
@@ -963,15 +963,29 @@ function fillModelControls(c, detail) {
 }
 
 /* ---- 终端 ---- */
+const TERM_CAP_CHARS = 256 * 1024; // 浏览器侧终端缓冲上限(与服务端环形缓冲同量级),防长会话内存无限增长
 function ensureTerm(c) {
   let t = terms.get(c.id);
   if (!t) { t = { items: [], follow: true, open: false, inited: false, caret: null }; terms.set(c.id, t); }
   return t;
 }
+const termItemSize = it => it.k === 'text' ? it.s.length : 16;
+function trimTerm(t) {
+  let total = 0; for (const it of t.items) total += termItemSize(it);
+  if (total <= TERM_CAP_CHARS) return;
+  let cut = 0;
+  while (t.items.length > 1 && total - termItemSize(t.items[0]) >= TERM_CAP_CHARS / 2) { total -= termItemSize(t.items[0]); t.items.shift(); cut++; }
+  const first = t.items[0];
+  const chopped = !!(first && first.k === 'text' && first.s.length > TERM_CAP_CHARS);
+  if (chopped) first.s = first.s.slice(-Math.floor(TERM_CAP_CHARS / 2));
+  if (t.r && cut <= t.r.i && !chopped) { t.r.i -= cut; return; } // 渲染位点仍有效:平移索引即可
+  t.r = { i: 0, c: 0, atStart: true }; t.inited = false;        // 位点被裁:下次渲染整体重建
+}
 function termAppend(c, delta) {
   const t = ensureTerm(c);
   const last = t.items[t.items.length - 1];
   if (last && last.k === 'text') last.s += delta; else t.items.push({ k: 'text', s: delta });
+  trimTerm(t);
   const card = els.get(c.id); if (!card) return;
   const box = card.querySelector('.term-body');
   if (t.open) renderTermInc(t, box);
@@ -1219,7 +1233,9 @@ function renderBoardTab(body) {
         const rq = el('button', 'x', f.required ? '必填✓' : '选填');
         const ph = el('input'); ph.value = f.placeholder || ''; ph.placeholder = '占位提示';
         const rm = el('button', 'x', '✕');
-        const commit = () => api('PUT', '/api/boards/' + b.id, { fields }).then(() => fetchStateSoon()).catch(e => toast(e.message, 'err'));
+        // 本地数组已被就地改动,失败时必须回拉服务端并重渲染,否则非法值残留到后续提交
+        const commit = () => api('PUT', '/api/boards/' + b.id, { fields }).then(() => fetchStateSoon())
+          .catch(e => { toast(e.message, 'err'); fetchState().then(() => renderDrawer('board')).catch(() => {}); });
         rq.onclick = () => { fields[i].required = !fields[i].required; commit(); renderFields(fields); };
         k.onchange = () => { fields[i].key = k.value.trim(); commit(); };
         lb.onchange = () => { fields[i].label = lb.value; commit(); };

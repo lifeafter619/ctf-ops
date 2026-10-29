@@ -74,6 +74,20 @@ async (page) => {
     return [...els.get(c.id).querySelectorAll('.term-body .ln')].map(e => e.textContent).join('\n');
   });
   check(terminal === 'alphabeta\nsecond line', 'terminal must append every chunk to the correct line');
+  const bounded = await page.evaluate(() => {
+    const c = ST.challenges[1], t = ensureTerm(c); c.logTail = ''; t.items = []; t.inited = false; t.open = false;
+    toggleTerm(c);
+    termAppend(c, 'x'.repeat(150000) + '\n');
+    termAppend(c, 'y'.repeat(150000) + '\n');
+    termAppend(c, 'z'.repeat(150000) + '\n');
+    termAppend(c, 'tail line\n');
+    const total = t.items.reduce((n, i) => n + (i.s ? i.s.length : 0), 0);
+    const body = els.get(c.id).querySelector('.term-body');
+    const kept = body.textContent.includes('tail line');
+    termAppend(c, ' after\n');
+    return { total, kept, resumed: body.textContent.includes('after') };
+  });
+  check(bounded.total <= 300000 && bounded.kept && bounded.resumed, 'terminal buffer must stay bounded and keep appending after trimming');
   const highlighted = await page.evaluate(() => {
     const line = makeLn('flag{<img src=x onerror=alert(1)>}');
     return line.textContent === 'flag{<img src=x onerror=alert(1)>}' && line.querySelectorAll('img').length === 0 && line.querySelectorAll('mark').length === 1;

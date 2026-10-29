@@ -763,7 +763,9 @@ async function reconcile() {
   for (const c of store.challenges) {
     if (c.status === 'running' && !c.sessionId && !starting.has(c.id)) setStatus(c, 'draft', 'dispatch-failed', '启动时会话初始化未完成，请重新派发');
   }
-  const jobs = store.challenges.filter(c => c.status !== 'draft' && c.status !== 'queued' && c.sessionId);
+  // 设计§5.4:只对账 running/idle。solved/failed/interrupted 是终态,重启后死会话不应把它们改写
+  // (重启必杀孤儿 app-server,全会话皆死,若纳入对账会把已解出的题回退成「已中断」)
+  const jobs = store.challenges.filter(c => (c.status === 'running' || c.status === 'idle') && c.sessionId);
   // 队列恢复
   for (const c of store.challenges) if (c.status === 'queued' && !queue.includes(c.id)) { queue.push(c.id); sseSend({ type: 'status', challengeId: c.id, data: 'queued' }); }
   for (const c of jobs) {

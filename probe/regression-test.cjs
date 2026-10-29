@@ -162,6 +162,18 @@ test('startup recovery frees a legacy running task without a session', async t =
   assert.equal(c.status, 'draft');
 });
 
+test('reconciliation keeps terminal statuses when sessions are dead', async t => {
+  const app = harness(t);
+  app.zc.subscribe = async () => { throw new Error('no such session'); };
+  const solved = app.add('won-then-restart'); solved.sessionId = 'sess_won'; solved.status = 'solved'; solved.flag = 'flag{won}';
+  const running = app.add('lost-mid-turn'); running.sessionId = 'sess_lost'; running.status = 'running';
+  await app.reconcile();
+  assert.equal(solved.status, 'solved');
+  assert.equal(solved.flag, 'flag{won}');
+  assert.ok(!solved.timeline.some(e => e.event === 'reconcile-dead'));
+  assert.equal(running.status, 'interrupted');
+});
+
 test('duplicate dispatch is rejected during model precheck', async t => {
   const app = harness(t);
   const gate = deferred();
