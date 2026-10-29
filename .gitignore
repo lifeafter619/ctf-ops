@@ -5,3 +5,4 @@ probe/capture-*.jsonl
 *.sqlite*
 output/
 .playwright-mcp/
+.zcode-share/

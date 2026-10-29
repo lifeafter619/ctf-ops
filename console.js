@@ -164,17 +164,48 @@ const challengeById = id => store.challenges.find(c => c.id === id);
 // ---------------------------------------------------------------------------
 function sanitizeTitle(t) {
   let s = String(t || '').replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').trim();
-  s = s.replace(/^[. ]+|[. ]+$/g, '').slice(0, 80).trim();
+  s = s.replace(/^[. ]+|[. ]+$/g, '').slice(0, 80).trim().toWellFormed();
   if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(s)) s = '_' + s;
   return s || 'untitled';
 }
 function sanitizeFileName(n) {
   let s = path.basename(String(n || 'file')).replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').trim();
-  s = s.replace(/^[. ]+|[. ]+$/g, '').slice(0, 120).replace(/[. ]+$/g, '');
+  s = s.replace(/^[. ]+|[. ]+$/g, '').slice(0, 120).replace(/[. ]+$/g, '').toWellFormed();
   return s || 'file';
 }
 const challengeDir = c => path.join(TASKS_DIR, c.dir);
 const sessionLogPath = c => path.join(challengeDir(c), 'session.log');
+
+function checkedTaskFile(c, file) {
+  try {
+    const tasks = fs.realpathSync(TASKS_DIR), dir = fs.realpathSync(challengeDir(c)), disk = fs.realpathSync(file);
+    for (const [parent, child] of [[tasks, dir], [dir, disk]]) {
+      const relative = path.relative(parent, child);
+      if (relative === '..' || relative.startsWith('..' + path.sep) || path.isAbsolute(relative)) throw httpError(403, '文件不在题目目录内');
+    }
+    if (!fs.statSync(disk).isFile()) throw httpError(404, '文件不存在');
+    return disk;
+  } catch (e) {
+    if (e.code === 'ENOENT') throw httpError(404, '文件不存在');
+    throw e;
+  }
+}
+
+function diskLogTail(c) {
+  let fd;
+  try {
+    fd = fs.openSync(checkedTaskFile(c, sessionLogPath(c)), 'r');
+    const size = fs.fstatSync(fd).size, offset = Math.max(0, size - 32768);
+    const bytes = Buffer.alloc(Math.min(size, 32768));
+    const read = fs.readSync(fd, bytes, 0, bytes.length, offset);
+    let start = 0;
+    if (offset) while (start < read && (bytes[start] & 0xc0) === 0x80) start++;
+    return bytes.subarray(start, read).toString('utf8').slice(-8000).replace(/^[\uDC00-\uDFFF]/, '');
+  } catch (e) {
+    if (e.status === 404) return '';
+    throw e;
+  } finally { if (fd !== undefined) fs.closeSync(fd); }
+}
 
 function mirrorMeta(c) {
   try {
@@ -441,6 +472,8 @@ function trackSession(sessionId, challenge) {
   if (!s) {
     s = { challengeId: challenge.id, rb: new RingBuf(store.config.ringBufferKB * 1024),
       flagwin: makeFlagWindow(store.config.flagRegex), turnOpen: false, seenEventAt: now() };
+    try { s.rb.push(diskLogTail(challenge)); }
+    catch (e) { s.logError = '日志读取失败: ' + e.message; console.error('[log]', challenge.id, s.logError); }
     sessions.set(sessionId, s);
   }
   return s;
@@ -789,6 +822,16 @@ function json(res, code, obj) {
   res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
   res.end(b);
 }
+async function downloadTaskFile(req, res, c, file, name, type) {
+  const disk = checkedTaskFile(c, file);
+  const filename = encodeURIComponent(String(name).toWellFormed()).replace(/['()*]/g, c => '%' + c.charCodeAt(0).toString(16).toUpperCase());
+  const stream = fs.createReadStream(disk);
+  await new Promise((resolve, reject) => { stream.once('open', resolve); stream.once('error', reject); });
+  res.writeHead(200, { 'Content-Type': type, 'Content-Disposition': "attachment; filename*=UTF-8''" + filename,
+    'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
+  if (req.method === 'HEAD') { stream.destroy(); res.end(); return; }
+  await pipeline(stream, res);
+}
 const httpError = (status, message, extra) => Object.assign(new Error(message), { status, ...(extra || {}) });
 
 function readBody(req, limit = 2 * 1024 * 1024) {
@@ -862,7 +905,13 @@ route('GET', /^\/api\/state$/, async (req, res) => {
   const challenges = store.challenges.map(c => {
     const o = { ...c, _reconciledAt: undefined, turnActive: turnActive(c) };
     const s = c.sessionId && sessions.get(c.sessionId);
-    if (s) o.logTail = s.rb.tail(8000);
+    if (s?.logError) {
+      try { const recovered = diskLogTail(c); if (!s.rb.tail(1)) s.rb.push(recovered); s.logError = null; }
+      catch (e) { s.logError = '日志读取失败: ' + e.message; }
+    }
+    try { o.logTail = s ? s.rb.tail(8000) : diskLogTail(c); }
+    catch (e) { o.logTail = ''; o.logError = '日志读取失败: ' + e.message; }
+    if (s?.logError) o.logError = s.logError;
     const qi = queue.indexOf(c.id);
     if (qi >= 0) o.queuePos = qi + 1;
     return o;
@@ -910,9 +959,13 @@ route('POST', /^\/api\/challenges$/, async (req, res) => {
 route('PUT', /^\/api\/challenges\/(c_[0-9a-f]+)$/, async (req, res, m) => {
   const c = challengeById(m[1]); if (!c) throw httpError(404, '题目不存在');
   const body = await readJsonBody(req);
-  const board = boardById(c.boardId);
+  const board = boardById(body.boardId ?? c.boardId);
+  if (!board) throw httpError(400, '板块不存在');
+  const moving = board.id !== c.boardId;
+  if (moving && (turnActive(c) || c.status === 'queued' || uploads.has(c.id))) throw httpError(409, '回合、排队或上传进行中，请结束后转移');
   if (dispatches.has(c.id)) throw httpError(409, '派发初始化中，请稍后修改题目');
-  const extra = body.extra !== undefined ? validateExtra(board, body.extra) : c.extra;
+  const extra = moving ? { ...c.extra, ...validateExtra(board, { ...c.extra, ...(body.extra || {}) }) }
+    : body.extra !== undefined ? { ...c.extra, ...validateExtra(board, body.extra) } : c.extra;
   if (body.mode !== undefined && !['yolo', 'build', 'plan'].includes(body.mode)) throw httpError(400, 'mode 非法');
   if (body.model != null && (typeof body.model !== 'object' || typeof body.model.providerId !== 'string' || !body.model.providerId.trim() || typeof body.model.modelId !== 'string' || !body.model.modelId.trim()))
     throw httpError(400, 'model 需 providerId/modelId');
@@ -934,13 +987,24 @@ route('PUT', /^\/api\/challenges\/(c_[0-9a-f]+)$/, async (req, res, m) => {
   if (body.desc !== undefined) c.desc = String(body.desc);
   if (body.url !== undefined) c.url = String(body.url);
   c.extra = extra;
+  if (moving) { c.boardId = board.id; c.variantId = null; addTimeline(c, 'moved', board.name); }
   if (body.mode !== undefined) c.mode = body.mode;
   if (body.model !== undefined) c.model = body.model || null;
-  if (body.variantId !== undefined) c.variantId = body.variantId || null;
+  if (body.variantId !== undefined && !moving) c.variantId = body.variantId || null;
   indexer.updateTask(c);
   mirrorMeta(c); saveChallenges();
   sseSend({ type: 'refresh' });
   json(res, 200, { ok: true, challenge: c });
+});
+
+route('GET', /^\/api\/challenges\/(c_[0-9a-f]+)\/log$/, async (req, res, m) => {
+  const c = challengeById(m[1]); if (!c) throw httpError(404, '题目不存在');
+  await downloadTaskFile(req, res, c, sessionLogPath(c), c.title + '-session.log', 'text/plain; charset=utf-8');
+});
+route('GET', /^\/api\/challenges\/(c_[0-9a-f]+)\/attachments\/(\d+)$/, async (req, res, m) => {
+  const c = challengeById(m[1]); if (!c) throw httpError(404, '题目不存在');
+  const a = c.attachments[Number(m[2])]; if (!a) throw httpError(404, '附件不存在');
+  await downloadTaskFile(req, res, c, path.resolve(ROOT, a.diskPath), a.origName, 'application/octet-stream');
 });
 
 route('DELETE', /^\/api\/challenges\/(c_[0-9a-f]+)$/, async (req, res, m) => {
@@ -1055,6 +1119,8 @@ route('POST', /^\/api\/boards$/, async (req, res) => {
 route('PUT', /^\/api\/boards\/([a-z0-9_]+)$/, async (req, res, m) => {
   const b = boardById(m[1]); if (!b) throw httpError(404, '板块不存在');
   const body = await readJsonBody(req);
+  if (body.order !== undefined && (!Number.isInteger(Number(body.order)) || Number(body.order) < 1 || Number(body.order) > store.boards.length))
+    throw httpError(400, 'order 非法(1 到板块数量)');
   if (body.name !== undefined) { const n = String(body.name).trim(); if (!n) throw httpError(400, '名不能为空'); b.name = n; }
   if (Array.isArray(body.fields)) {
     for (const f of body.fields) {

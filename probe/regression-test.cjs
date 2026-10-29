@@ -57,10 +57,12 @@ async function api(app, method, pathname, body, token = app.store.config.token) 
   const port = app.server.address().port;
   return new Promise((resolve, reject) => {
     const req = http.request({ host: '127.0.0.1', port, method, path: pathname, headers: { Authorization: 'Bearer ' + token } }, res => {
-      let text = '';
-      res.setEncoding('utf8');
-      res.on('data', data => { text += data; });
-      res.on('end', () => resolve({ status: res.statusCode, body: text ? JSON.parse(text) : null }));
+      const chunks = [];
+      res.on('data', data => chunks.push(data));
+      res.on('end', () => {
+        const bytes = Buffer.concat(chunks), text = bytes.toString('utf8');
+        resolve({ status: res.statusCode, headers: res.headers, bytes, body: res.headers['content-type']?.includes('application/json') && text ? JSON.parse(text) : text });
+      });
       if (res.headers['content-type']?.startsWith('text/event-stream')) { resolve({ status: res.statusCode }); req.destroy(); }
     });
     req.on('error', reject);
@@ -365,4 +367,152 @@ test('index mutations preserve native rows and update only exact sess_ IDs', t =
     app.indexer.deleteTask(c);
     assert.equal(db.prepare('SELECT count(*) AS count FROM tasks').get().count, 2);
   } finally { db.close(); }
+});
+
+test('moving a task preserves files, fields and its previous session', async t => {
+  const app = harness(t), c = app.add('transfer');
+  c.extra = { target: 'local target', clue: 'keep me' }; c.sessionId = 'sess_previous'; c.flag = 'flag{keep}'; c.status = 'idle'; c.variantId = 'local-only';
+  await api(app, 'PUT', '/api/challenges/' + c.id + '/attachments?name=source.zip', 'source');
+  const before = { id: c.id, dir: c.dir, sessionId: c.sessionId, flag: c.flag, diskPath: c.attachments[0].diskPath };
+  const r = await api(app, 'PUT', '/api/challenges/' + c.id, { boardId: 'misc' });
+  assert.equal(r.status, 200); assert.equal(c.boardId, 'misc'); assert.equal(c.variantId, null);
+  for (const key of ['id', 'dir', 'sessionId', 'flag']) assert.equal(c[key], before[key]);
+  assert.equal(c.extra.clue, 'keep me'); assert.equal(c.extra.target, 'local target');
+  assert.equal(c.attachments[0].diskPath, before.diskPath);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(app.root, 'tasks', c.dir, 'meta.json'), 'utf8')).board, 'Misc');
+  assert.equal((await api(app, 'DELETE', '/api/boards/web')).status, 200);
+});
+
+test('editing destination fields preserves values from the original board', async t => {
+  const app = harness(t), c = app.add('round-trip-transfer');
+  c.extra = { target: 'original target', clue: 'original clue' };
+  app.store.boards.find(b => b.id === 'misc').fields = [{ key: 'note', label: 'Note' }];
+  assert.equal((await api(app, 'PUT', '/api/challenges/' + c.id, { boardId: 'misc' })).status, 200);
+  assert.equal((await api(app, 'PUT', '/api/challenges/' + c.id, { extra: { note: 'new note' } })).status, 200);
+  assert.equal((await api(app, 'PUT', '/api/challenges/' + c.id, { boardId: 'web' })).status, 200);
+  assert.equal(c.extra.target, 'original target'); assert.equal(c.extra.clue, 'original clue');
+  assert.equal(c.extra.note, 'new note');
+});
+
+test('invalid task transfers validate before changing any task fields', async t => {
+  const app = harness(t), c = app.add('invalid-transfer');
+  app.store.boards.find(b => b.id === 'misc').fields.push({ key: 'required', label: 'Required', required: true });
+  for (const body of [{ boardId: 'missing', title: 'changed' }, { boardId: 'misc', title: 'changed' }]) {
+    assert.equal((await api(app, 'PUT', '/api/challenges/' + c.id, body)).status, 400);
+    assert.equal(c.boardId, 'web'); assert.equal(c.title, 'invalid-transfer');
+  }
+  assert.equal((await api(app, 'PUT', '/api/challenges/' + c.id, { boardId: 'misc', extra: { required: 'set' } })).status, 200);
+});
+
+test('active and queued tasks cannot move to another board', async t => {
+  const app = harness(t), c = app.add('active-transfer');
+  for (const status of ['running', 'queued']) {
+    c.status = status;
+    assert.equal((await api(app, 'PUT', '/api/challenges/' + c.id, { boardId: 'misc' })).status, 409);
+    assert.equal(c.boardId, 'web');
+  }
+});
+
+test('board ordering validates first and persists a valid order', async t => {
+  const app = harness(t);
+  for (const order of [0, 7, 1.5, 'invalid']) {
+    const r = await api(app, 'PUT', '/api/boards/web', { name: 'changed', order });
+    assert.equal(r.status, 400); assert.equal(app.store.boards[0].name, 'Web');
+  }
+  assert.equal((await api(app, 'PUT', '/api/boards/misc', { order: 1 })).status, 200);
+  assert.equal(app.store.boards[0].id, 'misc');
+  assert.equal(app.store.boards[1].id, 'web');
+});
+
+test('state restores a bounded UTF-8 log tail before and after reconciliation', async t => {
+  const app = harness(t), c = app.add('restored-log');
+  const log = 'start\n' + '中文🙂'.repeat(12000) + '\nFLAG: flag{restored}\n';
+  fs.writeFileSync(path.join(app.root, 'tasks', c.dir, 'session.log'), log);
+  c.sessionId = 'sess_restored'; c.status = 'idle';
+  for (let i = 0; i < 2; i++) {
+    const r = await api(app, 'GET', '/api/state');
+    const tail = r.body.challenges.find(task => task.id === c.id).logTail;
+    assert.equal(tail, log.slice(-8000)); assert.ok(!tail.includes('\ufffd'));
+    await app.reconcile();
+    assert.equal(c.status, 'idle'); assert.equal(c.flag, null);
+    assert.equal(fs.readFileSync(path.join(app.root, 'tasks', c.dir, 'session.log'), 'utf8'), log);
+  }
+});
+
+test('authenticated downloads return exact log and binary attachment bytes', async t => {
+  const app = harness(t), c = app.add('download');
+  const log = 'Log 中文\nFLAG: flag{download}\n';
+  fs.writeFileSync(path.join(app.root, 'tasks', c.dir, 'session.log'), log);
+  const binary = Buffer.from([0, 255, 195, 0, 10]);
+  await api(app, 'PUT', '/api/challenges/' + c.id + '/attachments?name=' + encodeURIComponent('附件.zip'), binary);
+  for (const [pathname, content, filename] of [
+    ['/api/challenges/' + c.id + '/log', Buffer.from(log), 'download-session.log'],
+    ['/api/challenges/' + c.id + '/attachments/0', binary, '附件.zip'],
+  ]) {
+    assert.equal((await api(app, 'GET', pathname, undefined, 'invalid')).status, 401);
+    const r = await api(app, 'GET', pathname);
+    assert.equal(r.status, 200); assert.deepEqual(r.bytes, content);
+    assert.ok(r.headers['content-disposition'].includes(encodeURIComponent(filename)));
+    assert.equal(r.headers['x-content-type-options'], 'nosniff');
+    assert.equal((await api(app, 'HEAD', pathname)).status, 200);
+  }
+});
+
+test('long Unicode attachment names remain downloadable after truncation', async t => {
+  const app = harness(t), c = app.add('unicode-download');
+  const name = 'a' + '🙂'.repeat(60) + '.txt';
+  assert.equal((await api(app, 'PUT', '/api/challenges/' + c.id + '/attachments?name=' + encodeURIComponent(name), 'content')).status, 200);
+  assert.ok(c.attachments[0].origName.isWellFormed());
+  const r = await api(app, 'GET', '/api/challenges/' + c.id + '/attachments/0');
+  assert.equal(r.status, 200); assert.equal(r.body, 'content');
+});
+
+test('downloads reject missing files and attachment paths outside a task', async t => {
+  const app = harness(t), c = app.add('download-boundary');
+  assert.equal((await api(app, 'GET', '/api/challenges/' + c.id + '/log')).status, 404);
+  assert.equal((await api(app, 'GET', '/api/challenges/' + c.id + '/attachments/0')).status, 404);
+  fs.writeFileSync(path.join(app.root, 'private.txt'), 'private');
+  c.attachments.push({ origName: 'private.txt', diskPath: 'private.txt' });
+  assert.equal((await api(app, 'GET', '/api/challenges/' + c.id + '/attachments/0')).status, 403);
+});
+
+test('downloads reject Windows junctions leading outside the task directory', async t => {
+  const app = harness(t), c = app.add('junction-download');
+  const outside = path.join(app.root, 'outside'); fs.mkdirSync(outside);
+  fs.writeFileSync(path.join(outside, 'private.bin'), 'private');
+  const junction = path.join(app.root, 'tasks', c.dir, 'linked');
+  fs.symlinkSync(outside, junction, 'junction');
+  c.attachments.push({ origName: 'private.bin', diskPath: `tasks/${c.dir}/linked/private.bin` });
+  assert.equal((await api(app, 'GET', '/api/challenges/' + c.id + '/attachments/0')).status, 403);
+});
+
+test('one unsafe log path cannot prevent other tasks from loading', async t => {
+  const app = harness(t), c = app.add('unsafe-log'), good = app.add('safe-log');
+  fs.writeFileSync(path.join(app.root, 'tasks', good.dir, 'session.log'), 'safe output');
+  const outside = path.join(app.root, 'outside'); fs.mkdirSync(outside);
+  fs.writeFileSync(path.join(outside, 'session.log'), 'private'); c.dir = '../outside';
+  const r = await api(app, 'GET', '/api/state');
+  assert.equal(r.status, 200);
+  assert.equal(r.body.challenges.find(task => task.id === good.id).logTail, 'safe output');
+  assert.equal(r.body.challenges.find(task => task.id === c.id).logTail, '');
+  assert.ok(r.body.challenges.find(task => task.id === c.id).logError);
+  assert.equal((await api(app, 'GET', '/api/challenges/' + c.id + '/log')).status, 403);
+});
+
+test('one unsafe log cannot block session reconciliation or queue recovery', async t => {
+  const app = harness(t), bad = app.add('unsafe-recovery'), good = app.add('safe-recovery'), queued = app.add('queued-recovery');
+  const outside = path.join(app.root, 'outside'); fs.mkdirSync(outside);
+  fs.writeFileSync(path.join(outside, 'session.log'), 'private');
+  bad.dir = '../outside'; bad.sessionId = 'sess_bad'; bad.status = 'idle';
+  good.sessionId = 'sess_good'; good.status = 'idle'; queued.status = 'queued';
+  await assert.doesNotReject(app.reconcile());
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(app.sessions.has(good.sessionId)); assert.equal(queued.status, 'running');
+  const r = await api(app, 'GET', '/api/state');
+  assert.ok(r.body.challenges.find(c => c.id === bad.id).logError);
+  assert.equal(app.sessions.get(bad.sessionId).rb.tail(8000), '');
+  bad.dir = 'unsafe-recovery';
+  fs.writeFileSync(path.join(app.root, 'tasks', bad.dir, 'session.log'), 'repaired output');
+  const recovered = (await api(app, 'GET', '/api/state')).body.challenges.find(c => c.id === bad.id);
+  assert.ok(!recovered.logError); assert.equal(recovered.logTail, 'repaired output');
 });

@@ -38,6 +38,7 @@
   color-scheme:light;
 }
 *{box-sizing:border-box;margin:0;padding:0}
+[hidden]{display:none!important}
 html,body{height:100%}
 body{background:var(--bg0);color:var(--tx);font:14px/1.5 var(--sans);overflow:hidden;display:flex;flex-direction:column;height:100dvh}
 ::selection{background:rgba(232,163,61,.35)}
@@ -67,6 +68,11 @@ textarea{resize:vertical;min-height:44px}
 .tbtn{border:1px solid var(--line2);border-radius:5px;padding:7px 11px;min-height:36px;color:var(--dim);font-size:13px;white-space:nowrap}
 .tbtn:hover{color:var(--tx);border-color:var(--line2)}
 .tbtn.on{color:var(--acc);border-color:var(--acc)}
+#task-tools{display:flex;align-items:center;flex-wrap:wrap;gap:8px;padding:10px 20px;border-bottom:1px solid var(--line);background:var(--bg1);flex:none}
+#task-search{flex:1;min-width:180px;max-width:480px}
+#task-status{width:140px}
+#filter-count{font-size:12px;color:var(--dim);margin-left:auto;white-space:nowrap}
+#filter-empty{padding:16px 20px;color:var(--dim);border-bottom:1px solid var(--line)}
 
 /* ---------- 板块区 ---------- */
 #boards{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,340px),1fr));grid-auto-rows:max-content;gap:16px;padding:20px;overflow:auto;align-items:start;align-content:start;flex:1;min-height:0}
@@ -134,6 +140,7 @@ textarea{resize:vertical;min-height:44px}
 .attrow{display:flex;flex-wrap:wrap;gap:5px}
 .att{display:inline-flex;align-items:center;gap:5px;background:var(--bg3);border:1px solid var(--line);border-radius:4px;padding:2px 7px;font-size:11px;font-family:var(--mono);color:var(--dim);max-width:100%}
 .att b{font-weight:400;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.att a{color:var(--dim);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .att .x{color:var(--faint)} .att .x:hover{color:var(--c-failed)}
 .att.up{border-color:var(--acc);color:var(--acc)}
 .dropzone{border:1px dashed var(--line2);border-radius:5px;color:var(--faint);font-size:11px;text-align:center;padding:7px;cursor:pointer}
@@ -163,6 +170,7 @@ details.adv summary:hover{color:var(--dim)}
 .term-h{display:flex;align-items:center;gap:8px;padding:8px 10px;min-height:36px;font-size:12px;color:var(--dim);cursor:pointer;user-select:none}
 .term-h:hover{color:var(--dim)}
 .term-h .live{margin-left:auto;font-family:var(--mono);font-size:12px;color:var(--faint);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:60%}
+.term-h a{color:var(--dim);font-size:12px;white-space:nowrap;padding:4px;flex:none}
 .term-body{display:none;max-height:250px;overflow-y:auto;padding:7px 9px;font-family:var(--mono);font-size:12px;line-height:1.55;white-space:pre-wrap;word-break:break-all}
 .term.open .term-body{display:block}
 .term.open{max-height:290px}
@@ -230,6 +238,8 @@ details.tline summary:hover{color:var(--dim)}
   #stats{gap:10px;font-size:12px}
   .top-actions{width:100%;margin-left:0;justify-content:flex-end}
   #boards{padding:12px;gap:12px}
+  #task-tools{padding:10px 12px}
+  #task-search{max-width:none;flex-basis:100%}
   .col-b{max-height:none}
   .col-h{min-height:44px}
   input,textarea,select{font-size:16px}
@@ -260,6 +270,18 @@ details.tline summary:hover{color:var(--dim)}
   <button class="tbtn" id="btn-set">⚙ 设置</button>
   </div>
 </header>
+
+<div id="task-tools" role="search" aria-label="查找题目">
+  <input id="task-search" type="search" aria-label="搜索题目" placeholder="搜索题名、描述、地址、附件或 flag · Ctrl+K">
+  <select id="task-status" aria-label="筛选题目状态">
+    <option value="">全部状态</option><option value="draft">草稿</option><option value="queued">排队中</option>
+    <option value="running">运行中</option><option value="idle">待续喂</option><option value="solved">已解出</option>
+    <option value="failed">已停止</option><option value="interrupted">已中断</option>
+  </select>
+  <button class="tbtn" id="filter-clear">清除筛选</button>
+  <span id="filter-count" aria-live="polite"></span>
+</div>
+<div id="filter-empty" hidden>没有匹配的题目，可更换关键词或清除筛选。</div>
 
 <main id="boards"></main>
 
@@ -346,8 +368,8 @@ function connectSSE() {
 function handleSSE(m) {
   const c = ST && ST.challenges.find(x => x.id === m.challengeId);
   if (m.type === 'delta' && c) termAppend(c, m.data);
-  else if (m.type === 'status' && c) { c.status = m.data; c.turnActive = m.active ?? m.data === 'running'; if (m.data !== 'queued') delete c.queuePos; refreshCardShell(c); updateStats(); fetchStateSoon(); }
-  else if (m.type === 'flag' && c) { c.flag = m.data; c.status = 'solved'; refreshCardShell(c); updateStats(); if (soundOn) beep(); toast('🎯 ' + c.title + ' 拿到 flag: ' + m.data, 'ok'); }
+  else if (m.type === 'status' && c) { c.status = m.data; c.turnActive = m.active ?? m.data === 'running'; if (m.data !== 'queued') delete c.queuePos; refreshCardShell(c); updateStats(); applyTaskFilters(); fetchStateSoon(); }
+  else if (m.type === 'flag' && c) { c.flag = m.data; c.status = 'solved'; refreshCardShell(c); updateStats(); applyTaskFilters(); if (soundOn) beep(); toast('🎯 ' + c.title + ' 拿到 flag: ' + m.data, 'ok'); }
   else if (m.type === 'suspect' && c) { termMark(c, 'sus', m.data); toast('⚑ 疑似 flag [' + c.title + ']: ' + m.data); }
   else if (m.type === 'error' && c) toast(m.data, 'err');
   else if (m.type === 'refresh') fetchStateSoon();
@@ -362,7 +384,7 @@ async function fetchState() {
   next.boards = next.boards.map(b => Object.assign(oldBoards.get(b.id) || {}, b));
   next.challenges = next.challenges.map(c => {
     const old = oldChallenges.get(c.id);
-    if (old) delete old.queuePos;
+    if (old) { delete old.queuePos; delete old.logError; }
     return Object.assign(old || {}, c);
   });
   ST = next;
@@ -371,7 +393,10 @@ async function fetchState() {
   syncBoards(); updateStats();
   for (const c of ST.challenges) {
     const t = terms.get(c.id);
-    if (t && !t.inited && !t.items.length && c.logTail) t.items = [{ k: 'text', s: c.logTail }];
+    if (t && !t.items.length && c.logTail) {
+      t.items = [{ k: 'text', s: c.logTail }]; t.inited = false;
+      if (t.open && els.has(c.id)) renderTermInc(t, els.get(c.id).querySelector('.term-body'));
+    }
     if (els.has(c.id)) refreshCardShell(c);
   }
   syncCards();
@@ -382,6 +407,38 @@ function updateStats() {
   $('#st-run').textContent = ST.challenges.filter(c => c.turnActive || c.status === 'running' || c.status === 'queued').length;
   $('#st-solved').textContent = ST.challenges.filter(c => c.status === 'solved').length;
 }
+
+function applyTaskFilters() {
+  if (!ST) return;
+  const query = $('#task-search').value.trim().toLowerCase(), status = $('#task-status').value;
+  const filtering = !!(query || status);
+  let shown = 0;
+  for (const c of ST.challenges) {
+    const card = els.get(c.id); if (!card) continue;
+    const content = [c.title, c.desc, c.url, c.flag, ...Object.values(c.extra || {}), ...(c.attachments || []).map(a => a.origName)].join('\n').toLowerCase();
+    const matches = content.includes(query) && (!status || (status === 'running' ? c.turnActive || c.status === 'running' : c.status === status));
+    card.hidden = !matches;
+    if (matches && ST.boards.some(b => b.id === c.boardId && b.visible !== false)) shown++;
+  }
+  for (const b of ST.boards) {
+    const col = $(`.col[data-bid="${b.id}"]`); if (!col) continue;
+    const total = ST.challenges.filter(c => c.boardId === b.id).length;
+    const matches = [...col.querySelectorAll('.card')].filter(c => !c.hidden).length;
+    col.querySelector('.ct').textContent = filtering ? matches + '/' + total : total;
+    col.querySelectorAll('.qcard,.newform,.addbtn').forEach(e => e.hidden = filtering);
+    col.querySelector('.col-empty').textContent = filtering ? '没有匹配的题目' : '暂无题目';
+    col.querySelector('.col-empty').style.display = matches || (!filtering && Number(b.slots)) ? 'none' : '';
+  }
+  $('#filter-count').textContent = '显示 ' + shown + ' / ' + ST.challenges.length;
+  $('#filter-empty').hidden = !filtering || shown > 0;
+  $('#filter-clear').disabled = !filtering;
+}
+$('#task-search').oninput = $('#task-status').onchange = applyTaskFilters;
+$('#filter-clear').onclick = () => { $('#task-search').value = ''; $('#task-status').value = ''; applyTaskFilters(); };
+document.addEventListener('keydown', e => {
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); $('#task-search').focus(); }
+  if (e.key === 'Escape' && document.activeElement === $('#task-search')) $('#filter-clear').click();
+});
 
 /* ---- 板块列 ---- */
 function syncBoards() {
@@ -577,16 +634,19 @@ function parseBulk(text) {
 function syncCards() {
   const ids = new Set(ST.challenges.map(c => c.id));
   for (const [cid, card] of els) if (!ids.has(cid)) { card.remove(); els.delete(cid); terms.delete(cid); }
+  for (const c of ST.challenges) {
+    const card = els.get(c.id);
+    if (card && !$(`.col[data-bid="${c.boardId}"]`)) card.remove();
+  }
   for (const b of ST.boards) {
     const body = $(`.col[data-bid="${b.id}"] .col-b`); if (!body) continue;
     const list = ST.challenges.filter(c => c.boardId === b.id);
     const col = body.parentElement;
     col.querySelector('.col-h .ct').textContent = list.length;
-    const have = new Set();
     for (const c of list) {
-      have.add(c.id);
       let card = els.get(c.id);
       if (!card) { card = buildCard(c); els.set(c.id, card); }
+      card.dataset.bid = c.boardId;
       if (card.parentElement !== body) body.insertBefore(card, body.querySelector('.addbtn'));
     }
     // 仅在顺序错乱时重排(搬移节点会打断输入焦点)
@@ -595,9 +655,9 @@ function syncCards() {
     let ordered = existing.length === nodes.length;
     if (ordered) for (let i = 0; i < existing.length; i++) if (existing[i] !== nodes[i]) { ordered = false; break; }
     if (!ordered) nodes.forEach(n => body.insertBefore(n, body.querySelector('.addbtn')));
-    for (const [cid, n] of els) if (!have.has(cid) && n.dataset.bid === b.id) { n.remove(); els.delete(cid); terms.delete(cid); }
   }
   for (const c of ST.challenges) refreshCardShell(c);
+  applyTaskFilters();
 }
 
 function buildCard(c) {
@@ -621,6 +681,7 @@ function buildCard(c) {
   const body = el('div', 'card-b');
   const detail = el('div', 'detail'); detail.style.display = 'none';
   detail.innerHTML = `
+    <div class="fld"><label>所属板块</label><select name="board" aria-label="转移题目板块"></select></div>
     <div class="fld"><label>描述</label><textarea name="desc" rows="2"></textarea></div>
     <div class="fld"><label>题目 URL</label><input name="url"></div>
     <div class="xflds"></div>
@@ -634,7 +695,8 @@ function buildCard(c) {
   const disp = el('div', 'dispatchrow');
   disp.innerHTML = `<select class="vsel"></select><button class="btn acc" name="go">▶ 派发</button>`;
   const term = el('div', 'term');
-  term.innerHTML = `<div class="term-h"><span class="tg">▸ 实时输出</span><span class="live"></span></div><div class="term-body"></div>`;
+  term.innerHTML = `<div class="term-h"><button class="tg" aria-expanded="false" aria-controls="term-${c.id}">▸ 实时输出</button><span class="live"></span><a name="download-log" download>下载日志</a></div><div class="term-body" id="term-${c.id}"></div>`;
+  term.querySelector('[name=download-log]').onclick = e => e.stopPropagation();
   const tline = el('details', 'tline');
   tline.innerHTML = `<summary>动态</summary><div class="tl-b"></div>`;
   const feed = el('div', 'feedrow');
@@ -651,6 +713,16 @@ function buildCard(c) {
     if (files.length) { uploadFiles(c, files); e.preventDefault(); }
   });
   tinp.onchange = () => saveField(c, { title: tinp.value });
+  detail.querySelector('[name=board]').onchange = async e => {
+    const board = ST.boards.find(b => b.id === e.target.value), extra = { ...c.extra };
+    for (const f of board.fields || []) if (f.required && !String(extra[f.key] || '').trim()) {
+      const value = prompt(`转移到「${board.name}」需填写「${f.label}」`);
+      if (!value?.trim()) { e.target.value = c.boardId; return; }
+      extra[f.key] = value.trim();
+    }
+    await saveField(c, { boardId: board.id, extra });
+    e.target.value = c.boardId;
+  };
   detail.querySelector('[name=desc]').onchange = e => saveField(c, { desc: e.target.value });
   detail.querySelector('[name=url]').onchange = e => saveField(c, { url: e.target.value });
   detail.querySelector('[name=mode]').onchange = e => saveField(c, { mode: e.target.value });
@@ -675,7 +747,7 @@ function buildCard(c) {
 }
 
 async function saveField(c, patch) {
-  try { const r = await api('PUT', '/api/challenges/' + c.id, patch); Object.assign(c, r.challenge); refreshCardShell(c); }
+  try { const r = await api('PUT', '/api/challenges/' + c.id, patch); Object.assign(c, r.challenge); syncCards(); }
   catch (e) { toast(e.message, 'err'); fetchStateSoon(); }
 }
 function saveModelOverride(c, detail) {
@@ -739,6 +811,18 @@ function refreshCardShell(c) {
 
   // 详情展开策略:draft 默认展开,派发后默认折叠;用户手动切换后尊重用户
   const detail = card.querySelector('.detail');
+  const boardSelect = detail.querySelector('[name=board]');
+  const boardOptions = JSON.stringify(ST.boards.map(b => [b.id, b.name, b.visible]));
+  if (boardSelect.dataset.options !== boardOptions) {
+    boardSelect.dataset.options = boardOptions;
+    boardSelect.innerHTML = ST.boards.map(b => `<option value="${esc(b.id)}">${esc(b.name)}${b.visible === false ? '（已隐藏）' : ''}</option>`).join('');
+  }
+  if (document.activeElement !== boardSelect) boardSelect.value = c.boardId;
+  boardSelect.disabled = !!(c.turnActive || c.status === 'running' || c.status === 'queued' || card._dispatching);
+  const logLink = card.querySelector('[name=download-log]');
+  logLink.href = `/api/challenges/${c.id}/log?token=${encodeURIComponent(TOKEN)}`;
+  logLink.title = c.logError || '下载完整会话日志';
+  logLink.textContent = c.logError ? '日志不可读' : '下载日志';
   if (!card._detailTouched) detail.style.display = c.status === 'draft' ? '' : 'none';
 
   const tinp = card.querySelector('.ttl input');
@@ -783,7 +867,7 @@ function refreshCardShell(c) {
   // 附件
   const ar = detail.querySelector('.attrow');
   ar.innerHTML = (c.attachments || []).map((a, i) =>
-    `<span class="att" title="${esc(a.diskPath)} (${fmtSize(a.size)})"><b>${esc(a.origName)}</b><button class="x" data-i="${i}" aria-label="删除 ${esc(a.origName)}">✕</button></span>`).join('');
+    `<span class="att" title="${esc(a.diskPath)} (${fmtSize(a.size)})"><a href="/api/challenges/${c.id}/attachments/${i}?token=${encodeURIComponent(TOKEN)}" download>${esc(a.origName)}</a><button class="x" data-i="${i}" aria-label="删除 ${esc(a.origName)}">✕</button></span>`).join('');
   ar.querySelectorAll('.x').forEach(x => x.onclick = async e => {
     e.stopPropagation();
     try { await api('DELETE', `/api/challenges/${c.id}/attachments/${x.dataset.i}`); } catch (err) { toast(err.message, 'err'); }
@@ -811,7 +895,7 @@ function refreshCardShell(c) {
   tld.style.display = draft ? 'none' : '';
   const TL_TXT = { created: '创建', dispatched: '派发', redispatched: '重新派发', queued: '排队', flag: 'flag', suspect: '疑似',
     'manual-message': '续喂', stopped: '手动停止', interrupted: '中断', 'turn-completed': '回合结束', 'external-turn': '外部接手',
-    'proc-dead': '进程退出', 'reconcile-dead': '会话消失', 'session-dead': '会话失效', unqueued: '取消排队', 'dispatch-failed': '派发失败' };
+    'proc-dead': '进程退出', 'reconcile-dead': '会话消失', 'session-dead': '会话失效', unqueued: '取消排队', 'dispatch-failed': '派发失败', moved: '转移板块' };
   const tlb = tld.querySelector('.tl-b');
   tlb.innerHTML = (c.timeline || []).slice(-8).reverse().map(e => {
     const d = new Date(e.t);
@@ -906,6 +990,7 @@ function toggleTerm(c) {
   t.open = !t.open;
   term.classList.toggle('open', t.open);
   card.querySelector('.tg').textContent = t.open ? '▾ 实时输出' : '▸ 实时输出';
+  card.querySelector('.tg').setAttribute('aria-expanded', String(t.open));
   if (t.open) {
     if (!t.inited) {
       if (c.logTail && !t.items.length) t.items = [{ k: 'text', s: c.logTail }];
@@ -1111,7 +1196,18 @@ function renderBoardTab(body) {
       try { await api('DELETE', '/api/boards/' + b.id); await fetchState(); renderDrawer('board'); } catch (e) { toast(e.message, 'err'); }
     };
     h.append(nm, sl, vis, del);
-    s.append(h);
+    const orderRow = el('div', 'boardrow');
+    for (const [offset, name, text] of [[-1, 'board-up', '↑ 上移'], [1, 'board-down', '↓ 下移']]) {
+      const button = el('button', 'tbtn', text); button.name = name;
+      button.disabled = b.order + offset < 1 || b.order + offset > ST.boards.length;
+      button.onclick = async () => {
+        button.disabled = true;
+        try { await api('PUT', '/api/boards/' + b.id, { order: b.order + offset }); await fetchState(); renderDrawer('board'); }
+        catch (e) { toast(e.message, 'err'); button.disabled = false; }
+      };
+      orderRow.append(button);
+    }
+    s.append(h, orderRow);
     s.append(el('div', 'hint', '数字 = 首页快速录入框数量(0-8) · 隐藏后可在此恢复显示 · 自定义字段渲染为 {{key}} 占位符'));
     const fl = el('div'); fl.style.display = 'flex'; fl.style.flexDirection = 'column'; fl.style.gap = '5px';
     const renderFields = (fields) => {
