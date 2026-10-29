@@ -1,0 +1,1121 @@
+#!/usr/bin/env node
+// ============================================================================
+// CTF 控制台 —— zcode 调度台（零 npm 依赖，Node ≥ 24）
+// 设计文档: docs/console-design.md   协议细节: docs/zcode-integration.md
+// 启动: node console.js   → http://0.0.0.0:7891
+// ============================================================================
+'use strict';
+const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const os = require('os');
+const crypto = require('crypto');
+const { spawn } = require('child_process');
+const { DatabaseSync } = require('node:sqlite');
+
+const ROOT = __dirname;
+const DATA_DIR = path.join(ROOT, 'data');
+const TASKS_DIR = path.join(ROOT, 'tasks');
+const BACKUP_DIR = path.join(DATA_DIR, 'index-backups');
+const PAGE_FILE = path.join(ROOT, 'console.html');
+const PROVIDER_CONFIG = path.join(os.homedir(), '.zcode', 'v2', 'provider_config.json');
+const INDEX_DB = path.join(os.homedir(), '.zcode', 'v2', 'tasks-index.sqlite');
+
+const now = () => Date.now();
+const rid = n => crypto.randomBytes(Math.ceil(n / 2)).toString('hex').slice(0, n);
+const log = (...a) => console.log(new Date().toISOString().slice(11, 19), ...a);
+
+// ---------------------------------------------------------------------------
+// 出厂默认值
+// ---------------------------------------------------------------------------
+const DEFAULT_TARGET_FIELD = { key: 'target', label: '靶机/题目地址', type: 'text', required: false, placeholder: 'http://1.2.3.4:8000/' };
+
+const DEFAULT_BOARDS = [
+  { id: 'web', name: 'Web', order: 1, fields: [{ ...DEFAULT_TARGET_FIELD }] },
+  { id: 'misc', name: 'Misc', order: 2, fields: [{ ...DEFAULT_TARGET_FIELD, placeholder: '相关地址(如有)' }] },
+  { id: 'pwn', name: 'Pwn', order: 3, fields: [{ ...DEFAULT_TARGET_FIELD, placeholder: 'nc 1.2.3.4 9999' }] },
+  { id: 'crypto', name: 'Crypto', order: 4, fields: [{ ...DEFAULT_TARGET_FIELD, placeholder: '相关地址(如有)' }] },
+  { id: 'reverse', name: 'Reverse', order: 5, fields: [{ ...DEFAULT_TARGET_FIELD, placeholder: '相关地址(如有)' }] },
+  { id: 'forensics', name: 'Forensics', order: 6, fields: [{ ...DEFAULT_TARGET_FIELD, placeholder: '相关地址(如有)' }] },
+];
+
+const T_GLOBAL = `你是一名资深 CTF 选手，正在解决一道【{{分类}}】方向的赛题「{{题名}}」。
+工作区：{{工作区}}。本题附件与日志目录：tasks/{{题名}}/。
+
+约定：
+1. 只在工作区内操作。console.js、console.html、data/、docs/、probe/、client/ 是调度系统自身文件，禁止读写改动；tasks/ 下非本题目录也不要动。
+2. 需要联网（下载工具、查资料、访问题目环境）可以直接进行，无需请示。
+3. 题目环境仅限授权目标（题目给的 IP/域名），不得扩大扫描范围。
+4. 找到 flag 后，立即单独一行输出：FLAG: <flag内容>，然后再继续收尾。
+   ⚠ 此行格式是平台的自动判定协议（编辑本模板时必须保留该行格式，否则自动识别 flag 失效）。
+5. 解出或卡住时，输出简明结论：已尝试什么、结论是什么、卡在哪。
+6. 不要反复询问确认，自主推进到拿到 flag。
+7. Read 工具无法内联查看图片（只返回 URL）。若关键信息在图片附件里，用本地手段提取：先元数据/strings，再装 OCR（如 rapidocr-onnxruntime）识别文字。`;
+
+const T = (body) => ({ id: 'default', name: '默认解题', body });
+const T_LOCAL = (body) => ({ id: 'local-only', name: '仅本地分析（等靶机）', body });
+
+const DEFAULT_TEMPLATES = () => ({
+  global: T_GLOBAL,
+  byBoard: {
+    web: [
+      T(`题目地址：{{题目URL}}
+靶机/附加地址：{{target}}（为空则本题无独立靶机）
+题目描述：{{描述}}
+{{附件清单}}
+思路提示：先确认存活与指纹（server/框架/WAF），再看前端源码、注释、robots.txt、备份文件等低垂果实；按需考虑 SQL 注入、SSTI、反序列化、文件上传、SSRF、原型链污染。若给了源码附件，先本地搭起来审。`),
+      T_LOCAL(`靶机暂未开放（或靶机名额受限），本轮只做离线分析：
+题目描述：{{描述}}
+{{附件清单}}
+要求：从附件源码/配置中给出可确定的一切结论——技术栈、可疑接口、可利用点、预设 payload 与利用脚本骨架（放本题目录）；不要反复探测网络浪费时间。最后单独输出一节「靶机开放后立即执行的动作清单」。我稍后会续喂靶机地址。`),
+    ],
+    pwn: [
+      T(`靶机：{{target}}（nc 地址，为空则先只做本地）
+题目描述：{{描述}}
+{{附件清单}}
+思路提示：先 file 与 checksec 判断保护；IDA/Ghidra 静态找漏洞点（栈溢出/格式化字符串/UAF/堆），gdb 动态验证；用 pwntools 写 exp.py 放本题目录，本地打通过后再打远程；需要 libc 时先定位版本。`),
+      T_LOCAL(`靶机暂未开放，本轮只做本地静态/动态分析：
+题目描述：{{描述}}
+{{附件清单}}
+要求：checksec、漏洞点定位、利用链设计与 exp.py 骨架（本地可测部分测通），不要探测网络；最后单独输出一节「靶机开放后立即执行的动作清单」（含远程打法和预期交互）。我稍后会续喂 nc 地址。`),
+    ],
+    misc: [T(`题目描述：{{描述}}
+{{附件清单}}
+思路提示：先 file/binwalk 识别附件真实类型；常见套路按序排查：编码套娃、隐写（LSB/隐写工具/频域）、压缩包伪加密与明文攻击、二维码修复、流量分析；有脑洞成分时先穷举常规手段再发散。`)],
+    crypto: [T(`题目描述：{{描述}}
+{{附件清单}}
+思路提示：先识别密码体制与参数（RSA 看 n/e 规模、共模/低指数/Wiener/Hastad；格密码看维度；古典密码看统计特征）；优先用已知攻击脚本验证，sage 可用时优先 sage；注意给出的 hint 数值关系。`)],
+    reverse: [T(`题目描述：{{描述}}
+{{附件清单}}
+思路提示：先 file 判断平台与打包（UPX 先脱）；IDA/Ghidra 定位主逻辑与校验函数，配合 gdb/x64dbg 动态跟踪；目标是逆出 flag 或写出 keygen；混淆严重时考虑符号执行（angr）。`)],
+    forensics: [T(`题目描述：{{描述}}
+{{附件清单}}
+思路提示：流量题用 tshark/wireshark 分协议统计，重点 http/usb/icmp/自定义协议，注意文件导出；内存镜像用 volatility3；磁盘镜像先 photorec/binwalk 恢复文件；关注时间线异常与删除痕迹。`)],
+  },
+});
+
+function defaultConfig() {
+  return {
+    port: 7891,
+    token: crypto.randomBytes(24).toString('base64url'),
+    zcodeCli: 'D:/Zcode/resources/glm/zcode.cjs',
+    workspace: ROOT,
+    defaultModel: { providerId: 'zai-api', modelId: 'GLM-5.3', reasoningLevel: 'high' },
+    defaultMode: 'yolo',
+    maxConcurrent: 4,
+    flagRegex: 'flag\\{[^}\\s]{1,64}\\}',
+    ringBufferKB: 128,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// store:JSON 持久化(防抖+原子写)
+// ---------------------------------------------------------------------------
+const store = {
+  config: null, boards: [], challenges: [], templates: null,
+  _timers: {},
+  load() {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    fs.mkdirSync(TASKS_DIR, { recursive: true });
+    fs.mkdirSync(BACKUP_DIR, { recursive: true });
+    const readJson = (f, fallback) => {
+      try { return JSON.parse(fs.readFileSync(path.join(DATA_DIR, f), 'utf8')); }
+      catch { return fallback; }
+    };
+    this.config = Object.assign(defaultConfig(), readJson('config.json', {}));
+    this.boards = readJson('boards.json', null) || JSON.parse(JSON.stringify(DEFAULT_BOARDS));
+    this.challenges = readJson('challenges.json', []);
+    this.templates = readJson('templates.json', null) || DEFAULT_TEMPLATES();
+    if (!this.config.token) this.config.token = crypto.randomBytes(24).toString('base64url');
+    // 首启落盘默认值
+    if (!fs.existsSync(path.join(DATA_DIR, 'config.json'))) this._save('config.json', this.config);
+    if (!fs.existsSync(path.join(DATA_DIR, 'boards.json'))) this._save('boards.json', this.boards);
+    if (!fs.existsSync(path.join(DATA_DIR, 'templates.json'))) this._save('templates.json', this.templates);
+    if (!fs.existsSync(path.join(DATA_DIR, 'challenges.json'))) this._save('challenges.json', this.challenges);
+  },
+  _save(file, data) {
+    const p = path.join(DATA_DIR, file);
+    const tmp = p + '.tmp';
+    try { fs.writeFileSync(tmp, JSON.stringify(data, null, 1)); fs.renameSync(tmp, p); }
+    catch (e) { console.error('保存失败', file, e.message); }
+  },
+  saveSoon(what) {
+    clearTimeout(this._timers[what]);
+    this._timers[what] = setTimeout(() => {
+      if (what === 'challenges') this._save('challenges.json', this.challenges);
+      else if (what === 'boards') this._save('boards.json', this.boards);
+      else if (what === 'templates') this._save('templates.json', this.templates);
+      else if (what === 'config') this._save('config.json', this.config);
+    }, 500);
+  },
+};
+
+const boardById = id => store.boards.find(b => b.id === id);
+const challengeById = id => store.challenges.find(c => c.id === id);
+
+// ---------------------------------------------------------------------------
+// 磁盘路径工具
+// ---------------------------------------------------------------------------
+function sanitizeTitle(t) {
+  let s = String(t || '').replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').trim();
+  s = s.replace(/^[. ]+|[. ]+$/g, '').slice(0, 80).trim();
+  return s || 'untitled';
+}
+function sanitizeFileName(n) {
+  let s = path.basename(String(n || 'file')).replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').trim();
+  s = s.replace(/^[. ]+/, '').slice(0, 120).trim();
+  return s || 'file';
+}
+const challengeDir = c => path.join(TASKS_DIR, c.dir);
+const sessionLogPath = c => path.join(challengeDir(c), 'session.log');
+
+function mirrorMeta(c) {
+  try {
+    const board = boardById(c.boardId);
+    const meta = {
+      title: c.title, board: board ? board.name : c.boardId, desc: c.desc || '',
+      url: c.url || '', extra: c.extra || {}, attachments: c.attachments,
+      mode: c.mode, model: c.model, status: c.status, dispatchedAt: c.dispatchedAt || null,
+    };
+    fs.writeFileSync(path.join(challengeDir(c), 'meta.json'), JSON.stringify(meta, null, 1));
+  } catch (e) { console.error('meta.json 写入失败:', e.message); }
+}
+
+// ---------------------------------------------------------------------------
+// zcclient:app-server 协议客户端(stdio 行 JSON)
+// 事件形状实测结论(2026-10-28, 见 probe/capture-*.jsonl):
+//  · 文本增量:须 session/subscribe{sessionId,deliveryKind:"desktop-continuous"} 后,
+//    由 session/event 通知携带 type=model.streaming payload{kind:"text_delta",delta}
+//  · 回合边界:type=turn.started / turn.completed;备用信号 state.updated(reason=
+//    prompt_started/prompt_completed) 与 operation-event(kind=turn-started/turn-completed)
+// ---------------------------------------------------------------------------
+class ZcClient {
+  constructor() {
+    this.proc = null; this.pending = new Map(); this.nextId = 1;
+    this.notifyHandler = null; this.down = true; this.wantUp = false;
+    this._backoff = 2000; this._buf = '';
+  }
+  start() {
+    this.wantUp = true;
+    this._spawn();
+  }
+  _spawn() {
+    const cli = store.config.zcodeCli;
+    killOrphanAppServer();
+    log('[zc] 启动 app-server:', cli);
+    let p;
+    try {
+      p = spawn(process.execPath, [cli, 'app-server'], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, cwd: ROOT });
+    } catch (e) {
+      log('[zc] spawn 失败:', e.message); this._scheduleRestart(); return;
+    }
+    try { fs.writeFileSync(path.join(DATA_DIR, 'appserver.pid'), String(p.pid)); } catch {}
+    this.proc = p; this.down = false; this._backoff = 2000; this._buf = '';
+    p.stdout.setEncoding('utf8');
+    p.stdout.on('data', d => {
+      this._buf += d;
+      let i;
+      while ((i = this._buf.indexOf('\n')) >= 0) {
+        const line = this._buf.slice(0, i); this._buf = this._buf.slice(i + 1);
+        if (line.trim()) this._handleLine(line);
+      }
+    });
+    p.stderr.setEncoding('utf8');
+    p.stderr.on('data', d => { const s = String(d).trim(); if (s) console.error('[zc:stderr]', s.slice(0, 500)); });
+    p.on('exit', (code, sig) => {
+      log('[zc] app-server 退出 code=' + code, sig || '');
+      try { fs.unlinkSync(path.join(DATA_DIR, 'appserver.pid')); } catch {}
+      this.down = true; this.proc = null;
+      for (const { reject } of this.pending.values()) reject({ code: 'PROC_DEAD', message: 'app-server 进程退出' });
+      this.pending.clear();
+      if (this.wantUp && this.onDeath) this.onDeath();
+      this._scheduleRestart();
+    });
+  }
+  _scheduleRestart() {
+    if (!this.wantUp) return;
+    setTimeout(() => { if (this.wantUp) this._spawn(); }, this._backoff);
+    this._backoff = Math.min(this._backoff * 2, 60000);
+  }
+  stop() { this.wantUp = false; if (this.proc) try { this.proc.kill(); } catch {} }
+  _handleLine(line) {
+    let j; try { j = JSON.parse(line); } catch { return; }
+    if (j.id !== undefined && j.method) { this._autoAnswer(j); return; }   // 反向请求
+    if (j.id !== undefined) {                                             // 响应
+      const ent = this.pending.get(j.id);
+      if (ent) { this.pending.delete(j.id); clearTimeout(ent.timer); ent.resolve(j); }
+      return;
+    }
+    if (j.method && this.notifyHandler) this.notifyHandler(j);            // 通知
+  }
+  _autoAnswer(j) {
+    let result = {};
+    if (j.method === 'session/requestRuntimePreferences') result = { nativeSearchEnhancementsEnabled: false };
+    else log('[zc] 反向请求(自动应答空对象):', j.method);
+    try { this.proc.stdin.write(JSON.stringify({ id: j.id, result }) + '\n'); } catch {}
+  }
+  req(method, params, timeoutMs = 20000) {
+    return new Promise((resolve, reject) => {
+      if (this.down || !this.proc) return reject({ code: 'PROC_DOWN', message: 'app-server 未运行' });
+      const id = this.nextId++;
+      const timer = setTimeout(() => { this.pending.delete(id); reject({ code: 'TIMEOUT', message: `${method} ${timeoutMs}ms 超时` }); }, timeoutMs);
+      this.pending.set(id, { resolve, reject, timer });
+      try { this.proc.stdin.write(JSON.stringify({ id, method, params }) + '\n'); }
+      catch (e) { clearTimeout(timer); this.pending.delete(id); reject({ code: 'WRITE', message: e.message }); }
+    });
+  }
+  async subscribe(sessionId) {
+    return this.req('session/subscribe', { sessionId, deliveryKind: 'desktop-continuous' }, 15000);
+  }
+}
+
+const zc = new ZcClient();
+
+// 上一个 console.js 被强杀时,app-server 子进程会沦为孤儿(Windows 不随父死):
+// 启动前按 pid 文件清理,且校验目标命令行确属 zcode.cjs 才杀,防 PID 复用误伤
+function killOrphanAppServer() {
+  const pidFile = path.join(DATA_DIR, 'appserver.pid');
+  let old;
+  try { old = Number(fs.readFileSync(pidFile, 'utf8').trim()); } catch { return; }
+  if (!old || old === process.pid) return;
+  try {
+    const out = require('child_process').execSync(
+      `powershell -NoProfile -Command "(Get-CimInstance Win32_Process -Filter 'ProcessId=${old}').CommandLine"`,
+      { encoding: 'utf8', timeout: 8000 }).trim();
+    if (/zcode\.cjs/i.test(out)) {
+      try { process.kill(old); log('[zc] 已清理孤儿 app-server pid=' + old); } catch {}
+    }
+  } catch {} // 查无此进程/查询失败 → 无孤儿
+  try { fs.unlinkSync(pidFile); } catch {}
+}
+
+// ---------------------------------------------------------------------------
+// indexer:tasks-index.sqlite 直写器(node:sqlite,即用即关)
+// 红线(docs/zcode-integration.md §3.3):写前备份/只碰 sess_ 行/启动校验 schema/快进快出
+// ⚠ SQLite LIKE 中 '_' 是单字符通配符:LIKE 'sess_%' 会连 session_ 原生行一起命中!
+//   一切前缀过滤必须用 substr(task_id,1,N)='xxx_' 精确比较(2026-10-29 事故教训)
+// ---------------------------------------------------------------------------
+const INDEX_REQUIRED_COLS = ['workspace_key', 'workspace_path', 'task_id', 'title', 'task_status', 'provider', 'mode', 'model',
+  'created_at', 'updated_at', 'pinned', 'archived', 'deleted', 'title_overridden', 'meta_json',
+  'host_id', 'root_path', 'project_id', 'cli_title', 'cli_title_source', 'cli_created_at', 'cli_updated_at',
+  'cli_last_outcome', 'cli_deleted', 'handoff_pending'];
+
+const indexer = {
+  ok: null, // null=未校验 true=可用 false=禁用
+  _validateOnce() {
+    if (this.ok !== null) return this.ok;
+    try {
+      const db = new DatabaseSync(INDEX_DB, { readOnly: true });
+      const cols = db.prepare('PRAGMA table_info(tasks)').all().map(c => c.name);
+      db.close();
+      const missing = INDEX_REQUIRED_COLS.filter(c => !cols.includes(c));
+      if (missing.length) { console.error('[idx] schema 校验失败,缺字段:', missing.join(',')); this.ok = false; }
+      else { this.ok = true; log('[idx] tasks-index schema 校验通过'); }
+    } catch (e) { console.error('[idx] 索引库不可读:', e.message); this.ok = false; }
+    return this.ok;
+  },
+  _backup() {
+    try {
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+      fs.copyFileSync(INDEX_DB, path.join(BACKUP_DIR, `tasks-index.sqlite.bak-${stamp}`));
+      const files = fs.readdirSync(BACKUP_DIR).filter(f => f.endsWith('.bak') || f.includes('.bak-')).sort();
+      while (files.length > 10) fs.unlinkSync(path.join(BACKUP_DIR, files.shift()));
+    } catch (e) { console.error('[idx] 备份失败(继续写):', e.message); }
+  },
+  _envRow(workspaceKey) {
+    const db = new DatabaseSync(INDEX_DB, { readOnly: true });
+    try {
+      return db.prepare(`SELECT workspace_key, workspace_path, project_id, host_id, root_path FROM tasks
+        WHERE workspace_key = ? AND project_id IS NOT NULL AND substr(task_id,1,8)='session_' LIMIT 1`).get(workspaceKey)
+        || db.prepare(`SELECT workspace_key, workspace_path, project_id, host_id, root_path FROM tasks
+        WHERE project_id IS NOT NULL AND substr(task_id,1,8)='session_' LIMIT 1`).get() || null;
+    } finally { db.close(); }
+  },
+  _retry(fn, what) {
+    for (let i = 1; i <= 3; i++) {
+      try { return fn(); }
+      catch (e) { console.error(`[idx] ${what} 第${i}次失败:`, e.message); }
+    }
+    return undefined; // 设计§10:索引失败不影响会话本身
+  },
+  insertTask(c, sessionId, traceId, modelLabel) {
+    if (!this._validateOnce()) return;
+    const wsKey = store.config.workspace;
+    this._retry(() => {
+      const env = this._envRow(wsKey) || { workspace_key: wsKey, workspace_path: wsKey, project_id: null, host_id: 'local', root_path: wsKey };
+      this._backup();
+      const db = new DatabaseSync(INDEX_DB);
+      try {
+        const t = now();
+        const title = this._title(c);
+        const meta = JSON.stringify({ taskId: sessionId, traceId: traceId || '', title: c.title,
+          workspacePath: env.workspace_path, createdAt: t, updatedAt: t, mode: c.mode || 'yolo',
+          model: modelLabel, thoughtLevel: (c.model && c.model.reasoningLevel) || store.config.defaultModel.reasoningLevel,
+          provider: 'glm', status: 'running', target: (c.extra && c.extra.target) || null, titleOverridden: false });
+        db.prepare(`INSERT INTO tasks (workspace_key, workspace_path, task_id, title, task_status,
+          provider, mode, model, created_at, updated_at, last_unread_at, pinned, archived, deleted,
+          title_overridden, meta_json, host_id, root_path, project_id, cli_title, cli_title_source,
+          cli_created_at, cli_updated_at, cli_last_outcome, cli_deleted, handoff_pending)
+          VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+          .run(env.workspace_key, env.workspace_path, sessionId, title, 'running',
+            'glm', c.mode || 'yolo', modelLabel, t, t, 0, 0, 0, 0, 0, meta,
+            env.host_id, env.root_path, env.project_id, title, 'default', t, t, 'running', 0, 0);
+      } finally { db.close(); }
+      log('[idx] 行已写入:', sessionId);
+    }, 'INSERT');
+  },
+  updateTask(c) {
+    if (!this._validateOnce()) return;
+    if (!c.sessionId || !c.sessionId.startsWith('sess_')) return;
+    this._retry(() => {
+      const db = new DatabaseSync(INDEX_DB);
+      try {
+        const t = now();
+        const status = c.status === 'solved' ? 'completed' : (c.status === 'running' || c.status === 'idle' || c.status === 'queued') ? 'running' : 'completed';
+        const outcome = c.status === 'solved' ? 'completed' : (c.status === 'running' || c.status === 'idle') ? 'running' : 'stopped';
+        db.prepare(`UPDATE tasks SET title=?, task_status=?, cli_last_outcome=?, updated_at=?, cli_updated_at=?
+          WHERE task_id = ? AND substr(task_id,1,5)='sess_'`)
+          .run(this._title(c), status, outcome, t, t, c.sessionId);
+      } finally { db.close(); }
+    }, 'UPDATE');
+  },
+  deleteTask(c) {
+    if (!this._validateOnce()) return;
+    if (!c.sessionId || !c.sessionId.startsWith('sess_')) return;
+    this._retry(() => {
+      const db = new DatabaseSync(INDEX_DB);
+      try { db.prepare(`DELETE FROM tasks WHERE task_id = ? AND substr(task_id,1,5)='sess_'`).run(c.sessionId); }
+      finally { db.close(); }
+    }, 'DELETE');
+  },
+  _title(c) {
+    if (c.status === 'solved' && c.flag) return `✅ ${c.title} - ${c.flag}`;
+    if (c.status === 'failed') return `❌ ${c.title}`;
+    if (c.status === 'interrupted') return `⚠ ${c.title}`;
+    return c.title;
+  },
+};
+
+// ---------------------------------------------------------------------------
+// 调度器:会话跟踪/环形缓冲/flag 双通道/队列/派发/续喂/对账
+// ---------------------------------------------------------------------------
+const sessions = new Map(); // sessionId → {challengeId, rb, flagwin, turnOpen, seenEventAt, _lastEnd}
+
+function makeFlagWindow(regexStr) {
+  let win = '';
+  const real = new Set(), sus = new Set();
+  return {
+    feed(delta) {
+      win = (win + delta).slice(-200);
+      const out = [];
+      let m;
+      const re1 = /(?:^|\n)[ \t]*FLAG:[ \t]*(\S{1,128})/g;                       // 通道① 真命中
+      while ((m = re1.exec(win))) if (!real.has(m[1])) { real.add(m[1]); out.push({ kind: 'flag', value: m[1] }); }
+      let re2; try { re2 = new RegExp(regexStr, 'g'); } catch { re2 = /flag\{[^}\s]{1,64}\}/g; }
+      while ((m = re2.exec(win))) {                                              // 通道② 疑似
+        if (!m[0]) { re2.lastIndex++; continue; }
+        if (!sus.has(m[0]) && !real.has(m[0])) { sus.add(m[0]); out.push({ kind: 'suspect', value: m[0] }); }
+      }
+      return out;
+    },
+  };
+}
+
+function trackSession(sessionId, challenge) {
+  let s = sessions.get(sessionId);
+  if (!s) {
+    s = { challengeId: challenge.id, rb: new RingBuf(store.config.ringBufferKB * 1024),
+      flagwin: makeFlagWindow(store.config.flagRegex), turnOpen: false, seenEventAt: now() };
+    sessions.set(sessionId, s);
+  }
+  return s;
+}
+
+class RingBuf {
+  constructor(cap) { this.cap = Math.max(4096, cap); this.buf = ''; }
+  push(x) { this.buf = this.buf.length + x.length <= this.cap * 2 ? this.buf + x : (this.buf + x).slice(-this.cap * 2); }
+  tail(n) { return this.buf.slice(-n); }
+}
+
+function appendDelta(c, delta) {
+  const s = sessions.get(c.sessionId); if (!s) return;
+  s.seenEventAt = now();
+  s.rb.push(delta);
+  try { fs.appendFileSync(sessionLogPath(c), delta); } // 同步追加:低频写入,杜绝缓冲滞留丢日志
+  catch (e) { console.error('session.log 写入失败:', e.message); }
+  sseSend({ type: 'delta', challengeId: c.id, data: delta });
+  for (const hit of s.flagwin.feed(delta)) {
+    if (hit.kind === 'flag' && c.flag !== hit.value) {
+      c.flag = hit.value; setStatus(c, 'solved', 'flag');
+      addTimeline(c, 'flag', hit.value);
+      indexer.updateTask(c); mirrorMeta(c);
+      sseSend({ type: 'flag', challengeId: c.id, data: hit.value });
+      sseSend({ type: 'status', challengeId: c.id, data: c.status });
+      saveChallenges();
+    } else if (hit.kind === 'suspect') {
+      addTimeline(c, 'suspect', hit.value);
+      sseSend({ type: 'suspect', challengeId: c.id, data: hit.value });
+      saveChallenges();
+    }
+  }
+}
+
+function setStatus(c, status, event, note) {
+  c.status = status;
+  if (event) addTimeline(c, event, note);
+  indexer.updateTask(c);
+  sseSend({ type: 'status', challengeId: c.id, data: status });
+  saveChallenges();
+}
+
+// --- 回合边界(多信号合并去重) ---
+function turnStarted(c) {
+  const s = sessions.get(c.sessionId); if (!s) return;
+  s.seenEventAt = now();
+  if (s.turnOpen) return;
+  s.turnOpen = true;
+  if (c.status === 'idle' || c.status === 'solved' || c.status === 'failed') {   // 桌面端人工接手等场景
+    setStatus(c, 'running', 'external-turn');
+  }
+}
+function turnCompleted(c, payload) {
+  const s = sessions.get(c.sessionId); if (!s) return;
+  s.seenEventAt = now();
+  s.turnOpen = false;
+  const t = now();
+  if (s._lastEnd && t - s._lastEnd < 5000) return; // turn.completed/prompt_completed/turn-completed 三信号去重
+  s._lastEnd = t;
+  const dur = payload && payload.duration ? ` (${Math.round(payload.duration / 1000)}s)` : '';
+  const line = `\n— 回合结束${dur} —\n`;
+  s.rb.push(line); sseSend({ type: 'delta', challengeId: c.id, data: line });
+  if (c.status === 'running') setStatus(c, c.flag ? 'solved' : 'idle', 'turn-completed');
+  pump(); // 有槽位空出则出队下一个
+}
+
+zc.notifyHandler = j => {
+  const p = j.params || {};
+  if (j.method === 'session/event') {
+    const c = challengeBySession(p.sessionId); if (!c) return;
+    if (p.type === 'model.streaming') {
+      const pl = p.payload || {};
+      if (pl.kind === 'text_delta' && typeof pl.delta === 'string') appendDelta(c, pl.delta);
+      else if (typeof pl.delta === 'string') { // thought 等其他通道:只落盘
+        const s = sessions.get(c.sessionId);
+        if (s) { try { fs.appendFileSync(sessionLogPath(c), pl.delta); } catch {} }
+      }
+    } else if (p.type === 'turn.started') turnStarted(c);
+    else if (p.type === 'turn.completed') turnCompleted(c, p.payload);
+    return;
+  }
+  if (j.method === 'state.updated' && p.sessionId) {
+    const c = challengeBySession(p.sessionId); if (!c) return;
+    if (p.reason === 'prompt_started') turnStarted(c);
+    else if (p.reason === 'prompt_completed') turnCompleted(c, null);
+    return;
+  }
+  if (j.method === 'computer-use/operation-event' && p.sessionId) {
+    const c = challengeBySession(p.sessionId); if (!c) return;
+    if (p.kind === 'turn-started') turnStarted(c);
+    else if (p.kind === 'turn-completed') turnCompleted(c, null);
+  }
+};
+
+const challengeBySession = sid => store.challenges.find(c => c.sessionId === sid);
+
+// --- 队列与并发闸 ---
+const queue = []; // challengeId FIFO
+const runningCount = () => store.challenges.filter(c => c.status === 'running').length;
+
+function enqueue(c) {
+  c.status = 'queued';
+  addTimeline(c, 'queued', `并发已满(${store.config.maxConcurrent})`);
+  queue.push(c.id);
+  sseSend({ type: 'status', challengeId: c.id, data: 'queued' });
+  saveChallenges();
+}
+function pump() {
+  while (queue.length && runningCount() < store.config.maxConcurrent) {
+    const id = queue.shift();
+    const c = challengeById(id);
+    if (!c || c.status !== 'queued') continue;
+    startSession(c).catch(e => {
+      setStatus(c, 'draft', 'dispatch-failed', e.message || String(e.code || e));
+      sseSend({ type: 'error', challengeId: c.id, data: '派发失败: ' + (e.message || e.code || e) });
+    });
+  }
+}
+
+// --- 派发链路: create → subscribe → setModel → setMode → send → indexer ---
+async function precheckModel(c) {
+  const m = c.model || store.config.defaultModel;
+  try {
+    const r = await zc.req('provider/testModelConnectivity', { providerId: m.providerId, modelId: m.modelId }, 8000);
+    const res = r.result || {};
+    if (res.ok === false || res.connected === false || res.reachable === false)
+      return { ok: false, msg: '模型连通性预检失败' + (res.message ? ': ' + res.message : '') };
+    return { ok: true };
+  } catch (e) { return { ok: true, skipped: true }; } // 方法不可用/超时 → 提示不阻断
+}
+
+function renderPrompt(c) {
+  const board = boardById(c.boardId);
+  const variants = (store.templates.byBoard && store.templates.byBoard[c.boardId]) || [];
+  const v = variants.find(x => x.id === c.variantId) || variants[0];
+  const map = {
+    '题名': c.title, '分类': board ? board.name : c.boardId, '描述': c.desc || '',
+    '题目URL': c.url || '',
+    '附件清单': (c.attachments && c.attachments.length)
+      ? c.attachments.map(a => '- ' + String(a.diskPath).replace(/\\/g, '/')).join('\n') : '（本题无附件）',
+    '模式': c.mode || 'yolo', '工作区': store.config.workspace,
+    ...((c.extra && typeof c.extra === 'object') ? c.extra : {}),
+  };
+  const render = s => String(s || '').replace(/\{\{([^}]+)\}\}/g, (_, k) => {
+    const v = map[String(k).trim()];
+    return v == null ? '' : String(v);
+  });
+  let out = render(store.templates.global);
+  if (v && v.body && String(v.body).trim()) out += '\n\n---\n\n' + render(v.body);
+  return out;
+}
+
+async function startSession(c) {
+  const WS = store.config.workspace;
+  const r = await zc.req('session/create', { workspace: { workspacePath: WS, workspaceKey: WS } }, 30000);
+  if (r.error) throw new Error('session/create: ' + (r.error.message || r.error.code));
+  const sid = r.result && r.result.session && r.result.session.sessionId;
+  const traceId = (r.result && r.result.session && r.result.session.traceId) || '';
+  if (!sid) throw new Error('session/create 未返回 sessionId');
+  try { await zc.subscribe(sid); } catch (e) { log('[zc] subscribe 失败(事件可能不可见):', e.message || e.code); }
+
+  const m = c.model || store.config.defaultModel;
+  const modelParam = { providerId: m.providerId, modelId: m.modelId, options: { reasoningLevel: m.reasoningLevel || 'high' } };
+  const sm = await zc.req('session/setModel', { sessionId: sid, model: modelParam });
+  if (sm.error) throw new Error('setModel: ' + (sm.error.message || sm.error.code));
+  const sd = await zc.req('session/setMode', { sessionId: sid, mode: c.mode || 'yolo' });
+  if (sd.error) log('[zc] setMode 警告:', sd.error.message || sd.error.code);
+
+  trackSession(sid, c);
+  const prompt = renderPrompt(c);
+  const se = await zc.req('session/send', { sessionId: sid, content: prompt });
+  if (se.error) throw new Error('session/send: ' + (se.error.message || se.error.code));
+
+  const old = c.sessionId;
+  c.sessionId = sid; c.status = 'running'; c.dispatchedAt = now();
+  addTimeline(c, old ? 'redispatched' : 'dispatched', old ? `旧会话 ${old}` : '');
+  {
+    const s = sessions.get(sid);
+    const line = old ? `\n↻ 重新派发，新会话建立中…\n` : `\n⏳ 会话已建立，模型连接中（首字通常需十几秒）…\n`;
+    s.rb.push(line); sseSend({ type: 'delta', challengeId: c.id, data: line });
+  }
+  const modelLabel = `${m.providerId}/${m.modelId}`;
+  indexer.insertTask(c, sid, traceId, modelLabel);
+  mirrorMeta(c);
+  sseSend({ type: 'status', challengeId: c.id, data: 'running' });
+  saveChallenges();
+  log(`[dispatch] ${c.title} → ${sid} (${modelLabel})`);
+}
+
+async function dispatchChallenge(c, force) {
+  if (c.status === 'running') throw { status: 409, message: '回合进行中，先停止再重新派发' };
+  if (c.status === 'queued') throw { status: 409, message: '已在队列中' };
+  if (!fs.existsSync(challengeDir(c))) fs.mkdirSync(challengeDir(c), { recursive: true });
+  if (!force) {
+    const pre = await precheckModel(c);
+    if (!pre.ok) throw { status: 400, precheck: true, message: pre.msg };
+  }
+  if (runningCount() >= store.config.maxConcurrent) { enqueue(c); return { queued: true }; }
+  await startSession(c);
+  return { ok: true };
+}
+
+async function feedChallenge(c, text) {
+  if (!c.sessionId) throw { status: 409, message: '尚未派发过' };
+  if (c.status === 'interrupted') throw { status: 409, message: '原会话已中断，请重新派发' };
+  if (c.status === 'draft' || c.status === 'queued') throw { status: 409, message: '卡片未在会话中' };
+  let s = sessions.get(c.sessionId);
+  if (!s) s = trackSession(c.sessionId, c);
+  const r = await zc.req('session/send', { sessionId: c.sessionId, content: text }, 15000);
+  if (r.error) {
+    const code = r.error.code, msg = r.error.message || '';
+    if (code === -32010 || /already running/i.test(msg)) throw { status: 409, message: '回合进行中，等本轮结束后再续喂' };
+    if (/not active|no such session|not found/i.test(msg)) {
+      setStatus(c, 'interrupted', 'session-dead', '会话已不存在，请重新派发');
+      throw { status: 410, message: '会话已失效，已标记为中断 —— 请「重新派发」新建会话' };
+    }
+    throw { status: 502, message: 'session/send: ' + (msg || code) };
+  }
+  c.status = 'running'; // idle/solved/failed → running(flag 保留)
+  addTimeline(c, 'manual-message', text.slice(0, 120));
+  const echo = `\n▶ 续喂: ${text}\n`;
+  s.rb.push(echo); sseSend({ type: 'delta', challengeId: c.id, data: echo });
+  sseSend({ type: 'status', challengeId: c.id, data: 'running' });
+  saveChallenges();
+}
+
+async function stopChallenge(c) {
+  if (c.status === 'queued') { // 取消排队
+    const qi = queue.indexOf(c.id); if (qi >= 0) queue.splice(qi, 1);
+    setStatus(c, 'draft', 'unqueued');
+    return;
+  }
+  if (c.sessionId) { try { await zc.req('session/stop', { sessionId: c.sessionId }, 10000); } catch (e) { log('[stop]', e.message || e.code); } }
+  setStatus(c, 'failed', 'stopped');
+  const s = sessions.get(c.sessionId);
+  if (s) { const line = '\n■ 已手动停止\n'; s.rb.push(line); sseSend({ type: 'delta', challengeId: c.id, data: line }); }
+  pump();
+}
+
+// --- 启动对账与自愈 ---
+async function reconcile() {
+  log('[reconcile] 开始对账', store.challenges.filter(c => c.sessionId).length, '张有会话的卡片');
+  const jobs = store.challenges.filter(c => (c.status === 'running' || c.status === 'idle' || c.status === 'queued') && c.sessionId);
+  // 队列恢复
+  for (const c of store.challenges) if (c.status === 'queued') { queue.push(c.id); sseSend({ type: 'status', challengeId: c.id, data: 'queued' }); }
+  for (const c of jobs) {
+    let alive = false;
+    for (let i = 0; i < 3 && !alive; i++) {
+      try { await zc.subscribe(c.sessionId); alive = true; }
+      catch (e) { if (i < 2) await new Promise(r => setTimeout(r, 2500)); }
+    }
+    if (alive) {
+      const s = trackSession(c.sessionId, c);
+      s.turnOpen = (c.status === 'running'); // 乐观假设;120s 无事件则校正
+      c._reconciledAt = now();
+      log('[reconcile] 恢复跟踪:', c.title, c.sessionId);
+    } else {
+      setStatus(c, 'interrupted', 'reconcile-dead', '会话已不存在');
+    }
+  }
+  pump();
+}
+// 对账后 running 但长期无事件的卡片 → idle(回合早已结束或状态误标)
+setInterval(() => {
+  for (const c of store.challenges) {
+    if (c.status !== 'running' || !c._reconciledAt) continue;
+    const s = sessions.get(c.sessionId);
+    if (s && now() - s.seenEventAt > 120000 && now() - c._reconciledAt > 120000) {
+      c._reconciledAt = 0; turnCompleted(c, null);
+    }
+  }
+}, 30000);
+
+// app-server 进程死亡 → 会话随之死亡
+zc.onDeath = () => {
+  for (const c of store.challenges) {
+    if (c.status === 'running' || c.status === 'idle') setStatus(c, 'interrupted', 'proc-dead', 'app-server 进程退出');
+  }
+  sessions.clear();
+  // 队列在进程恢复后由 restart 回调 pump
+  const t = setInterval(() => { if (!zc.down) { clearInterval(t); pump(); } }, 2000);
+};
+
+// ---------------------------------------------------------------------------
+// SSE
+// ---------------------------------------------------------------------------
+const sseClients = new Set();
+function sseSend(obj) {
+  const d = `data: ${JSON.stringify(obj)}\n\n`;
+  for (const res of sseClients) { try { res.write(d); } catch {} }
+}
+setInterval(() => { for (const res of sseClients) { try { res.write(': ping\n\n'); } catch {} } }, 25000);
+
+// ---------------------------------------------------------------------------
+// HTTP 服务
+// ---------------------------------------------------------------------------
+function json(res, code, obj) {
+  const b = JSON.stringify(obj);
+  res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+  res.end(b);
+}
+const httpError = (status, message, extra) => Object.assign(new Error(message), { status, ...(extra || {}) });
+
+function readBody(req, limit = 2 * 1024 * 1024) {
+  return new Promise((resolve, reject) => {
+    const chunks = []; let size = 0;
+    req.on('data', d => { size += d.length; if (size > limit) { reject(httpError(413, '请求体过大')); req.destroy(); } else chunks.push(d); });
+    req.on('end', () => resolve(Buffer.concat(chunks)));
+    req.on('error', reject);
+  });
+}
+async function readJsonBody(req) {
+  const buf = await readBody(req);
+  if (!buf.length) return {};
+  try { return JSON.parse(buf.toString('utf8')); } catch { throw httpError(400, 'JSON 解析失败'); }
+}
+
+function checkToken(req, urlObj) {
+  const h = req.headers.authorization || '';
+  const bearer = h.startsWith('Bearer ') ? h.slice(7) : '';
+  const q = urlObj.searchParams.get('token') || '';
+  return (bearer || q) === store.config.token;
+}
+
+// --- 题目 CRUD ---
+function addTimeline(c, event, note) {
+  c.timeline.push({ t: now(), event, note: note || '' });
+  if (c.timeline.length > 120) c.timeline.splice(0, c.timeline.length - 120); // 防无限增长
+}
+function newChallenge(boardId, title) {
+  const dirBase = sanitizeTitle(title);
+  return {
+    id: 'c_' + rid(6), boardId, title: String(title).trim(), dir: dirBase,
+    desc: '', url: '', attachments: [], mode: store.config.defaultMode || 'yolo',
+    model: null, extra: {}, variantId: null, status: 'draft',
+    sessionId: null, flag: null, createdAt: now(), dispatchedAt: 0,
+    timeline: [{ t: now(), event: 'created', note: '' }],
+  };
+}
+function validateExtra(board, extra) {
+  const out = {};
+  for (const f of (board.fields || [])) {
+    const v = extra && extra[f.key] != null ? String(extra[f.key]).trim() : '';
+    if (f.required && !v) throw httpError(400, `字段「${f.label}」必填`);
+    out[f.key] = v;
+  }
+  return out;
+}
+
+const routes = [];
+const route = (method, pattern, handler) => routes.push({ method, pattern, handler });
+
+route('GET', /^\/$/, async (req, res) => {
+  const html = fs.readFileSync(PAGE_FILE);
+  res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+  res.end(html);
+});
+route('GET', /^\/favicon\.ico$/, async (req, res) => { res.writeHead(204); res.end(); });
+
+route('GET', /^\/api\/stream$/, async (req, res, m, urlObj) => {
+  res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store', Connection: 'keep-alive', 'X-Accel-Buffering': 'no' });
+  res.write(': hello\n\n');
+  sseClients.add(res);
+  req.on('close', () => sseClients.delete(res));
+});
+
+route('GET', /^\/api\/state$/, async (req, res) => {
+  const challenges = store.challenges.map(c => {
+    const o = { ...c, _reconciledAt: undefined };
+    const s = c.sessionId && sessions.get(c.sessionId);
+    if (s) o.logTail = s.rb.tail(8000);
+    const qi = queue.indexOf(c.id);
+    if (qi >= 0) o.queuePos = qi + 1;
+    return o;
+  });
+  const variants = {};
+  for (const b of store.boards) {
+    variants[b.id] = ((store.templates.byBoard || {})[b.id] || []).map(v => ({ id: v.id, name: v.name }));
+  }
+  const cfg = store.config;
+  json(res, 200, {
+    boards: store.boards, challenges, variants,
+    config: { port: cfg.port, zcodeCli: cfg.zcodeCli, workspace: cfg.workspace, defaultModel: cfg.defaultModel,
+      defaultMode: cfg.defaultMode, maxConcurrent: cfg.maxConcurrent, flagRegex: cfg.flagRegex, ringBufferKB: cfg.ringBufferKB,
+      tokenMasked: cfg.token.slice(0, 4) + '…' + cfg.token.slice(-4) },
+    stats: {
+      total: store.challenges.length,
+      running: store.challenges.filter(c => c.status === 'running' || c.status === 'queued').length,
+      solved: store.challenges.filter(c => c.status === 'solved').length,
+    },
+    serverOk: !zc.down,
+  });
+});
+
+route('POST', /^\/api\/challenges$/, async (req, res) => {
+  const body = await readJsonBody(req);
+  const board = boardById(body.boardId);
+  if (!board) throw httpError(400, '板块不存在');
+  const title = String(body.title || '').trim();
+  if (!title) throw httpError(400, '题名必填');
+  const dir = sanitizeTitle(title);
+  const dirPath = path.join(TASKS_DIR, dir);
+  if (fs.existsSync(dirPath)) throw httpError(409, `目录 tasks/${dir}/ 已存在（重名题目？）`);
+  const c = newChallenge(board.id, title);
+  c.dir = dir;
+  c.desc = String(body.desc || '');
+  c.url = String(body.url || '');
+  c.extra = validateExtra(board, body.extra);
+  fs.mkdirSync(dirPath, { recursive: true });
+  store.challenges.push(c);
+  mirrorMeta(c); saveChallenges();
+  sseSend({ type: 'refresh' });
+  json(res, 200, { ok: true, challenge: c });
+});
+
+route('PUT', /^\/api\/challenges\/(c_[0-9a-f]+)$/, async (req, res, m) => {
+  const c = challengeById(m[1]); if (!c) throw httpError(404, '题目不存在');
+  const body = await readJsonBody(req);
+  const board = boardById(c.boardId);
+  if (body.title !== undefined) {
+    const title = String(body.title).trim();
+    if (!title) throw httpError(400, '题名不能为空');
+    const newDir = sanitizeTitle(title);
+    if (newDir !== c.dir) {
+      const newPath = path.join(TASKS_DIR, newDir);
+      if (fs.existsSync(newPath)) throw httpError(409, `目录 tasks/${newDir}/ 已存在`);
+      try { if (fs.existsSync(challengeDir(c))) fs.renameSync(challengeDir(c), newPath); else fs.mkdirSync(newPath, { recursive: true }); }
+      catch (e) { throw httpError(500, '目录改名失败: ' + e.message); }
+      for (const a of c.attachments) a.diskPath = `tasks/${newDir}/${a.origName}`;
+      c.dir = newDir;
+    }
+    c.title = title;
+  }
+  if (body.desc !== undefined) c.desc = String(body.desc);
+  if (body.url !== undefined) c.url = String(body.url);
+  if (body.extra !== undefined) c.extra = validateExtra(board, body.extra);
+  if (body.mode !== undefined) { if (!['yolo', 'build', 'plan'].includes(body.mode)) throw httpError(400, 'mode 非法'); c.mode = body.mode; }
+  if (body.model !== undefined) c.model = body.model || null;
+  if (body.variantId !== undefined) c.variantId = body.variantId || null;
+  mirrorMeta(c); saveChallenges();
+  sseSend({ type: 'refresh' });
+  json(res, 200, { ok: true, challenge: c });
+});
+
+route('DELETE', /^\/api\/challenges\/(c_[0-9a-f]+)$/, async (req, res, m) => {
+  const c = challengeById(m[1]); if (!c) throw httpError(404, '题目不存在');
+  if (c.status === 'running') throw httpError(409, '回合进行中，先停止');
+  const qi = queue.indexOf(c.id); if (qi >= 0) queue.splice(qi, 1);
+  indexer.deleteTask(c);
+  store.challenges = store.challenges.filter(x => x.id !== c.id);
+  saveChallenges();
+  sseSend({ type: 'refresh' });
+  json(res, 200, { ok: true });
+});
+
+// 附件上传(流式落盘)
+route('PUT', /^\/api\/challenges\/(c_[0-9a-f]+)\/attachments$/, async (req, res, m, urlObj) => {
+  const c = challengeById(m[1]); if (!c) throw httpError(404, '题目不存在');
+  const rawName = urlObj.searchParams.get('name') || req.headers['x-file-name'] || '';
+  let name; try { name = sanitizeFileName(decodeURIComponent(String(rawName))); } catch { name = 'file'; }
+  if (!name || name === '.') throw httpError(400, '文件名非法');
+  fs.mkdirSync(challengeDir(c), { recursive: true });
+  const disk = path.join(challengeDir(c), name);
+  const existing = c.attachments.find(a => a.origName === name);
+  await new Promise((resolve, reject) => {
+    const ws = fs.createWriteStream(disk);
+    req.pipe(ws);
+    ws.on('finish', resolve);
+    ws.on('error', reject);
+    req.on('error', reject);
+  });
+  let size = 0; try { size = fs.statSync(disk).size; } catch {}
+  if (existing) { existing.size = size; }
+  else c.attachments.push({ origName: name, diskPath: `tasks/${c.dir}/${name}`, size });
+  mirrorMeta(c); saveChallenges();
+  sseSend({ type: 'refresh' });
+  json(res, 200, { ok: true, attachments: c.attachments });
+});
+
+route('DELETE', /^\/api\/challenges\/(c_[0-9a-f]+)\/attachments\/(\d+)$/, async (req, res, m) => {
+  const c = challengeById(m[1]); if (!c) throw httpError(404, '题目不存在');
+  const idx = Number(m[2]);
+  const a = c.attachments[idx];
+  if (!a) throw httpError(404, '附件不存在');
+  c.attachments.splice(idx, 1);
+  try { fs.unlinkSync(path.join(ROOT, a.diskPath)); } catch {}
+  mirrorMeta(c); saveChallenges();
+  sseSend({ type: 'refresh' });
+  json(res, 200, { ok: true });
+});
+
+route('POST', /^\/api\/challenges\/(c_[0-9a-f]+)\/dispatch$/, async (req, res, m) => {
+  const c = challengeById(m[1]); if (!c) throw httpError(404, '题目不存在');
+  const body = await readJsonBody(req).catch(() => ({}));
+  const r = await dispatchChallenge(c, !!(body && body.force));
+  json(res, 200, r);
+});
+
+route('POST', /^\/api\/challenges\/(c_[0-9a-f]+)\/stop$/, async (req, res, m) => {
+  const c = challengeById(m[1]); if (!c) throw httpError(404, '题目不存在');
+  await stopChallenge(c);
+  json(res, 200, { ok: true });
+});
+
+route('POST', /^\/api\/challenges\/(c_[0-9a-f]+)\/message$/, async (req, res, m) => {
+  const c = challengeById(m[1]); if (!c) throw httpError(404, '题目不存在');
+  const body = await readJsonBody(req);
+  const text = String(body.text || '').trim();
+  if (!text) throw httpError(400, '内容为空');
+  await feedChallenge(c, text);
+  json(res, 200, { ok: true });
+});
+
+// --- 模板 ---
+route('GET', /^\/api\/templates$/, async (req, res) => json(res, 200, store.templates));
+route('PUT', /^\/api\/templates$/, async (req, res) => {
+  const body = await readJsonBody(req);
+  if (typeof body.global !== 'string') throw httpError(400, 'global 必须为字符串');
+  if (!body.byBoard || typeof body.byBoard !== 'object') throw httpError(400, 'byBoard 非法');
+  for (const [k, arr] of Object.entries(body.byBoard)) {
+    if (!Array.isArray(arr)) throw httpError(400, `byBoard.${k} 非法`);
+    for (const v of arr) if (!v || typeof v.body !== 'string' || typeof v.name !== 'string') throw httpError(400, `变体非法`);
+  }
+  store.templates = { global: body.global, byBoard: body.byBoard };
+  saveTemplates(); sseSend({ type: 'refresh' });
+  json(res, 200, { ok: true });
+});
+
+// --- 板块 ---
+route('GET', /^\/api\/boards$/, async (req, res) => json(res, 200, store.boards));
+route('POST', /^\/api\/boards$/, async (req, res) => {
+  const body = await readJsonBody(req);
+  const name = String(body.name || '').trim();
+  if (!name) throw httpError(400, '板块名必填');
+  const id = 'b_' + rid(6);
+  store.boards.push({ id, name, order: store.boards.length + 1, fields: [{ ...DEFAULT_TARGET_FIELD }] });
+  store.templates.byBoard[id] = [{ id: 'default', name: '默认解题', body: `题目描述：{{描述}}\n{{附件清单}}\n` }];
+  saveBoards(); saveTemplates(); sseSend({ type: 'refresh' });
+  json(res, 200, { ok: true, board: store.boards[store.boards.length - 1] });
+});
+route('PUT', /^\/api\/boards\/([a-z0-9_]+)$/, async (req, res, m) => {
+  const b = boardById(m[1]); if (!b) throw httpError(404, '板块不存在');
+  const body = await readJsonBody(req);
+  if (body.name !== undefined) { const n = String(body.name).trim(); if (!n) throw httpError(400, '名不能为空'); b.name = n; }
+  if (Array.isArray(body.fields)) {
+    for (const f of body.fields) {
+      if (!f || !/^[A-Za-z_][A-Za-z0-9_]{0,30}$/.test(String(f.key || ''))) throw httpError(400, '字段 key 非法(字母开头,字母数字下划线)');
+    }
+    const seen = new Set();
+    for (const f of body.fields) { if (seen.has(f.key)) throw httpError(400, `字段 key 重复: ${f.key}`); seen.add(f.key); }
+    b.fields = body.fields.map(f => ({ key: f.key, label: String(f.label || f.key), type: 'text', required: !!f.required, placeholder: String(f.placeholder || '') }));
+  }
+  if (body.slots !== undefined) {
+    const n = Number(body.slots);
+    if (!Number.isInteger(n) || n < 0 || n > 8) throw httpError(400, 'slots 非法(0-8)');
+    b.slots = n;
+  }
+  if (body.visible !== undefined) b.visible = body.visible !== false;
+  if (body.order !== undefined) {
+    const others = store.boards.filter(x => x.id !== b.id).sort((x, y) => (x.order || 0) - (y.order || 0));
+    others.splice(Math.max(0, Math.min(others.length, Number(body.order) - 1)), 0, b);
+    store.boards = others.map((x, i) => (x.order = i + 1, x));
+  }
+  saveBoards(); sseSend({ type: 'refresh' });
+  json(res, 200, { ok: true, board: b });
+});
+route('DELETE', /^\/api\/boards\/([a-z0-9_]+)$/, async (req, res, m) => {
+  const b = boardById(m[1]); if (!b) throw httpError(404, '板块不存在');
+  if (store.challenges.some(c => c.boardId === b.id)) throw httpError(409, '板块内仍有题目，先删除或转移题目');
+  store.boards = store.boards.filter(x => x.id !== b.id).map((x, i) => (x.order = i + 1, x));
+  delete store.templates.byBoard[b.id];
+  saveBoards(); saveTemplates(); sseSend({ type: 'refresh' });
+  json(res, 200, { ok: true });
+});
+
+// --- 配置 ---
+route('GET', /^\/api\/config$/, async (req, res) => {
+  const cfg = store.config;
+  json(res, 200, { ...cfg, token: undefined, tokenMasked: cfg.token.slice(0, 4) + '…' + cfg.token.slice(-4) });
+});
+route('PUT', /^\/api\/config$/, async (req, res) => {
+  const body = await readJsonBody(req);
+  const cfg = store.config;
+  if (body.port !== undefined) { const p = Number(body.port); if (!Number.isInteger(p) || p < 1 || p > 65535) throw httpError(400, 'port 非法'); cfg.port = p; }
+  if (body.zcodeCli !== undefined) cfg.zcodeCli = String(body.zcodeCli).trim();
+  if (body.workspace !== undefined) cfg.workspace = String(body.workspace).trim();
+  if (body.maxConcurrent !== undefined) { const n = Number(body.maxConcurrent); if (!Number.isInteger(n) || n < 1 || n > 16) throw httpError(400, 'maxConcurrent 非法'); cfg.maxConcurrent = n; }
+  if (body.flagRegex !== undefined) { try { new RegExp(body.flagRegex); } catch (e) { throw httpError(400, '正则非法: ' + e.message); } cfg.flagRegex = String(body.flagRegex); }
+  if (body.ringBufferKB !== undefined) { const n = Number(body.ringBufferKB); if (!Number.isInteger(n) || n < 16 || n > 4096) throw httpError(400, 'ringBufferKB 非法'); cfg.ringBufferKB = n; }
+  if (body.defaultModel !== undefined && body.defaultModel) {
+    const d = body.defaultModel;
+    if (!d.providerId || !d.modelId) throw httpError(400, 'defaultModel 需 providerId/modelId');
+    cfg.defaultModel = { providerId: String(d.providerId), modelId: String(d.modelId), reasoningLevel: String(d.reasoningLevel || 'high') };
+  }
+  if (body.defaultMode !== undefined) { if (!['yolo', 'build', 'plan'].includes(body.defaultMode)) throw httpError(400, 'defaultMode 非法'); cfg.defaultMode = body.defaultMode; }
+  saveConfig(); sseSend({ type: 'refresh' });
+  json(res, 200, { ok: true, note: 'port/zcodeCli/workspace 变更后需重启 console.js 生效' });
+});
+route('POST', /^\/api\/config\/reset-token$/, async (req, res) => {
+  store.config.token = crypto.randomBytes(24).toString('base64url');
+  saveConfig();
+  json(res, 200, { ok: true, token: store.config.token });
+});
+
+// --- 渠道/模型清单(读 provider_config.json,不含密钥) ---
+route('GET', /^\/api\/models$/, async (req, res) => {
+  try {
+    const raw = JSON.parse(fs.readFileSync(PROVIDER_CONFIG, 'utf8'));
+    const cfgAll = raw.config || raw;
+    const order = cfgAll.providerOrder || [];
+    const ruleEntries = [];
+    const rules = cfgAll.providerConfigRules || {};
+    for (const v of Object.values(rules)) {
+      if (v && typeof v === 'object' && (v.providerId !== undefined)) ruleEntries.push(v);
+      else for (const v2 of Object.values(v || {})) if (v2 && v2.providerId !== undefined) ruleEntries.push(v2);
+    }
+    const byId = new Map();
+    for (const r of ruleEntries) {
+      const models = new Set((r.config && r.config.personalModelIds) || []);
+      byId.set(r.providerId, models);
+    }
+    for (const r of Object.values((cfgAll.modelConfigRules || {}).providerModelRules || {})) {
+      if (r && r.providerId && r.modelId) {
+        if (!byId.has(r.providerId)) byId.set(r.providerId, new Set());
+        byId.get(r.providerId).add(r.modelId);
+      }
+    }
+    const out = [];
+    const pushProvider = pid => {
+      if (out.some(x => x.providerId === pid)) return;
+      out.push({ providerId: pid, models: [...(byId.get(pid) || [])].sort() });
+    };
+    for (const pid of order) pushProvider(pid);
+    for (const pid of byId.keys()) pushProvider(pid);
+    json(res, 200, { providers: out.filter(p => p.models.length || p.providerId === 'zai-api') });
+  } catch (e) { json(res, 200, { providers: [], error: e.message }); }
+});
+
+// ---------------------------------------------------------------------------
+// 启动
+// ---------------------------------------------------------------------------
+const saveChallenges = () => store.saveSoon('challenges');
+const saveBoards = () => store.saveSoon('boards');
+const saveTemplates = () => store.saveSoon('templates');
+const saveConfig = () => store.saveSoon('config');
+
+const server = http.createServer(async (req, res) => {
+  const urlObj = new URL(req.url, 'http://x');
+  const pathname = decodeURIComponent(urlObj.pathname);
+  try {
+    for (const r of routes) {
+      const m = pathname.match(r.pattern);
+      if (m && (r.method === req.method || (r.method === 'GET' && req.method === 'HEAD'))) {
+        const isPublic = pathname === '/' || pathname === '/favicon.ico' || pathname === '/api/stream';
+        if (!isPublic && !checkToken(req, urlObj)) return json(res, 401, { error: '未授权：token 缺失或错误' });
+        await r.handler(req, res, m, urlObj);
+        return;
+      }
+    }
+    json(res, 404, { error: 'not found' });
+  } catch (e) {
+    const status = e.status || 500;
+    if (status >= 500) console.error('[http]', pathname, e);
+    if (!res.headersSent) json(res, status, { error: e.message || String(e) });
+    else try { res.end(); } catch {}
+  }
+});
+
+function lanAddresses(port) {
+  const out = [];
+  const ifs = os.networkInterfaces();
+  for (const name of Object.keys(ifs)) for (const it of ifs[name] || []) {
+    if (it.family === 'IPv4' && !it.internal) out.push(`http://${it.address}:${port}/?token=${store.config.token}`);
+  }
+  return out;
+}
+
+store.load();
+server.listen(store.config.port, '0.0.0.0', () => {
+  log(`CTF 控制台已启动: http://localhost:${store.config.port}/?token=${store.config.token}`);
+  for (const u of lanAddresses(store.config.port)) log('局域网:', u);
+  zc.start();
+  setTimeout(() => { reconcile().catch(e => console.error('[reconcile]', e)); }, 3000);
+});
+process.on('SIGINT', () => {
+  log('退出中...');
+  zc.stop();
+  store._save('challenges.json', store.challenges);
+  store._save('boards.json', store.boards);
+  store._save('templates.json', store.templates);
+  store._save('config.json', store.config);
+  process.exit(0);
+});

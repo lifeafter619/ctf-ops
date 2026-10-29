@@ -1,0 +1,7 @@
+data/
+tasks/
+probe/capture-*.jsonl
+*.log
+*.sqlite*
+output/
+.playwright-mcp/
