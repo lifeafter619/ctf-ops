@@ -21,7 +21,7 @@ function harness(t) {
     setTimeout: (fn, ms) => { const timer = setTimeout(fn, ms); timers.add(timer); return timer; },
     clearTimeout, setInterval: () => 0, clearInterval,
   });
-  const app = vm.runInContext(source.slice(0, boundary) + '\n({store, zc, sessions, queue, indexer, server, INDEX_REQUIRED_COLS, makeFlagWindow, newChallenge, mirrorMeta, dispatchChallenge, stopChallenge, feedChallenge, turnStarted, turnCompleted, appendDelta, reconcile, sseClients, sseSend})', context);
+  const app = vm.runInContext(source.slice(0, boundary) + '\n({store, zc, sessions, queue, indexer, server, INDEX_REQUIRED_COLS, makeFlagWindow, newChallenge, mirrorMeta, dispatchChallenge, stopChallenge, feedChallenge, turnStarted, turnCompleted, appendDelta, reconcile, correctStaleRunning, sseClients, sseSend})', context);
   app.store.load();
   app.indexer.ok = false;
   app.zc.down = false;
@@ -576,4 +576,74 @@ test('repeated index writes within the window reuse one backup snapshot', t => {
     assert.equal(fs.readdirSync(dir).length, 2);
   } finally { db.close(); }
 });
+
+test('feeding into an externally running turn adopts it instead of rolling back', async t => {
+  const app = harness(t), c = app.add('external-feed');
+  await app.dispatchChallenge(c, true);
+  app.turnCompleted(c); // idle,本地无回合
+  const original = app.zc.req;
+  app.zc.req = async () => ({ error: { code: -32010, message: 'session already running a turn' } });
+  await assert.rejects(app.feedChallenge(c, 'hello'), e => e.status === 409);
+  app.zc.req = original;
+  assert.equal(c.status, 'running');
+  assert.equal(app.sessions.get(c.sessionId).turnOpen, true);
+  assert.ok(c.timeline.some(e => e.event === 'external-turn'));
+});
+
+test('stale running cards are corrected even when no local turn is open', t => {
+  const app = harness(t);
+  const stale = (name, turnOpen) => {
+    const c = app.add(name);
+    c.sessionId = 'sess_stale_' + c.id; c.status = 'running';
+    app.sessions.set(c.sessionId, { rb: { push() {} }, flagwin: app.makeFlagWindow('nope'), turnOpen, seenEventAt: Date.now() - 200000 });
+    c._reconciledAt = Date.now() - 200000;
+    return c;
+  };
+  const closed = stale('stale-closed', false), open = stale('stale-open', true);
+  const fresh = stale('fresh-running', true);
+  fresh._reconciledAt = Date.now();
+  app.correctStaleRunning();
+  assert.equal(closed.status, 'idle');
+  assert.equal(open.status, 'idle');
+  assert.ok(open.timeline.some(e => e.event === 'turn-completed'));
+  assert.equal(fresh.status, 'running');
+});
+
+test('a full queue accepts tasks without a connectivity precheck', async t => {
+  const app = harness(t);
+  app.store.config.maxConcurrent = 1;
+  const first = app.add('occupy'), second = app.add('queued-no-precheck');
+  await app.dispatchChallenge(first, true); app.turnStarted(first);
+  let prechecks = 0; const original = app.zc.req;
+  app.zc.req = async (method, ...args) => { if (method === 'provider/testModelConnectivity') prechecks++; return original(method, ...args); };
+  assert.equal((await app.dispatchChallenge(second, false)).queued, true);
+  app.zc.req = original;
+  assert.equal(second.status, 'queued');
+  assert.equal(prechecks, 0);
+});
+
+test('the console page ships clickjacking and referrer hardening headers', async t => {
+  const app = harness(t);
+  const pageFile = path.join(app.root, 'console.html');
+  fs.copyFileSync(path.join(__dirname, '..', 'console.html'), pageFile);
+  const first = await api(app, 'GET', '/');
+  assert.equal(first.status, 200);
+  assert.equal(first.headers['x-frame-options'], 'DENY');
+  assert.equal(first.headers['referrer-policy'], 'no-referrer');
+  assert.ok(first.body.includes('<!DOCTYPE html>'));
+  assert.equal((await api(app, 'GET', '/')).body, first.body); // mtime 未变走缓存
+  fs.writeFileSync(pageFile, first.body.replace('<title>', '<title>改'));
+  assert.ok((await api(app, 'GET', '/')).body.includes('<title>改')); // mtime 变更后重读
+});
+
+test('untracked log tails refresh when the file grows on disk', async t => {
+  const app = harness(t), c = app.add('tail-cache');
+  const logPath = path.join(app.root, 'tasks', c.dir, 'session.log');
+  const read = async () => (await api(app, 'GET', '/api/state')).body.challenges.find(x => x.id === c.id).logTail;
+  fs.writeFileSync(logPath, 'first\n');
+  assert.equal(await read(), 'first\n');
+  fs.appendFileSync(logPath, 'second\n');
+  assert.equal(await read(), 'first\nsecond\n');
+});
+
 

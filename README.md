@@ -50,7 +50,7 @@ node console.js
 
 - ⚠ **不要把 7891 暴露到公网**。无 HTTPS，token 是唯一防线，仅供内网 CTF 场景。
 - indexer 只允许触碰自己创建的 `sess_` 前缀行；写前备份到 `data/index-backups/`（30 秒内连续写入复用同一快照——索引行可由 challenges.json 重建，快照只作兜底，避免高并发回合切换时反复全量 VACUUM）。
-- 访问令牌使用常数时间比较（先哈希定长再 `timingSafeEqual`）；SSE 单客户端写缓冲超 4MB 自动断开（半死连接不触发 close，靠此兜底）。
+- 访问令牌使用常数时间比较（先哈希定长再 `timingSafeEqual`）；SSE 单客户端写缓冲超 4MB 自动断开（半死连接不触发 close，靠此兜底）；页面响应带 `X-Frame-Options: DENY` 与 `Referrer-Policy: no-referrer`，防点击劫持与令牌经引用头外泄。
 - 索引备份使用 SQLite `VACUUM INTO` 创建含已提交 WAL 数据的完整快照；备份失败时跳过索引写入。损坏的运行数据会明确报错并停止启动，避免用空状态覆盖。未捕获异常会先同步落盘全部状态再退出，防丢防抖窗口内的数据。
 - ⚠ SQLite 的 `LIKE 'sess_%'` 中 `_` 是通配符，会连 `session_` 原生行一起命中——前缀过滤必须用 `substr(task_id,1,5)='sess_'`（2026-10-29 事故教训，已写进 console.js 注释）。
 

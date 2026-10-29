@@ -864,14 +864,18 @@ function refreshCardShell(c) {
     const inp = xf.querySelector(`[name="x_${f.key}"]`);
     if (inp && document.activeElement !== inp && inp.value !== (c.extra?.[f.key] || '')) inp.value = c.extra?.[f.key] || '';
   }
-  // 附件
+  // 附件(内容未变不重建,避免状态刷新打断悬停/选中)
   const ar = detail.querySelector('.attrow');
-  ar.innerHTML = (c.attachments || []).map((a, i) =>
-    `<span class="att" title="${esc(a.diskPath)} (${fmtSize(a.size)})"><a href="/api/challenges/${c.id}/attachments/${i}?token=${encodeURIComponent(TOKEN)}" download>${esc(a.origName)}</a><button class="x" data-i="${i}" aria-label="删除 ${esc(a.origName)}">✕</button></span>`).join('');
-  ar.querySelectorAll('.x').forEach(x => x.onclick = async e => {
-    e.stopPropagation();
-    try { await api('DELETE', `/api/challenges/${c.id}/attachments/${x.dataset.i}`); } catch (err) { toast(err.message, 'err'); }
-  });
+  const attSig = JSON.stringify((c.attachments || []).map((a, i) => [i, a.origName, a.size]));
+  if (ar.dataset.sig !== attSig) {
+    ar.dataset.sig = attSig;
+    ar.innerHTML = (c.attachments || []).map((a, i) =>
+      `<span class="att" title="${esc(a.diskPath)} (${fmtSize(a.size)})"><a href="/api/challenges/${c.id}/attachments/${i}?token=${encodeURIComponent(TOKEN)}" download>${esc(a.origName)}</a><button class="x" data-i="${i}" aria-label="删除 ${esc(a.origName)}">✕</button></span>`).join('');
+    ar.querySelectorAll('.x').forEach(x => x.onclick = async e => {
+      e.stopPropagation();
+      try { await api('DELETE', `/api/challenges/${c.id}/attachments/${x.dataset.i}`); } catch (err) { toast(err.message, 'err'); }
+    });
+  }
   // 模型覆盖控件
   fillModelControls(c, detail);
   // 变体下拉
@@ -897,12 +901,16 @@ function refreshCardShell(c) {
     'manual-message': '续喂', stopped: '手动停止', interrupted: '中断', 'turn-completed': '回合结束', 'external-turn': '外部接手',
     'proc-dead': '进程退出', 'reconcile-dead': '会话消失', 'session-dead': '会话失效', unqueued: '取消排队', 'dispatch-failed': '派发失败', moved: '转移板块' };
   const tlb = tld.querySelector('.tl-b');
-  tlb.innerHTML = (c.timeline || []).slice(-8).reverse().map(e => {
-    const d = new Date(e.t);
-    const hh = String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');
-    const isFlag = e.event === 'flag';
-    return `<div class="ti"><time>${hh}</time><span${isFlag ? ' class="fl"' : ''}>${TL_TXT[e.event] || esc(e.event)}${e.note ? ' · ' + esc(String(e.note).slice(0, 60)) : ''}</span></div>`;
-  }).join('');
+  const tlSig = JSON.stringify((c.timeline || []).slice(-8).map(e => [e.t, e.event, e.note]));
+  if (tld.dataset.sig !== tlSig) {
+    tld.dataset.sig = tlSig;
+    tlb.innerHTML = (c.timeline || []).slice(-8).reverse().map(e => {
+      const d = new Date(e.t);
+      const hh = String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');
+      const isFlag = e.event === 'flag';
+      return `<div class="ti"><time>${hh}</time><span${isFlag ? ' class="fl"' : ''}>${TL_TXT[e.event] || esc(e.event)}${e.note ? ' · ' + esc(String(e.note).slice(0, 60)) : ''}</span></div>`;
+    }).join('');
+  }
 
   // 操作区可见性
   const go = card.querySelector('[name=go]');
@@ -967,8 +975,18 @@ function fillModelControls(c, detail) {
 const TERM_CAP_CHARS = 256 * 1024; // 浏览器侧终端缓冲上限(与服务端环形缓冲同量级),防长会话内存无限增长
 function ensureTerm(c) {
   let t = terms.get(c.id);
-  if (!t) { t = { items: [], follow: true, open: false, inited: false, caret: null }; terms.set(c.id, t); }
+  if (!t) { t = { items: [], follow: true, open: false, inited: false, caret: null, raf: 0 }; terms.set(c.id, t); }
   return t;
+}
+// 流式高频增量合帧:打开的终端每帧最多渲染一次,避免逐 delta 强制重排
+function scheduleTermRender(c) {
+  const t = ensureTerm(c);
+  if (t.raf) return;
+  t.raf = requestAnimationFrame(() => {
+    t.raf = 0;
+    const card = els.get(c.id);
+    if (card && t.open) renderTermInc(t, card.querySelector('.term-body'));
+  });
 }
 const termItemSize = it => it.k === 'text' ? it.s.length : 16;
 function trimTerm(t) {
@@ -988,8 +1006,7 @@ function termAppend(c, delta) {
   if (last && last.k === 'text') last.s += delta; else t.items.push({ k: 'text', s: delta });
   trimTerm(t);
   const card = els.get(c.id); if (!card) return;
-  const box = card.querySelector('.term-body');
-  if (t.open) renderTermInc(t, box);
+  if (t.open) scheduleTermRender(c);
   const live = card.querySelector('.term-h .live');
   // 只看尾部:流式高频增量下不做全量字符串拼接
   live.textContent = (last && last.k === 'text' ? last.s.slice(-400) : delta).trimEnd().split('\n').pop().slice(-90);
@@ -998,7 +1015,7 @@ function termMark(c, kind, value) {
   const t = ensureTerm(c);
   t.items.push({ k: 'mark', kind, value });
   const card = els.get(c.id);
-  if (card && t.open) renderTermInc(t, card.querySelector('.term-body'));
+  if (card && t.open) scheduleTermRender(c);
 }
 function toggleTerm(c) {
   const card = els.get(c.id); const t = ensureTerm(c);

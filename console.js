@@ -207,6 +207,23 @@ function diskLogTail(c) {
   } finally { if (fd !== undefined) fs.closeSync(fd); }
 }
 
+// /api/state 每次刷新都会为未跟踪卡片(终态/重启后)读 32KB 日志尾,
+// mtime+size 未变时直接复用上次结果,活跃期多卡场景省掉大部分同步 I/O
+const logTailCache = new Map(); // challengeId → {mtimeMs, size, tail}
+function diskLogTailCached(c) {
+  try {
+    const st = fs.statSync(sessionLogPath(c));
+    const hit = logTailCache.get(c.id);
+    if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) return hit.tail;
+    const tail = diskLogTail(c);
+    logTailCache.set(c.id, { mtimeMs: st.mtimeMs, size: st.size, tail });
+    return tail;
+  } catch (e) {
+    if (e.code === 'ENOENT') { logTailCache.delete(c.id); return ''; }
+    throw e;
+  }
+}
+
 function mirrorMeta(c) {
   try {
     const board = boardById(c.boardId);
@@ -457,6 +474,14 @@ const sessions = new Map(); // sessionId → {challengeId, rb, flagwin, turnOpen
 function makeFlagWindow(regexStr) {
   let win = '';
   const real = new Set(), sus = new Set();
+  let re2src = null, re2 = /flag\{[^}\s]{1,64}\}/g; // 编译结果跨 delta 复用,不能每条增量都 new RegExp
+  const re2for = src => {
+    if (src !== re2src) {
+      re2src = src;
+      try { re2 = new RegExp(src, 'g'); } catch { re2 = /flag\{[^}\s]{1,64}\}/g; }
+    }
+    return re2;
+  };
   return {
     feed(delta) {
       win += delta;
@@ -464,9 +489,9 @@ function makeFlagWindow(regexStr) {
       let m;
       const re1 = /(?:^|\n)[ \t]*FLAG:[ \t]*(\S{1,128})[^\S\n]*(?=\r?\n)/g; // Complete lines only; a turn end flushes the final line.
       while ((m = re1.exec(win))) if (!real.has(m[1])) { real.add(m[1]); out.push({ kind: 'flag', value: m[1] }); }
-      let re2; try { re2 = new RegExp(regexStr, 'g'); } catch { re2 = /flag\{[^}\s]{1,64}\}/g; }
-      while ((m = re2.exec(win))) {                                              // 通道② 疑似
-        if (!m[0]) { re2.lastIndex++; continue; }
+      const r2 = re2for(regexStr);
+      while ((m = r2.exec(win))) {                                              // 通道② 疑似
+        if (!m[0]) { r2.lastIndex++; continue; }
         if (!sus.has(m[0]) && !real.has(m[0])) { sus.add(m[0]); out.push({ kind: 'suspect', value: m[0] }); }
       }
       win = win.slice(-200);
@@ -544,10 +569,13 @@ function turnCompleted(c, payload) {
   pump(); // 有槽位空出则出队下一个
 }
 
+const touchSession = sid => { const s = sessions.get(sid); if (s) s.seenEventAt = now(); };
+
 zc.notifyHandler = j => {
   const p = j.params || {};
   if (j.method === 'session/event') {
     const c = challengeBySession(p.sessionId); if (!c) return;
+    touchSession(p.sessionId); // 任何事件都算活跃:长工具执行期没有文本增量也不被误判停滞
     if (p.type === 'model.streaming') {
       const pl = p.payload || {};
       if (pl.kind === 'text_delta' && typeof pl.delta === 'string') appendDelta(c, pl.delta);
@@ -561,12 +589,14 @@ zc.notifyHandler = j => {
   }
   if (j.method === 'state.updated' && p.sessionId) {
     const c = challengeBySession(p.sessionId); if (!c) return;
+    touchSession(p.sessionId);
     if (p.reason === 'prompt_started') turnStarted(c);
     else if (p.reason === 'prompt_completed') turnCompleted(c, null);
     return;
   }
   if (j.method === 'computer-use/operation-event' && p.sessionId) {
     const c = challengeBySession(p.sessionId); if (!c) return;
+    touchSession(p.sessionId);
     if (p.kind === 'turn-started') turnStarted(c);
     else if (p.kind === 'turn-completed') turnCompleted(c, null);
   }
@@ -700,11 +730,11 @@ async function dispatchChallenge(c, force) {
   dispatches.add(c.id);
   try {
     if (!fs.existsSync(challengeDir(c))) fs.mkdirSync(challengeDir(c), { recursive: true });
+    if (runningCount() >= store.config.maxConcurrent) { enqueue(c); return { queued: true }; } // 排队不需要连通性预检,先入队省去最长 8s 等待
     if (!force) {
       const pre = await precheckModel(c);
       if (!pre.ok) throw { status: 400, precheck: true, message: pre.msg };
     }
-    if (runningCount() >= store.config.maxConcurrent) { enqueue(c); return { queued: true }; }
     await startSession(c);
     return { ok: true };
   } finally { dispatches.delete(c.id); }
@@ -720,11 +750,15 @@ async function feedChallenge(c, text) {
   const previousStatus = c.status;
   s.turnOpen = true;
   setStatus(c, 'running');
+  let externalTurn = false;
   try {
     const r = await zc.req('session/send', { sessionId: c.sessionId, content: text }, 15000);
     if (r.error) {
       const code = r.error.code, msg = r.error.message || '';
-      if (code === -32010 || /already running/i.test(msg)) throw { status: 409, message: '回合进行中，等本轮结束后再续喂' };
+      if (code === -32010 || /already running/i.test(msg)) {
+        externalTurn = true; // 服务端有回合在跑 = 桌面端人工接手,内容未送达,但状态要跟上外部回合
+        throw { status: 409, message: '回合进行中，等本轮结束后再续喂' };
+      }
       if (/not active|no such session|not found/i.test(msg)) {
         setStatus(c, 'interrupted', 'session-dead', '会话已不存在，请重新派发');
         throw { status: 410, message: '会话已失效，已标记为中断 —— 请「重新派发」新建会话' };
@@ -739,8 +773,13 @@ async function feedChallenge(c, text) {
     sseSend({ type: 'refresh' });
     saveChallenges();
   } catch (e) {
-    s.turnOpen = false;
-    if (c.status !== 'interrupted') setStatus(c, previousStatus);
+    if (externalTurn) {
+      s.turnOpen = true;
+      setStatus(c, 'running', 'external-turn'); // 不能回滚成"无回合",否则外部回合的事件会被去重丢弃
+    } else {
+      s.turnOpen = false;
+      if (c.status !== 'interrupted') setStatus(c, previousStatus);
+    }
     throw e;
   } finally { pump(); }
 }
@@ -797,16 +836,21 @@ async function reconcile() {
   }
   pump();
 }
-// 对账后 running 但长期无事件的卡片 → idle(回合早已结束或状态误标)
-setInterval(() => {
+// 对账后 running 但长期无事件的卡片校正(回合早已结束或状态误标)。
+// turnOpen=false 说明本地根本没有进行中的回合,turnCompleted 会提前返回,
+// 必须直接落 idle,否则这张卡会永远停在 running。
+function correctStaleRunning() {
   for (const c of store.challenges) {
     if (c.status !== 'running' || !c._reconciledAt) continue;
     const s = sessions.get(c.sessionId);
-    if (s && now() - s.seenEventAt > 120000 && now() - c._reconciledAt > 120000) {
-      c._reconciledAt = 0; turnCompleted(c, null);
-    }
+    if (s && now() - s.seenEventAt <= 120000) continue;
+    if (c._reconciledAt && now() - c._reconciledAt <= 120000) continue;
+    c._reconciledAt = 0;
+    if (s && s.turnOpen) turnCompleted(c, null);
+    else setStatus(c, 'idle', 'turn-completed');
   }
-}, 30000);
+}
+setInterval(correctStaleRunning, 30000);
 
 // app-server 进程死亡 → 会话随之死亡
 zc.onDeath = () => {
@@ -918,10 +962,15 @@ function validateExtra(board, extra) {
 const routes = [];
 const route = (method, pattern, handler) => routes.push({ method, pattern, handler });
 
+let pageCache = { mtimeMs: NaN, html: null }; // mtime 未变直接复用;stat 失败(NaN≠NaN)强制重读,页面缺失要报错而非静默空页
 route('GET', /^\/$/, async (req, res) => {
-  const html = fs.readFileSync(PAGE_FILE);
-  res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
-  res.end(html);
+  let mtimeMs = null;
+  try { mtimeMs = fs.statSync(PAGE_FILE).mtimeMs; } catch {}
+  if (mtimeMs !== pageCache.mtimeMs || !pageCache.html) pageCache = { mtimeMs, html: fs.readFileSync(PAGE_FILE) };
+  res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store',
+    'X-Frame-Options': 'DENY',          // 防点击劫持:页面按钮有派发/删除等高危操作
+    'Referrer-Policy': 'no-referrer' }); // 防令牌经引用头外泄
+  res.end(pageCache.html);
 });
 route('GET', /^\/favicon\.ico$/, async (req, res) => { res.writeHead(204); res.end(); });
 
@@ -940,7 +989,7 @@ route('GET', /^\/api\/state$/, async (req, res) => {
       try { const recovered = diskLogTail(c); if (!s.rb.tail(1)) s.rb.push(recovered); s.logError = null; }
       catch (e) { s.logError = '日志读取失败: ' + e.message; }
     }
-    try { o.logTail = s ? s.rb.tail(8000) : diskLogTail(c); }
+    try { o.logTail = s ? s.rb.tail(8000) : diskLogTailCached(c); }
     catch (e) { o.logTail = ''; o.logError = '日志读取失败: ' + e.message; }
     if (s?.logError) o.logError = s.logError;
     const qi = queue.indexOf(c.id);
@@ -1044,6 +1093,7 @@ route('DELETE', /^\/api\/challenges\/(c_[0-9a-f]+)$/, async (req, res, m) => {
   const qi = queue.indexOf(c.id); if (qi >= 0) queue.splice(qi, 1);
   indexer.deleteTask(c);
   sessions.delete(c.sessionId);
+  logTailCache.delete(c.id);
   store.challenges = store.challenges.filter(x => x.id !== c.id);
   saveChallenges();
   sseSend({ type: 'refresh' });

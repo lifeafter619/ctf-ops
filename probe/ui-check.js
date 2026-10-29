@@ -68,13 +68,14 @@ async (page) => {
   });
   check(repairedTerminal, 'an empty open terminal must display logs restored after a read failure');
   check(await page.locator('.qcard [name^="qf_"]').count() === 3, 'quick entry must render every custom field');
-  const terminal = await page.evaluate(() => {
+  const terminal = await page.evaluate(async () => {
     const c = ST.challenges[1], t = ensureTerm(c); c.logTail = ''; t.items = []; t.inited = false;
     toggleTerm(c); termAppend(c, 'alpha'); termAppend(c, 'beta\nsecond'); termAppend(c, ' line');
+    await new Promise(r => requestAnimationFrame(() => r())); // 终端渲染按帧合批
     return [...els.get(c.id).querySelectorAll('.term-body .ln')].map(e => e.textContent).join('\n');
   });
   check(terminal === 'alphabeta\nsecond line', 'terminal must append every chunk to the correct line');
-  const bounded = await page.evaluate(() => {
+  const bounded = await page.evaluate(async () => {
     const c = ST.challenges[1], t = ensureTerm(c); c.logTail = ''; t.items = []; t.inited = false; t.open = false;
     toggleTerm(c);
     termAppend(c, 'x'.repeat(150000) + '\n');
@@ -83,8 +84,10 @@ async (page) => {
     termAppend(c, 'tail line\n');
     const total = t.items.reduce((n, i) => n + (i.s ? i.s.length : 0), 0);
     const body = els.get(c.id).querySelector('.term-body');
+    await new Promise(r => requestAnimationFrame(() => r()));
     const kept = body.textContent.includes('tail line');
     termAppend(c, ' after\n');
+    await new Promise(r => requestAnimationFrame(() => r()));
     return { total, kept, resumed: body.textContent.includes('after') };
   });
   check(bounded.total <= 300000 && bounded.kept && bounded.resumed, 'terminal buffer must stay bounded and keep appending after trimming');
