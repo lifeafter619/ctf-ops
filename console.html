@@ -297,7 +297,7 @@ details.tline summary:hover{color:var(--dim)}
 <div id="boot"><div class="bx">
   <h1>CTF<i>·</i>OPS</h1>
   <p>输入访问令牌进入调度台<br><span class="hint" style="letter-spacing:.05em">令牌见 console.js 启动日志 · data/config.json</span></p>
-  <input id="boot-token" placeholder="访问令牌" autofocus>
+  <input id="boot-token" type="password" autocomplete="current-password" placeholder="访问令牌" autofocus title="令牌见 console.js 启动日志，可粘贴后回车">
   <button class="btn acc" id="boot-go">进入</button>
 </div></div>
 
@@ -923,8 +923,9 @@ function refreshCardShell(c) {
   const t = terms.get(c.id);
   const live = card.querySelector('.term-h .live');
   if (t && t.items.length) {
-    const txt = t.items.map(i => i.s || '').join('').trimEnd().split('\n').pop();
-    live.textContent = txt.slice(-90);
+    let text = '';
+    for (let i = t.items.length - 1; i >= 0 && text.length < 500; i--) text = (t.items[i].s || '') + text;
+    live.textContent = text.trimEnd().split('\n').pop().slice(-90);
   } else if (c.logTail) live.textContent = c.logTail.trimEnd().split('\n').pop().slice(-90);
   termCaret(c, running);
 }
@@ -990,7 +991,8 @@ function termAppend(c, delta) {
   const box = card.querySelector('.term-body');
   if (t.open) renderTermInc(t, box);
   const live = card.querySelector('.term-h .live');
-  live.textContent = (last && last.k === 'text' ? last.s : delta).trimEnd().split('\n').pop().slice(-90);
+  // 只看尾部:流式高频增量下不做全量字符串拼接
+  live.textContent = (last && last.k === 'text' ? last.s.slice(-400) : delta).trimEnd().split('\n').pop().slice(-90);
 }
 function termMark(c, kind, value) {
   const t = ensureTerm(c);

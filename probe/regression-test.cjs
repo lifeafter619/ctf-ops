@@ -21,7 +21,7 @@ function harness(t) {
     setTimeout: (fn, ms) => { const timer = setTimeout(fn, ms); timers.add(timer); return timer; },
     clearTimeout, setInterval: () => 0, clearInterval,
   });
-  const app = vm.runInContext(source.slice(0, boundary) + '\n({store, zc, sessions, queue, indexer, server, INDEX_REQUIRED_COLS, makeFlagWindow, newChallenge, mirrorMeta, dispatchChallenge, stopChallenge, feedChallenge, turnStarted, turnCompleted, appendDelta, reconcile})', context);
+  const app = vm.runInContext(source.slice(0, boundary) + '\n({store, zc, sessions, queue, indexer, server, INDEX_REQUIRED_COLS, makeFlagWindow, newChallenge, mirrorMeta, dispatchChallenge, stopChallenge, feedChallenge, turnStarted, turnCompleted, appendDelta, reconcile, sseClients, sseSend})', context);
   app.store.load();
   app.indexer.ok = false;
   app.zc.down = false;
@@ -528,3 +528,52 @@ test('one unsafe log cannot block session reconciliation or queue recovery', asy
   const recovered = (await api(app, 'GET', '/api/state')).body.challenges.find(c => c.id === bad.id);
   assert.ok(!recovered.logError); assert.equal(recovered.logTail, 'repaired output');
 });
+
+test('stopping a task while app-server is down lands the state locally', async t => {
+  const app = harness(t), c = app.add('offline-stop');
+  c.sessionId = 'sess_offline'; c.status = 'running';
+  const original = app.zc.req;
+  app.zc.req = async () => { throw { code: 'PROC_DOWN', message: 'app-server 未运行' }; };
+  await app.stopChallenge(c);
+  app.zc.req = original;
+  assert.equal(c.status, 'failed');
+  assert.ok(c.timeline.some(e => e.event === 'stopped'));
+});
+
+test('SSE drops clients once their write buffer exceeds the bound', t => {
+  const app = harness(t);
+  const dead = { socket: { writableLength: 5 * 1024 * 1024 }, write() {}, destroyed: false, destroy() { this.destroyed = true; } };
+  const alive = { socket: { writableLength: 0 }, bytes: 0, write(d) { this.bytes += d.length; }, destroyed: false, destroy() { this.destroyed = true; } };
+  app.sseClients.add(dead); app.sseClients.add(alive);
+  app.sseSend({ type: 'refresh' });
+  assert.equal(app.sseClients.has(dead), false);
+  assert.equal(dead.destroyed, true);
+  assert.equal(app.sseClients.has(alive), true);
+  app.sseSend({ type: 'refresh' });
+  assert.ok(alive.bytes > 0);
+  alive.write = () => { throw new Error('socket gone'); };
+  app.sseSend({ type: 'refresh' });
+  assert.equal(app.sseClients.has(alive), false);
+});
+
+test('repeated index writes within the window reuse one backup snapshot', t => {
+  const app = harness(t);
+  const dbPath = path.join(app.root, '.zcode', 'v2', 'tasks-index.sqlite');
+  fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+  const db = new DatabaseSync(dbPath);
+  const dir = path.join(app.root, 'data', 'index-backups');
+  try {
+    db.exec('CREATE TABLE tasks (' + app.INDEX_REQUIRED_COLS.map(name => name + ' TEXT').join(',') + ')');
+    app.indexer.ok = null;
+    const c = app.add('backup-throttle');
+    c.sessionId = 'sess_backup'; c.status = 'running';
+    app.indexer.insertTask(c, c.sessionId, '', 'fixture/model');
+    c.status = 'idle'; app.indexer.updateTask(c);
+    c.status = 'solved'; c.flag = 'flag{throttled}'; app.indexer.updateTask(c);
+    assert.equal(fs.readdirSync(dir).length, 1);
+    app.indexer._lastBackupAt = 0; // 窗口过后恢复每次写前备份
+    app.indexer.updateTask(c);
+    assert.equal(fs.readdirSync(dir).length, 2);
+  } finally { db.close(); }
+});
+

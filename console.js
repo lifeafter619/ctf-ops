@@ -264,7 +264,7 @@ class ZcClient {
       log('[zc] app-server 退出 code=' + code, sig || '');
       try { fs.unlinkSync(path.join(DATA_DIR, 'appserver.pid')); } catch {}
       this.down = true; this.proc = null;
-      for (const { reject } of this.pending.values()) reject({ code: 'PROC_DEAD', message: 'app-server 进程退出' });
+      for (const ent of this.pending.values()) { clearTimeout(ent.timer); ent.reject({ code: 'PROC_DEAD', message: 'app-server 进程退出' }); }
       this.pending.clear();
       if (this.wantUp && this.onDeath) this.onDeath();
       this._scheduleRestart();
@@ -342,6 +342,7 @@ const INDEX_REQUIRED_COLS = ['workspace_key', 'workspace_path', 'task_id', 'titl
 
 const indexer = {
   ok: null, // null=未校验 true=可用 false=禁用
+  _lastBackupAt: 0,
   _validateOnce() {
     if (this.ok !== null) return this.ok;
     try {
@@ -363,6 +364,13 @@ const indexer = {
       const files = fs.readdirSync(BACKUP_DIR).filter(f => f.endsWith('.bak') || f.includes('.bak-')).sort();
       while (files.length > 10) fs.unlinkSync(path.join(BACKUP_DIR, files.shift()));
     } finally { db.close(); }
+  },
+  _backupIfNeeded() {
+    // 30s 内连续写入复用同一快照:快照只为本控制台的自伤兜底,行数据可由 challenges.json 重建,
+    // 不必每次状态变更都全量 VACUUM(桌面索引可能几十 MB,高并发回合切换时会反复阻塞事件循环)
+    if (this._lastBackupAt && now() - this._lastBackupAt < 30000) return;
+    this._backup();
+    this._lastBackupAt = now();
   },
   _envRow(workspaceKey) {
     const db = new DatabaseSync(INDEX_DB, { readOnly: true });
@@ -386,7 +394,7 @@ const indexer = {
     const wsKey = store.config.workspace;
     this._retry(() => {
       const env = this._envRow(wsKey) || { workspace_key: wsKey, workspace_path: wsKey, project_id: null, host_id: 'local', root_path: wsKey };
-      this._backup();
+      this._backupIfNeeded();
       const db = new DatabaseSync(INDEX_DB);
       try {
         const t = now();
@@ -411,7 +419,7 @@ const indexer = {
     if (!this._validateOnce()) return;
     if (!c.sessionId || !c.sessionId.startsWith('sess_')) return;
     this._retry(() => {
-      this._backup();
+      this._backupIfNeeded();
       const db = new DatabaseSync(INDEX_DB);
       try {
         const t = now();
@@ -427,7 +435,7 @@ const indexer = {
     if (!this._validateOnce()) return;
     if (!c.sessionId || !c.sessionId.startsWith('sess_')) return;
     this._retry(() => {
-      this._backup();
+      this._backupIfNeeded();
       const db = new DatabaseSync(INDEX_DB);
       try { db.prepare(`DELETE FROM tasks WHERE task_id = ? AND substr(task_id,1,5)='sess_'`).run(c.sessionId); }
       finally { db.close(); }
@@ -744,15 +752,19 @@ async function stopChallenge(c) {
     setStatus(c, 'draft', 'unqueued');
     return;
   }
+  let procDown = false;
   if (c.sessionId) {
     let r;
     try { r = await zc.req('session/stop', { sessionId: c.sessionId }, 10000); }
-    catch (e) { throw httpError(502, '停止失败: ' + (e.message || e.code)); }
-    if (r.error) throw httpError(502, '停止失败: ' + (r.error.message || r.error.code));
+    catch (e) {
+      if (e.code !== 'PROC_DOWN') throw httpError(502, '停止失败: ' + (e.message || e.code));
+      procDown = true; // app-server 不在:会话已随之死亡,本地落状态即可,不再 502 打断操作
+    }
+    if (r && r.error) throw httpError(502, '停止失败: ' + (r.error.message || r.error.code));
   }
   const s = sessions.get(c.sessionId);
   if (s) s.turnOpen = false;
-  setStatus(c, 'failed', 'stopped');
+  setStatus(c, 'failed', 'stopped', procDown ? 'app-server 未运行，本地停止' : '');
   if (s) { const line = '\n■ 已手动停止\n'; s.rb.push(line); sseSend({ type: 'delta', challengeId: c.id, data: line }); }
   pump();
 }
@@ -810,11 +822,18 @@ zc.onDeath = () => {
 // SSE
 // ---------------------------------------------------------------------------
 const sseClients = new Set();
+const SSE_MAX_BUFFERED = 4 * 1024 * 1024; // 单客户端写缓冲上限:半死连接(TCP 零窗口)不会触发 close,靠此兜底防内存无限增长
+function sseDrop(res) { sseClients.delete(res); try { res.destroy(); } catch {} }
 function sseSend(obj) {
   const d = `data: ${JSON.stringify(obj)}\n\n`;
-  for (const res of sseClients) { try { res.write(d); } catch {} }
+  for (const res of sseClients) {
+    try {
+      res.write(d);
+      if (res.socket && res.socket.writableLength > SSE_MAX_BUFFERED) sseDrop(res);
+    } catch { sseDrop(res); }
+  }
 }
-setInterval(() => { for (const res of sseClients) { try { res.write(': ping\n\n'); } catch {} } }, 25000);
+setInterval(() => { for (const res of sseClients) { try { res.write(': ping\n\n'); } catch { sseDrop(res); } } }, 25000);
 
 // ---------------------------------------------------------------------------
 // HTTP 服务
@@ -838,8 +857,13 @@ const httpError = (status, message, extra) => Object.assign(new Error(message), 
 
 function readBody(req, limit = 2 * 1024 * 1024) {
   return new Promise((resolve, reject) => {
-    const chunks = []; let size = 0;
-    req.on('data', d => { size += d.length; if (size > limit) { reject(httpError(413, '请求体过大')); } else chunks.push(d); });
+    const chunks = []; let size = 0, over = false;
+    req.on('data', d => {
+      if (over) return;
+      size += d.length;
+      if (size > limit) { over = true; req.resume(); reject(httpError(413, '请求体过大')); return; } // 排空剩余数据,413 才能送达客户端
+      chunks.push(d);
+    });
     req.on('end', () => resolve(Buffer.concat(chunks)));
     req.on('aborted', () => reject(httpError(400, '请求已中断')));
     req.on('error', reject);
@@ -858,7 +882,12 @@ function checkToken(req, urlObj) {
   const h = req.headers.authorization || '';
   const bearer = h.startsWith('Bearer ') ? h.slice(7) : '';
   const q = urlObj.searchParams.get('token') || '';
-  return (bearer || q) === store.config.token;
+  const given = bearer || q;
+  if (!given || !store.config.token) return false;
+  // 双方先哈希成定长再 timingSafeEqual:常数时间比较,防逐字节定时推测 token
+  const a = crypto.createHash('sha256').update(given, 'utf8').digest();
+  const b = crypto.createHash('sha256').update(store.config.token, 'utf8').digest();
+  return crypto.timingSafeEqual(a, b);
 }
 
 // --- 题目 CRUD ---
@@ -1270,12 +1299,25 @@ server.listen(store.config.port, '0.0.0.0', () => {
   zc.start();
   setTimeout(() => { reconcile().catch(e => console.error('[reconcile]', e)); }, 3000);
 });
-process.on('SIGINT', () => {
-  log('退出中...');
-  zc.stop();
+function flushState() {
   store._save('challenges.json', store.challenges);
   store._save('boards.json', store.boards);
   store._save('templates.json', store.templates);
   store._save('config.json', store.config);
+}
+process.on('SIGINT', () => {
+  log('退出中...');
+  zc.stop();
+  flushState();
   process.exit(0);
+});
+// 崩溃兜底:未捕获异常先同步落盘状态再退出(防丢最后 500ms 的防抖数据);
+// 未处理的 rejection 只记录不退出——单点失败不该带走整场 CTF 的控制台
+process.on('uncaughtException', e => {
+  console.error('[fatal] 未捕获异常:', e && e.stack || e);
+  try { zc.stop(); flushState(); } catch {}
+  process.exit(1);
+});
+process.on('unhandledRejection', e => {
+  console.error('[warn] 未处理的 rejection:', e && (e.stack || e.message) || e);
 });
