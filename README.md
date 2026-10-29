@@ -28,6 +28,7 @@ node console.js
 - **板块** = 题型（Web/Misc/Pwn/Crypto/Reverse/Forensics，可在设置页增删改 + 自定义表单字段）。
 - **首页录入区编排**：每板块可配 0-8 个常驻**快速录入卡**（设置页 → 板块 → 数字），直接在卡里填题名/描述/URL/靶机、拖附件，回车或点「录入」即建题并上传，卡自动清空重用；板块可一键隐藏/恢复（设置页 👁）。
 - **主题**：顶栏按钮三态切换——跟随系统（默认）/ 浅色 / 深色，终端区恒为深底。
+- **布局**：板块按窗口宽度自动分列，窄屏纵向排列；顶栏操作自动换行。按钮、输入框和设置抽屉统一尺寸与主题颜色，支持键盘焦点和减少动画。
 - **录入**：题名即建 `tasks/<题名>/`；描述、URL、自定义字段（如靶机地址）随手填；附件拖进卡片 / 点击选择 / 聚焦后 Ctrl+V 粘贴截图，流式落盘。支持**连续录入**（回车提交、录完不清空）与**批量粘贴导入**（每行一题 `题名 | 描述 | URL`，重名行自动保留待改）。
 - **模板**：全局约定 + 每题型多变体（如「默认解题 / 仅本地分析」），`{{题名}} {{描述}} {{附件清单}} {{target}}` 等占位符合成完整提示词，设置页可编辑。
 - **派发**：一键建 zcode 会话（create → subscribe → setModel → setMode → send），并发闸（running 占槽 FIFO 排队），模型/模式按卡片可覆盖。桌面端任务列表实时出现该会话（indexer 直写）。
@@ -38,12 +39,15 @@ node console.js
 ## 状态机
 
 `draft → queued → running ⇄ idle → solved`；任意时刻可 `failed`（手动停止）/ `interrupted`（会话消亡）。
-running 占并发槽；idle/solved/failed/interrupted 不占；续喂不受闸限制。
+初始化和实际运行中的回合占并发槽；输出 flag 后回合尚未结束时仍占槽。回合结束后的 idle/solved/failed/interrupted 不占；续喂不受闸限制。
+
+附件上传完成后再派发；派发初始化或排队期间暂停上传，避免附件漏入提示词。上传中断会保留原附件。`meta.json`、`session.log` 与 Windows 保留文件名不能作为附件名。
 
 ## 安全红线
 
 - ⚠ **不要把 7891 暴露到公网**。无 HTTPS，token 是唯一防线，仅供内网 CTF 场景。
 - indexer 只允许触碰自己创建的 `sess_` 前缀行；写前备份到 `data/index-backups/`。
+- 索引备份使用 SQLite `VACUUM INTO` 创建含已提交 WAL 数据的完整快照；备份失败时跳过索引写入。损坏的运行数据会明确报错并停止启动，避免用空状态覆盖。
 - ⚠ SQLite 的 `LIKE 'sess_%'` 中 `_` 是通配符，会连 `session_` 原生行一起命中——前缀过滤必须用 `substr(task_id,1,5)='sess_'`（2026-10-29 事故教训，已写进 console.js 注释）。
 
 ## 目录
@@ -59,6 +63,17 @@ probe/            已验证探针（事件捕获/SQLite 写库/API 冒烟/E2E/�
 
 ## probe 说明（可执行验证脚本）
 
+安全的本地回归检查（零 npm 依赖，不调用真实模型，不修改桌面端数据）：
+
+```powershell
+node --check console.js
+node --test probe/regression-test.cjs
+```
+
+`regression-test.cjs` 在临时目录验证 REST、任务调度、流式 flag、失败恢复、附件原子替换及 SQLite 写入范围。`ui-check.js` 是 Playwright 浏览器回归函数，可通过 `browser_run_code_unsafe` 的 `filename` 参数运行；拦截所有 API，检查 320–1920px 布局、主题对比度、终端增量、焦点和设置按钮，截图写入 `output/playwright/`。
+
+下列原有探针涉及真实会话或桌面端索引，按需单独运行：
+
 | 脚本 | 用途 |
 |---|---|
 | `sqlite-write-test.cjs` | node:sqlite 直写索引库验证（备份保护下插删） |
@@ -73,5 +88,6 @@ probe/            已验证探针（事件捕获/SQLite 写库/API 冒烟/E2E/�
 
 - 文本增量必须先 `session/subscribe {sessionId, deliveryKind:"desktop-continuous"}`，随后 `session/event` 通知携带 `model.streaming {kind:"text_delta", delta}`；不订阅收不到任何文本。
 - 回合边界三信号（任一即可，需去重）：`turn.completed` / `operation-event kind=turn-completed` / `state.updated reason=prompt_completed`。
+- `FLAG:` 按完整行识别；最后一行没有换行时，在回合结束时补齐检测，避免流式分块把 flag 截断。
 - 派发后模型真正开始输出有 ~14s 延迟（建连+排队），属正常。
 - 反向请求自动应答：`session/requestRuntimePreferences` 回 `{nativeSearchEnhancementsEnabled:false}`，其余回 `{}`。

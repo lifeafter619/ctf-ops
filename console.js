@@ -12,6 +12,7 @@ const os = require('os');
 const crypto = require('crypto');
 const { spawn } = require('child_process');
 const { DatabaseSync } = require('node:sqlite');
+const { pipeline } = require('node:stream/promises');
 
 const ROOT = __dirname;
 const DATA_DIR = path.join(ROOT, 'data');
@@ -120,12 +121,17 @@ const store = {
     fs.mkdirSync(BACKUP_DIR, { recursive: true });
     const readJson = (f, fallback) => {
       try { return JSON.parse(fs.readFileSync(path.join(DATA_DIR, f), 'utf8')); }
-      catch { return fallback; }
+      catch (e) {
+        if (e.code === 'ENOENT') return fallback;
+        throw new Error(`无法读取 data/${f}，请修复文件后重启: ${e.message}`);
+      }
     };
     this.config = Object.assign(defaultConfig(), readJson('config.json', {}));
     this.boards = readJson('boards.json', null) || JSON.parse(JSON.stringify(DEFAULT_BOARDS));
     this.challenges = readJson('challenges.json', []);
     this.templates = readJson('templates.json', null) || DEFAULT_TEMPLATES();
+    if (!Array.isArray(this.boards) || !Array.isArray(this.challenges) || !this.templates.byBoard)
+      throw new Error('data/ 中的板块、题目或模板格式非法，请修复后重启');
     if (!this.config.token) this.config.token = crypto.randomBytes(24).toString('base64url');
     // 首启落盘默认值
     if (!fs.existsSync(path.join(DATA_DIR, 'config.json'))) this._save('config.json', this.config);
@@ -159,11 +165,12 @@ const challengeById = id => store.challenges.find(c => c.id === id);
 function sanitizeTitle(t) {
   let s = String(t || '').replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').trim();
   s = s.replace(/^[. ]+|[. ]+$/g, '').slice(0, 80).trim();
+  if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(s)) s = '_' + s;
   return s || 'untitled';
 }
 function sanitizeFileName(n) {
   let s = path.basename(String(n || 'file')).replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').trim();
-  s = s.replace(/^[. ]+/, '').slice(0, 120).trim();
+  s = s.replace(/^[. ]+|[. ]+$/g, '').slice(0, 120).replace(/[. ]+$/g, '');
   return s || 'file';
 }
 const challengeDir = c => path.join(TASKS_DIR, c.dir);
@@ -265,7 +272,9 @@ class ZcClient {
     });
   }
   async subscribe(sessionId) {
-    return this.req('session/subscribe', { sessionId, deliveryKind: 'desktop-continuous' }, 15000);
+    const r = await this.req('session/subscribe', { sessionId, deliveryKind: 'desktop-continuous' }, 15000);
+    if (r.error) throw Object.assign(new Error(r.error.message || '会话订阅失败'), { code: r.error.code });
+    return r;
   }
 }
 
@@ -295,7 +304,7 @@ function killOrphanAppServer() {
 // ⚠ SQLite LIKE 中 '_' 是单字符通配符:LIKE 'sess_%' 会连 session_ 原生行一起命中!
 //   一切前缀过滤必须用 substr(task_id,1,N)='xxx_' 精确比较(2026-10-29 事故教训)
 // ---------------------------------------------------------------------------
-const INDEX_REQUIRED_COLS = ['workspace_key', 'workspace_path', 'task_id', 'title', 'task_status', 'provider', 'mode', 'model',
+const INDEX_REQUIRED_COLS = ['workspace_key', 'workspace_path', 'task_id', 'title', 'task_status', 'provider', 'mode', 'model', 'last_unread_at',
   'created_at', 'updated_at', 'pinned', 'archived', 'deleted', 'title_overridden', 'meta_json',
   'host_id', 'root_path', 'project_id', 'cli_title', 'cli_title_source', 'cli_created_at', 'cli_updated_at',
   'cli_last_outcome', 'cli_deleted', 'handoff_pending'];
@@ -315,12 +324,14 @@ const indexer = {
     return this.ok;
   },
   _backup() {
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-') + '-' + rid(6);
+    const db = new DatabaseSync(INDEX_DB, { readOnly: true });
     try {
-      const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-      fs.copyFileSync(INDEX_DB, path.join(BACKUP_DIR, `tasks-index.sqlite.bak-${stamp}`));
+      // Copy through SQLite so committed WAL data is included in the snapshot.
+      db.prepare('VACUUM INTO ?').run(path.join(BACKUP_DIR, `tasks-index.sqlite.bak-${stamp}`));
       const files = fs.readdirSync(BACKUP_DIR).filter(f => f.endsWith('.bak') || f.includes('.bak-')).sort();
       while (files.length > 10) fs.unlinkSync(path.join(BACKUP_DIR, files.shift()));
-    } catch (e) { console.error('[idx] 备份失败(继续写):', e.message); }
+    } finally { db.close(); }
   },
   _envRow(workspaceKey) {
     const db = new DatabaseSync(INDEX_DB, { readOnly: true });
@@ -339,6 +350,7 @@ const indexer = {
     return undefined; // 设计§10:索引失败不影响会话本身
   },
   insertTask(c, sessionId, traceId, modelLabel) {
+    if (!sessionId || !sessionId.startsWith('sess_')) return;
     if (!this._validateOnce()) return;
     const wsKey = store.config.workspace;
     this._retry(() => {
@@ -368,6 +380,7 @@ const indexer = {
     if (!this._validateOnce()) return;
     if (!c.sessionId || !c.sessionId.startsWith('sess_')) return;
     this._retry(() => {
+      this._backup();
       const db = new DatabaseSync(INDEX_DB);
       try {
         const t = now();
@@ -383,6 +396,7 @@ const indexer = {
     if (!this._validateOnce()) return;
     if (!c.sessionId || !c.sessionId.startsWith('sess_')) return;
     this._retry(() => {
+      this._backup();
       const db = new DatabaseSync(INDEX_DB);
       try { db.prepare(`DELETE FROM tasks WHERE task_id = ? AND substr(task_id,1,5)='sess_'`).run(c.sessionId); }
       finally { db.close(); }
@@ -406,16 +420,17 @@ function makeFlagWindow(regexStr) {
   const real = new Set(), sus = new Set();
   return {
     feed(delta) {
-      win = (win + delta).slice(-200);
+      win += delta;
       const out = [];
       let m;
-      const re1 = /(?:^|\n)[ \t]*FLAG:[ \t]*(\S{1,128})/g;                       // 通道① 真命中
+      const re1 = /(?:^|\n)[ \t]*FLAG:[ \t]*(\S{1,128})[^\S\n]*(?=\r?\n)/g; // Complete lines only; a turn end flushes the final line.
       while ((m = re1.exec(win))) if (!real.has(m[1])) { real.add(m[1]); out.push({ kind: 'flag', value: m[1] }); }
       let re2; try { re2 = new RegExp(regexStr, 'g'); } catch { re2 = /flag\{[^}\s]{1,64}\}/g; }
       while ((m = re2.exec(win))) {                                              // 通道② 疑似
         if (!m[0]) { re2.lastIndex++; continue; }
         if (!sus.has(m[0]) && !real.has(m[0])) { sus.add(m[0]); out.push({ kind: 'suspect', value: m[0] }); }
       }
+      win = win.slice(-200);
       return out;
     },
   };
@@ -446,12 +461,8 @@ function appendDelta(c, delta) {
   sseSend({ type: 'delta', challengeId: c.id, data: delta });
   for (const hit of s.flagwin.feed(delta)) {
     if (hit.kind === 'flag' && c.flag !== hit.value) {
-      c.flag = hit.value; setStatus(c, 'solved', 'flag');
-      addTimeline(c, 'flag', hit.value);
-      indexer.updateTask(c); mirrorMeta(c);
+      c.flag = hit.value; setStatus(c, 'solved', 'flag', hit.value);
       sseSend({ type: 'flag', challengeId: c.id, data: hit.value });
-      sseSend({ type: 'status', challengeId: c.id, data: c.status });
-      saveChallenges();
     } else if (hit.kind === 'suspect') {
       addTimeline(c, 'suspect', hit.value);
       sseSend({ type: 'suspect', challengeId: c.id, data: hit.value });
@@ -464,7 +475,8 @@ function setStatus(c, status, event, note) {
   c.status = status;
   if (event) addTimeline(c, event, note);
   indexer.updateTask(c);
-  sseSend({ type: 'status', challengeId: c.id, data: status });
+  sseSend({ type: 'status', challengeId: c.id, data: status, active: c.status === 'running' || !!sessions.get(c.sessionId)?.turnOpen });
+  mirrorMeta(c);
   saveChallenges();
 }
 
@@ -481,14 +493,13 @@ function turnStarted(c) {
 function turnCompleted(c, payload) {
   const s = sessions.get(c.sessionId); if (!s) return;
   s.seenEventAt = now();
+  if (!s.turnOpen) return;
   s.turnOpen = false;
-  const t = now();
-  if (s._lastEnd && t - s._lastEnd < 5000) return; // turn.completed/prompt_completed/turn-completed 三信号去重
-  s._lastEnd = t;
+  appendDelta(c, '\n');
   const dur = payload && payload.duration ? ` (${Math.round(payload.duration / 1000)}s)` : '';
   const line = `\n— 回合结束${dur} —\n`;
   s.rb.push(line); sseSend({ type: 'delta', challengeId: c.id, data: line });
-  if (c.status === 'running') setStatus(c, c.flag ? 'solved' : 'idle', 'turn-completed');
+  if (c.status === 'running' || c.status === 'solved') setStatus(c, c.flag ? 'solved' : 'idle', 'turn-completed');
   pump(); // 有槽位空出则出队下一个
 }
 
@@ -524,7 +535,11 @@ const challengeBySession = sid => store.challenges.find(c => c.sessionId === sid
 
 // --- 队列与并发闸 ---
 const queue = []; // challengeId FIFO
-const runningCount = () => store.challenges.filter(c => c.status === 'running').length;
+const dispatches = new Set();
+const starting = new Set();
+const uploads = new Map();
+const turnActive = c => starting.has(c.id) || c.status === 'running' || !!sessions.get(c.sessionId)?.turnOpen;
+const runningCount = () => store.challenges.filter(turnActive).length;
 
 function enqueue(c) {
   c.status = 'queued';
@@ -534,12 +549,12 @@ function enqueue(c) {
   saveChallenges();
 }
 function pump() {
+  if (zc.down) return;
   while (queue.length && runningCount() < store.config.maxConcurrent) {
     const id = queue.shift();
     const c = challengeById(id);
     if (!c || c.status !== 'queued') continue;
     startSession(c).catch(e => {
-      setStatus(c, 'draft', 'dispatch-failed', e.message || String(e.code || e));
       sseSend({ type: 'error', challengeId: c.id, data: '派发失败: ' + (e.message || e.code || e) });
     });
   }
@@ -579,88 +594,132 @@ function renderPrompt(c) {
 }
 
 async function startSession(c) {
-  const WS = store.config.workspace;
-  const r = await zc.req('session/create', { workspace: { workspacePath: WS, workspaceKey: WS } }, 30000);
-  if (r.error) throw new Error('session/create: ' + (r.error.message || r.error.code));
-  const sid = r.result && r.result.session && r.result.session.sessionId;
-  const traceId = (r.result && r.result.session && r.result.session.traceId) || '';
-  if (!sid) throw new Error('session/create 未返回 sessionId');
-  try { await zc.subscribe(sid); } catch (e) { log('[zc] subscribe 失败(事件可能不可见):', e.message || e.code); }
+  const previous = { sessionId: c.sessionId, status: c.status, flag: c.flag, dispatchedAt: c.dispatchedAt };
+  dispatches.add(c.id);
+  starting.add(c.id); // Reserve a slot without overwriting the last durable session.
+  sseSend({ type: 'refresh' });
+  let sid;
+  try {
+    const WS = store.config.workspace;
+    const r = await zc.req('session/create', { workspace: { workspacePath: WS, workspaceKey: WS } }, 30000);
+    if (r.error) throw new Error('session/create: ' + (r.error.message || r.error.code));
+    sid = r.result && r.result.session && r.result.session.sessionId;
+    const traceId = (r.result && r.result.session && r.result.session.traceId) || '';
+    if (!sid) throw new Error('session/create 未返回 sessionId');
+    await zc.subscribe(sid);
 
-  const m = c.model || store.config.defaultModel;
-  const modelParam = { providerId: m.providerId, modelId: m.modelId, options: { reasoningLevel: m.reasoningLevel || 'high' } };
-  const sm = await zc.req('session/setModel', { sessionId: sid, model: modelParam });
-  if (sm.error) throw new Error('setModel: ' + (sm.error.message || sm.error.code));
-  const sd = await zc.req('session/setMode', { sessionId: sid, mode: c.mode || 'yolo' });
-  if (sd.error) log('[zc] setMode 警告:', sd.error.message || sd.error.code);
+    const m = c.model || store.config.defaultModel;
+    const modelParam = { providerId: m.providerId, modelId: m.modelId, options: { reasoningLevel: m.reasoningLevel || 'high' } };
+    const sm = await zc.req('session/setModel', { sessionId: sid, model: modelParam });
+    if (sm.error) throw new Error('setModel: ' + (sm.error.message || sm.error.code));
+    const sd = await zc.req('session/setMode', { sessionId: sid, mode: c.mode || 'yolo' });
+    if (sd.error) throw new Error('setMode: ' + (sd.error.message || sd.error.code));
 
-  trackSession(sid, c);
-  const prompt = renderPrompt(c);
-  const se = await zc.req('session/send', { sessionId: sid, content: prompt });
-  if (se.error) throw new Error('session/send: ' + (se.error.message || se.error.code));
-
-  const old = c.sessionId;
-  c.sessionId = sid; c.status = 'running'; c.dispatchedAt = now();
-  addTimeline(c, old ? 'redispatched' : 'dispatched', old ? `旧会话 ${old}` : '');
-  {
-    const s = sessions.get(sid);
-    const line = old ? `\n↻ 重新派发，新会话建立中…\n` : `\n⏳ 会话已建立，模型连接中（首字通常需十几秒）…\n`;
+    const prompt = renderPrompt(c);
+    c.sessionId = sid; c.flag = null;
+    const s = trackSession(sid, c);
+    s.turnOpen = true;
+    setStatus(c, 'running');
+    const line = previous.sessionId ? '\n↻ 重新派发，新会话已建立…\n' : '\n⏳ 会话已建立，模型连接中…\n';
     s.rb.push(line); sseSend({ type: 'delta', challengeId: c.id, data: line });
+    const se = await zc.req('session/send', { sessionId: sid, content: prompt });
+    if (se.error) throw new Error('session/send: ' + (se.error.message || se.error.code));
+
+    const old = previous.sessionId;
+    c.dispatchedAt = now();
+    if (old) sessions.delete(old);
+    addTimeline(c, old ? 'redispatched' : 'dispatched', old ? `旧会话 ${old}` : '');
+    const modelLabel = `${m.providerId}/${m.modelId}`;
+    indexer.insertTask(c, sid, traceId, modelLabel);
+    indexer.updateTask(c);
+    mirrorMeta(c);
+    sseSend({ type: 'refresh' });
+    saveChallenges();
+    log(`[dispatch] ${c.title} → ${sid} (${modelLabel})`);
+  } catch (e) {
+    if (sid) {
+      sessions.delete(sid);
+      try { await zc.req('session/stop', { sessionId: sid }, 10000); } catch {}
+    }
+    Object.assign(c, previous);
+    setStatus(c, previous.status === 'queued' ? 'draft' : previous.status, 'dispatch-failed', e.message || e.code);
+    throw e;
+  } finally {
+    starting.delete(c.id);
+    dispatches.delete(c.id);
+    sseSend({ type: 'refresh' });
+    pump();
   }
-  const modelLabel = `${m.providerId}/${m.modelId}`;
-  indexer.insertTask(c, sid, traceId, modelLabel);
-  mirrorMeta(c);
-  sseSend({ type: 'status', challengeId: c.id, data: 'running' });
-  saveChallenges();
-  log(`[dispatch] ${c.title} → ${sid} (${modelLabel})`);
 }
 
 async function dispatchChallenge(c, force) {
-  if (c.status === 'running') throw { status: 409, message: '回合进行中，先停止再重新派发' };
+  if (turnActive(c) || dispatches.has(c.id)) throw { status: 409, message: '正在派发或回合进行中，先停止再重新派发' };
   if (c.status === 'queued') throw { status: 409, message: '已在队列中' };
-  if (!fs.existsSync(challengeDir(c))) fs.mkdirSync(challengeDir(c), { recursive: true });
-  if (!force) {
-    const pre = await precheckModel(c);
-    if (!pre.ok) throw { status: 400, precheck: true, message: pre.msg };
-  }
-  if (runningCount() >= store.config.maxConcurrent) { enqueue(c); return { queued: true }; }
-  await startSession(c);
-  return { ok: true };
+  if (uploads.has(c.id)) throw httpError(409, '附件仍在上传，请上传完成后派发');
+  dispatches.add(c.id);
+  try {
+    if (!fs.existsSync(challengeDir(c))) fs.mkdirSync(challengeDir(c), { recursive: true });
+    if (!force) {
+      const pre = await precheckModel(c);
+      if (!pre.ok) throw { status: 400, precheck: true, message: pre.msg };
+    }
+    if (runningCount() >= store.config.maxConcurrent) { enqueue(c); return { queued: true }; }
+    await startSession(c);
+    return { ok: true };
+  } finally { dispatches.delete(c.id); }
 }
 
 async function feedChallenge(c, text) {
+  if (turnActive(c) || dispatches.has(c.id)) throw httpError(409, '回合进行中，等本轮结束后再续喂');
   if (!c.sessionId) throw { status: 409, message: '尚未派发过' };
   if (c.status === 'interrupted') throw { status: 409, message: '原会话已中断，请重新派发' };
   if (c.status === 'draft' || c.status === 'queued') throw { status: 409, message: '卡片未在会话中' };
   let s = sessions.get(c.sessionId);
   if (!s) s = trackSession(c.sessionId, c);
-  const r = await zc.req('session/send', { sessionId: c.sessionId, content: text }, 15000);
-  if (r.error) {
-    const code = r.error.code, msg = r.error.message || '';
-    if (code === -32010 || /already running/i.test(msg)) throw { status: 409, message: '回合进行中，等本轮结束后再续喂' };
-    if (/not active|no such session|not found/i.test(msg)) {
-      setStatus(c, 'interrupted', 'session-dead', '会话已不存在，请重新派发');
-      throw { status: 410, message: '会话已失效，已标记为中断 —— 请「重新派发」新建会话' };
+  const previousStatus = c.status;
+  s.turnOpen = true;
+  setStatus(c, 'running');
+  try {
+    const r = await zc.req('session/send', { sessionId: c.sessionId, content: text }, 15000);
+    if (r.error) {
+      const code = r.error.code, msg = r.error.message || '';
+      if (code === -32010 || /already running/i.test(msg)) throw { status: 409, message: '回合进行中，等本轮结束后再续喂' };
+      if (/not active|no such session|not found/i.test(msg)) {
+        setStatus(c, 'interrupted', 'session-dead', '会话已不存在，请重新派发');
+        throw { status: 410, message: '会话已失效，已标记为中断 —— 请「重新派发」新建会话' };
+      }
+      throw { status: 502, message: 'session/send: ' + (msg || code) };
     }
-    throw { status: 502, message: 'session/send: ' + (msg || code) };
-  }
-  c.status = 'running'; // idle/solved/failed → running(flag 保留)
-  addTimeline(c, 'manual-message', text.slice(0, 120));
-  const echo = `\n▶ 续喂: ${text}\n`;
-  s.rb.push(echo); sseSend({ type: 'delta', challengeId: c.id, data: echo });
-  sseSend({ type: 'status', challengeId: c.id, data: 'running' });
-  saveChallenges();
+    addTimeline(c, 'manual-message', text.slice(0, 120));
+    const echo = `\n▶ 续喂: ${text}\n`;
+    s.rb.push(echo); sseSend({ type: 'delta', challengeId: c.id, data: echo });
+    indexer.updateTask(c);
+    mirrorMeta(c);
+    sseSend({ type: 'refresh' });
+    saveChallenges();
+  } catch (e) {
+    s.turnOpen = false;
+    if (c.status !== 'interrupted') setStatus(c, previousStatus);
+    throw e;
+  } finally { pump(); }
 }
 
 async function stopChallenge(c) {
+  if (dispatches.has(c.id)) throw httpError(409, '会话正在初始化，请稍后停止');
   if (c.status === 'queued') { // 取消排队
     const qi = queue.indexOf(c.id); if (qi >= 0) queue.splice(qi, 1);
     setStatus(c, 'draft', 'unqueued');
     return;
   }
-  if (c.sessionId) { try { await zc.req('session/stop', { sessionId: c.sessionId }, 10000); } catch (e) { log('[stop]', e.message || e.code); } }
-  setStatus(c, 'failed', 'stopped');
+  if (c.sessionId) {
+    let r;
+    try { r = await zc.req('session/stop', { sessionId: c.sessionId }, 10000); }
+    catch (e) { throw httpError(502, '停止失败: ' + (e.message || e.code)); }
+    if (r.error) throw httpError(502, '停止失败: ' + (r.error.message || r.error.code));
+  }
   const s = sessions.get(c.sessionId);
+  if (s) s.turnOpen = false;
+  setStatus(c, 'failed', 'stopped');
   if (s) { const line = '\n■ 已手动停止\n'; s.rb.push(line); sseSend({ type: 'delta', challengeId: c.id, data: line }); }
   pump();
 }
@@ -668,9 +727,12 @@ async function stopChallenge(c) {
 // --- 启动对账与自愈 ---
 async function reconcile() {
   log('[reconcile] 开始对账', store.challenges.filter(c => c.sessionId).length, '张有会话的卡片');
-  const jobs = store.challenges.filter(c => (c.status === 'running' || c.status === 'idle' || c.status === 'queued') && c.sessionId);
+  for (const c of store.challenges) {
+    if (c.status === 'running' && !c.sessionId && !starting.has(c.id)) setStatus(c, 'draft', 'dispatch-failed', '启动时会话初始化未完成，请重新派发');
+  }
+  const jobs = store.challenges.filter(c => c.status !== 'draft' && c.status !== 'queued' && c.sessionId);
   // 队列恢复
-  for (const c of store.challenges) if (c.status === 'queued') { queue.push(c.id); sseSend({ type: 'status', challengeId: c.id, data: 'queued' }); }
+  for (const c of store.challenges) if (c.status === 'queued' && !queue.includes(c.id)) { queue.push(c.id); sseSend({ type: 'status', challengeId: c.id, data: 'queued' }); }
   for (const c of jobs) {
     let alive = false;
     for (let i = 0; i < 3 && !alive; i++) {
@@ -732,15 +794,19 @@ const httpError = (status, message, extra) => Object.assign(new Error(message), 
 function readBody(req, limit = 2 * 1024 * 1024) {
   return new Promise((resolve, reject) => {
     const chunks = []; let size = 0;
-    req.on('data', d => { size += d.length; if (size > limit) { reject(httpError(413, '请求体过大')); req.destroy(); } else chunks.push(d); });
+    req.on('data', d => { size += d.length; if (size > limit) { reject(httpError(413, '请求体过大')); } else chunks.push(d); });
     req.on('end', () => resolve(Buffer.concat(chunks)));
+    req.on('aborted', () => reject(httpError(400, '请求已中断')));
     req.on('error', reject);
   });
 }
 async function readJsonBody(req) {
   const buf = await readBody(req);
   if (!buf.length) return {};
-  try { return JSON.parse(buf.toString('utf8')); } catch { throw httpError(400, 'JSON 解析失败'); }
+  let body;
+  try { body = JSON.parse(buf.toString('utf8')); } catch { throw httpError(400, 'JSON 解析失败'); }
+  if (!body || typeof body !== 'object' || Array.isArray(body)) throw httpError(400, '请求体必须为 JSON 对象');
+  return body;
 }
 
 function checkToken(req, urlObj) {
@@ -794,7 +860,7 @@ route('GET', /^\/api\/stream$/, async (req, res, m, urlObj) => {
 
 route('GET', /^\/api\/state$/, async (req, res) => {
   const challenges = store.challenges.map(c => {
-    const o = { ...c, _reconciledAt: undefined };
+    const o = { ...c, _reconciledAt: undefined, turnActive: turnActive(c) };
     const s = c.sessionId && sessions.get(c.sessionId);
     if (s) o.logTail = s.rb.tail(8000);
     const qi = queue.indexOf(c.id);
@@ -845,26 +911,33 @@ route('PUT', /^\/api\/challenges\/(c_[0-9a-f]+)$/, async (req, res, m) => {
   const c = challengeById(m[1]); if (!c) throw httpError(404, '题目不存在');
   const body = await readJsonBody(req);
   const board = boardById(c.boardId);
+  if (dispatches.has(c.id)) throw httpError(409, '派发初始化中，请稍后修改题目');
+  const extra = body.extra !== undefined ? validateExtra(board, body.extra) : c.extra;
+  if (body.mode !== undefined && !['yolo', 'build', 'plan'].includes(body.mode)) throw httpError(400, 'mode 非法');
+  if (body.model != null && (typeof body.model !== 'object' || typeof body.model.providerId !== 'string' || !body.model.providerId.trim() || typeof body.model.modelId !== 'string' || !body.model.modelId.trim()))
+    throw httpError(400, 'model 需 providerId/modelId');
   if (body.title !== undefined) {
     const title = String(body.title).trim();
     if (!title) throw httpError(400, '题名不能为空');
     const newDir = sanitizeTitle(title);
     if (newDir !== c.dir) {
+      if (turnActive(c) || uploads.has(c.id)) throw httpError(409, '回合或上传进行中，请结束后改名');
       const newPath = path.join(TASKS_DIR, newDir);
       if (fs.existsSync(newPath)) throw httpError(409, `目录 tasks/${newDir}/ 已存在`);
       try { if (fs.existsSync(challengeDir(c))) fs.renameSync(challengeDir(c), newPath); else fs.mkdirSync(newPath, { recursive: true }); }
       catch (e) { throw httpError(500, '目录改名失败: ' + e.message); }
-      for (const a of c.attachments) a.diskPath = `tasks/${newDir}/${a.origName}`;
+      for (const a of c.attachments) a.diskPath = `tasks/${newDir}/${path.basename(a.diskPath)}`;
       c.dir = newDir;
     }
     c.title = title;
   }
   if (body.desc !== undefined) c.desc = String(body.desc);
   if (body.url !== undefined) c.url = String(body.url);
-  if (body.extra !== undefined) c.extra = validateExtra(board, body.extra);
-  if (body.mode !== undefined) { if (!['yolo', 'build', 'plan'].includes(body.mode)) throw httpError(400, 'mode 非法'); c.mode = body.mode; }
+  c.extra = extra;
+  if (body.mode !== undefined) c.mode = body.mode;
   if (body.model !== undefined) c.model = body.model || null;
   if (body.variantId !== undefined) c.variantId = body.variantId || null;
+  indexer.updateTask(c);
   mirrorMeta(c); saveChallenges();
   sseSend({ type: 'refresh' });
   json(res, 200, { ok: true, challenge: c });
@@ -872,9 +945,10 @@ route('PUT', /^\/api\/challenges\/(c_[0-9a-f]+)$/, async (req, res, m) => {
 
 route('DELETE', /^\/api\/challenges\/(c_[0-9a-f]+)$/, async (req, res, m) => {
   const c = challengeById(m[1]); if (!c) throw httpError(404, '题目不存在');
-  if (c.status === 'running') throw httpError(409, '回合进行中，先停止');
+  if (turnActive(c) || dispatches.has(c.id) || uploads.has(c.id)) throw httpError(409, '派发、回合或上传进行中，请结束后删除');
   const qi = queue.indexOf(c.id); if (qi >= 0) queue.splice(qi, 1);
   indexer.deleteTask(c);
+  sessions.delete(c.sessionId);
   store.challenges = store.challenges.filter(x => x.id !== c.id);
   saveChallenges();
   sseSend({ type: 'refresh' });
@@ -884,19 +958,30 @@ route('DELETE', /^\/api\/challenges\/(c_[0-9a-f]+)$/, async (req, res, m) => {
 // 附件上传(流式落盘)
 route('PUT', /^\/api\/challenges\/(c_[0-9a-f]+)\/attachments$/, async (req, res, m, urlObj) => {
   const c = challengeById(m[1]); if (!c) throw httpError(404, '题目不存在');
-  const rawName = urlObj.searchParams.get('name') || req.headers['x-file-name'] || '';
-  let name; try { name = sanitizeFileName(decodeURIComponent(String(rawName))); } catch { name = 'file'; }
-  if (!name || name === '.') throw httpError(400, '文件名非法');
+  if (dispatches.has(c.id) || c.status === 'queued') throw httpError(409, '派发或排队中，请取消排队或初始化完成后上传');
+  const queryName = urlObj.searchParams.get('name');
+  let rawName = queryName;
+  if (rawName == null) {
+    try { rawName = decodeURIComponent(String(req.headers['x-file-name'] || '')); }
+    catch { throw httpError(400, '文件名编码非法'); }
+  }
+  if (!rawName) throw httpError(400, '文件名必填');
+  const name = sanitizeFileName(rawName);
+  if (/^(meta\.json|session\.log)$/i.test(name) || /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(name))
+    throw httpError(400, '文件名为系统保留名称，请改名后上传');
   fs.mkdirSync(challengeDir(c), { recursive: true });
   const disk = path.join(challengeDir(c), name);
-  const existing = c.attachments.find(a => a.origName === name);
-  await new Promise((resolve, reject) => {
-    const ws = fs.createWriteStream(disk);
-    req.pipe(ws);
-    ws.on('finish', resolve);
-    ws.on('error', reject);
-    req.on('error', reject);
-  });
+  const temporary = path.join(challengeDir(c), '.upload-' + rid(12) + '.tmp');
+  uploads.set(c.id, (uploads.get(c.id) || 0) + 1);
+  try {
+    await pipeline(req, fs.createWriteStream(temporary, { flags: 'wx' }));
+    fs.renameSync(temporary, disk);
+  } finally {
+    try { fs.unlinkSync(temporary); } catch {}
+    const remaining = uploads.get(c.id) - 1;
+    if (remaining) uploads.set(c.id, remaining); else uploads.delete(c.id);
+  }
+  const existing = c.attachments.find(a => a.origName.toLowerCase() === name.toLowerCase());
   let size = 0; try { size = fs.statSync(disk).size; } catch {}
   if (existing) { existing.size = size; }
   else c.attachments.push({ origName: name, diskPath: `tasks/${c.dir}/${name}`, size });
@@ -908,10 +993,11 @@ route('PUT', /^\/api\/challenges\/(c_[0-9a-f]+)\/attachments$/, async (req, res,
 route('DELETE', /^\/api\/challenges\/(c_[0-9a-f]+)\/attachments\/(\d+)$/, async (req, res, m) => {
   const c = challengeById(m[1]); if (!c) throw httpError(404, '题目不存在');
   const idx = Number(m[2]);
+  if (uploads.has(c.id)) throw httpError(409, '附件上传进行中，请稍后删除');
   const a = c.attachments[idx];
   if (!a) throw httpError(404, '附件不存在');
+  try { fs.unlinkSync(path.join(ROOT, a.diskPath)); } catch (e) { if (e.code !== 'ENOENT') throw e; }
   c.attachments.splice(idx, 1);
-  try { fs.unlinkSync(path.join(ROOT, a.diskPath)); } catch {}
   mirrorMeta(c); saveChallenges();
   sseSend({ type: 'refresh' });
   json(res, 200, { ok: true });
@@ -919,7 +1005,7 @@ route('DELETE', /^\/api\/challenges\/(c_[0-9a-f]+)\/attachments\/(\d+)$/, async 
 
 route('POST', /^\/api\/challenges\/(c_[0-9a-f]+)\/dispatch$/, async (req, res, m) => {
   const c = challengeById(m[1]); if (!c) throw httpError(404, '题目不存在');
-  const body = await readJsonBody(req).catch(() => ({}));
+  const body = await readJsonBody(req);
   const r = await dispatchChallenge(c, !!(body && body.force));
   json(res, 200, r);
 });
@@ -1008,7 +1094,7 @@ route('GET', /^\/api\/config$/, async (req, res) => {
 });
 route('PUT', /^\/api\/config$/, async (req, res) => {
   const body = await readJsonBody(req);
-  const cfg = store.config;
+  const cfg = { ...store.config };
   if (body.port !== undefined) { const p = Number(body.port); if (!Number.isInteger(p) || p < 1 || p > 65535) throw httpError(400, 'port 非法'); cfg.port = p; }
   if (body.zcodeCli !== undefined) cfg.zcodeCli = String(body.zcodeCli).trim();
   if (body.workspace !== undefined) cfg.workspace = String(body.workspace).trim();
@@ -1021,13 +1107,17 @@ route('PUT', /^\/api\/config$/, async (req, res) => {
     cfg.defaultModel = { providerId: String(d.providerId), modelId: String(d.modelId), reasoningLevel: String(d.reasoningLevel || 'high') };
   }
   if (body.defaultMode !== undefined) { if (!['yolo', 'build', 'plan'].includes(body.defaultMode)) throw httpError(400, 'defaultMode 非法'); cfg.defaultMode = body.defaultMode; }
+  store.config = cfg;
   saveConfig(); sseSend({ type: 'refresh' });
+  pump();
   json(res, 200, { ok: true, note: 'port/zcodeCli/workspace 变更后需重启 console.js 生效' });
 });
 route('POST', /^\/api\/config\/reset-token$/, async (req, res) => {
   store.config.token = crypto.randomBytes(24).toString('base64url');
   saveConfig();
   json(res, 200, { ok: true, token: store.config.token });
+  for (const client of sseClients) client.end();
+  sseClients.clear();
 });
 
 // --- 渠道/模型清单(读 provider_config.json,不含密钥) ---
@@ -1073,13 +1163,15 @@ const saveTemplates = () => store.saveSoon('templates');
 const saveConfig = () => store.saveSoon('config');
 
 const server = http.createServer(async (req, res) => {
-  const urlObj = new URL(req.url, 'http://x');
-  const pathname = decodeURIComponent(urlObj.pathname);
+  let pathname = req.url;
   try {
+    const urlObj = new URL(req.url, 'http://x');
+    try { pathname = decodeURIComponent(urlObj.pathname); }
+    catch { throw httpError(400, 'URL 编码非法'); }
     for (const r of routes) {
       const m = pathname.match(r.pattern);
       if (m && (r.method === req.method || (r.method === 'GET' && req.method === 'HEAD'))) {
-        const isPublic = pathname === '/' || pathname === '/favicon.ico' || pathname === '/api/stream';
+        const isPublic = pathname === '/' || pathname === '/favicon.ico';
         if (!isPublic && !checkToken(req, urlObj)) return json(res, 401, { error: '未授权：token 缺失或错误' });
         await r.handler(req, res, m, urlObj);
         return;
@@ -1089,7 +1181,7 @@ const server = http.createServer(async (req, res) => {
   } catch (e) {
     const status = e.status || 500;
     if (status >= 500) console.error('[http]', pathname, e);
-    if (!res.headersSent) json(res, status, { error: e.message || String(e) });
+    if (!res.headersSent) json(res, status, { error: e.message || String(e), precheck: e.precheck || undefined });
     else try { res.end(); } catch {}
   }
 });
