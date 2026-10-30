@@ -38,6 +38,7 @@ for c in python3 pip3 gdb gdb-multiarch checksec ROPgadget ropper one_gadget sec
 done
 python3 -c "import pwn, Crypto, sympy, z3" 2>/dev/null && echo "OK  pylibs pwn/Crypto/sympy/z3" || echo "--  pylibs pwn/Crypto/sympy/z3（部分缺失）"
 python3 --version
+source /opt/miniforge3/bin/activate sage 2>/dev/null && sage --version 2>/dev/null | head -1 || echo "--  sage（conda 环境未找到）"
 WSLEOF
 else
   echo "本机无 wsl"

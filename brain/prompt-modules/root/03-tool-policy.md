@@ -71,4 +71,5 @@ artifacts/<purpose>.notes.md
 ## MCP 与代理兜底
 - MCP 不可用不阻塞主链；用本地 CLI fallback，并在 `state.md` / `evidence.md` 记原因。
 - 常见 fallback：`playwright`→`curl/httpx/katana`；`pcap`→`tshark/tcpdump`；`ida`→`r2/objdump/strings`；搜索类 MCP→WebFetch/`curl`。
+- WSL 环境里的预装工具：SageMath 10.7 在 conda 环境 `sage` 中，调用方式 `wsl -d Ubuntu-24.04 -- bash -lc 'source /opt/miniforge3/bin/activate sage && sage 脚本.sage'`；gdb-multiarch/ROPgadget/one_gadget/binwalk/tshark 已在 WSL PATH 上，直接 `wsl -d Ubuntu-24.04 -- bash -c '...'` 调用。
 - 本地/容器/`127.0.0.1`/`*.local` 交互若 502 或超时，先绕过代理：`--noproxy '*'` 或清理 `HTTP_PROXY`/`HTTPS_PROXY` 后复测。

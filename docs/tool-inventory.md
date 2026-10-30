@@ -47,12 +47,33 @@ wsl -d Ubuntu-24.04 -- bash -c "pip3 install --user pycryptodome gmpy2 pwn inito
 
 | 方向 | 组件 | 方式 |
 | --- | --- | --- |
-| Crypto 深水 | SageMath | WSL 里 mamba/conda 装（`conda create -n sage -c conda-forge sagemath`）；旧 `install-sage-workspace.sh` 思路参考，路径全部要改 |
+| Crypto 深水 | SageMath | ✅ **已预装无需装**：WSL `/opt/miniforge3/envs/sage`（v10.7，实测 factor/det 正常）。调用：`wsl -d Ubuntu-24.04 -- bash -lc 'source /opt/miniforge3/bin/activate sage && sage ...'` |
 | Pwn 深水 | pwninit、glibc-all-in-one、qemu 交叉调试 | WSL 手工装 |
 | 取证深水 | stegseek（强爆 steghide）、testdisk/photorec、bulk_extractor | WSL apt / podman 镜像（旧框架 `build-bulk-extractor-image.sh` 思路可复刻到 podman） |
 | Windows/AD 题 | impacket-suite、NetExec | `pip install impacket`；NetExec 走 WSL pipx |
 | 移动题 | jadx、apktool、android build-tools | Windows exe 下载；WSL 亦可用 |
 | 内网/MB | msf（旧框架走 Docker 镜像） | podman 拉 `metasploitframework/metasploit-framework`，wrapper 思路照旧 |
+
+## 空间账本（2026-10-30 实测）
+
+现状：C 盘 401G 总量剩 63G（85% 用），D 盘 552G 剩 46G（92% 用）。WSL 虚拟盘 `ext4.vhdx` 19G 在 C 盘（内部实际用 17G）。
+
+| 安装项 | 落点 | 实测/估算体积 |
+| --- | --- | --- |
+| A. Windows pip 批 | C 盘 site-packages | ~150-200MB（web3+androguard 是大头） |
+| B. Windows exe（不含 nuclei） | PATH 目录（可放 D 盘省 C 盘） | ~90MB；加 nuclei+模板 ~300MB |
+| C. WSL apt 批（实测 62 包） | C 盘 vhdx 增长 | **457MB**；含 qemu-user-static 到 **587MB**（qemu 仅跨架构 pwn 需要，可砍） |
+| D. SageMath | — | **0，已预装 5.4G 环境**（WSL 内，早前已装好） |
+
+推荐组合 A+C(不含 qemu) ≈ **650MB**，全部装齐也只在 1GB 量级——工具安装本身对 C 盘 63G 余量没有压力。
+
+真正值得回收的空间（按收益排序）：
+1. **D:\vshare\ctf 旧 VM 离线环境 ~4.3G**（.ctf-pydeps 2.1G / .ctf-tools 1.1G / .ctf-wheelhouse 620M / .ctf-prefix 519M）——旧 VM 专属，新体系已不使用；另 archive 308M + 旧题目录 ~1.5G 可按需清。最多回收 ~5.8G（D 盘）。
+2. **C 盘 Temp 3.4G**（`%LOCALAPPDATA%\Temp`，常规 Windows 临时文件清理）。
+3. **pip 缓存 691M**（`pip cache purge`）。
+4. **WSL 内部 ~6G**：conda 包缓存 3.5G（`conda clean -a`）+ Go 构建缓存 1.2G（`go clean -cache`）+ /var/log 835M + apt 缓存 ~600M。⚠ vhdx 删文件不会自动缩，要让 C 盘真正回血需 `wsl --shutdown` 后 `Optimize-VHD -Mode Full`（管理员）或 diskpart compact；不 compact 也可当作未来安装余量。
+
+Sage 已预装这个发现同时把 P1 最大的安装项变成了零成本。
 
 ### P2 —— 观望
 - Burp + burp-cn-mcp（旧框架有 wrapper）：重型 web 手工测试才需要，playwright + mitmproxy(pip) 先顶。
