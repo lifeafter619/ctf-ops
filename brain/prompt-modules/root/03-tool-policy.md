@@ -71,5 +71,18 @@ artifacts/<purpose>.notes.md
 ## MCP 与代理兜底
 - MCP 不可用不阻塞主链；用本地 CLI fallback，并在 `state.md` / `evidence.md` 记原因。
 - 常见 fallback：`playwright`→`curl/httpx/katana`；`pcap`→`tshark/tcpdump`；`ida`→`r2/objdump/strings`；搜索类 MCP→WebFetch/`curl`。
-- WSL 环境里的预装工具：SageMath 10.7 在 conda 环境 `sage` 中，调用方式 `wsl -d Ubuntu-24.04 -- bash -lc 'source /opt/miniforge3/bin/activate sage && sage 脚本.sage'`；gdb-multiarch/ROPgadget/one_gadget/binwalk/tshark 已在 WSL PATH 上，直接 `wsl -d Ubuntu-24.04 -- bash -c '...'` 调用。
+
+## 本机工具位图（2026-10-30 装齐，动手前可跑 `bash brain/tools/env-check.sh` 核对）
+
+**native（Windows / Git Bash）**：
+- pip CLI：`ropper`、`ROPgadget`、`checksec`（checksec.py，ELF/PE 都支持，位置参数不是 --file）、`pydisasm`（跨版本 pyc 反汇编，uncompyle6 在 Py3.13 宿主不可用）、`pwn` 等 pwntools CLI。
+- python 库：pwntools、pycryptodome、sympy、z3、gmpy2、angr 之外的全套基础 + web3、androguard、dpkt、pyzbar、stegano、xdis、volatility3、rapidocr、frida。⚠ `lief` 被 checksec-py 硬钉在 0.16.6，不要随意升级。
+- PATH 目录 `C:\Users\lenovo\.ctf-bin`：`7za`（无 rar，rar 走 WSL `unar`）、`exiftool`、`ffuf`、`gobuster`、`nuclei`（模板在 `%USERPROFILE%\nuclei-templates`）、`sqlite3`、`upx`。会话看不到 PATH 时用绝对路径调用。
+- pwntools/ROPgadget 部分脚本在 `C:\Users\lenovo\AppData\Roaming\Python\Python313\Scripts`（同样在用户 PATH）。
+
+**WSL（`wsl -d Ubuntu-24.04 -- bash -s < 脚本` 或 `-c '...'`；仓库路径 `/mnt/c/Users/lenovo/Desktop/ctf-web-zcode`）**：
+- 直接可用：`gdb`/`gdb-multiarch`（ELF 动态调试首选）、`r2`、`ROPgadget`、`one_gadget`、`seccomp-tools`、`upx`、`binwalk`、`foremost`、`exiftool`、`steghide`、`zbarimg`、`unar`（rar/通用解包）、`tshark`、`nmap`、`sqlmap`、`john`、`gobuster`、`qemu-x86_64-static`（注意 `-static` 后缀）、`gcc/make/patchelf`。
+- python3.12：pwntools（`process()` 打本地 ELF 必须在 WSL 跑）、pycryptodome、gmpy2、sympy、z3。
+- `sage` 已做成全局包装器，直接 `wsl -d Ubuntu-24.04 -- sage 脚本.sage`（v10.7）。
+- ⚠ WSL 里 `wsl -- bash -c 'for..$var..'` 的循环变量会被吞，复杂脚本用 `bash -s` + stdin 传入；PEP 668 限制下 pip 补库用 `pip3 install --user --break-system-packages` 或找 apt 同名包（注意 apt 的 pycryptodome 装的是 `Cryptodome` 命名空间）。
 - 本地/容器/`127.0.0.1`/`*.local` 交互若 502 或超时，先绕过代理：`--noproxy '*'` 或清理 `HTTP_PROXY`/`HTTPS_PROXY` 后复测。

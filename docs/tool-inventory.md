@@ -1,6 +1,8 @@
 # CTF 工具环境盘点与补装建议（2026-10-30）
 
-结论先行：**基础层已够用**（Windows Python 3.13 已装 28 个 CTF 库 + node + git-bash 工具链 + WSL Ubuntu-24.04）；**重型工具分层补装**——Web/取证走 Windows 单文件 exe 与 pip，Pwn/动态调试走 WSL。巡检随时可跑：`bash brain/tools/env-check.sh`。
+> **P0 已于 2026-10-30 全部装齐并逐项验证通过**，实录见文末「安装实录」。P1 按方向需要再补。
+
+结论先行：**基础层已够用**（Windows Python 3.13 已装 28+ 个 CTF 库 + node + git-bash 工具链 + WSL Ubuntu-24.04）；**重型工具分层补装**——Web/取证走 Windows 单文件 exe 与 pip，Pwn/动态调试走 WSL。巡检随时可跑：`bash brain/tools/env-check.sh`。Agent 可读的工具调用说明在 `brain/prompt-modules/root/03-tool-policy.md`「本机工具位图」一节。
 
 ## 现状清单
 
@@ -74,6 +76,37 @@ wsl -d Ubuntu-24.04 -- bash -c "pip3 install --user pycryptodome gmpy2 pwn inito
 4. **WSL 内部 ~6G**：conda 包缓存 3.5G（`conda clean -a`）+ Go 构建缓存 1.2G（`go clean -cache`）+ /var/log 835M + apt 缓存 ~600M。⚠ vhdx 删文件不会自动缩，要让 C 盘真正回血需 `wsl --shutdown` 后 `Optimize-VHD -Mode Full`（管理员）或 diskpart compact；不 compact 也可当作未来安装余量。
 
 Sage 已预装这个发现同时把 P1 最大的安装项变成了零成本。
+
+## 安装实录（2026-10-30，P0 全量完成并验证）
+
+### 落点与体积
+| 内容 | 位置 | 体积 |
+| --- | --- | --- |
+| Windows pip 批：ropper 1.13.13 / ROPgadget 7.7 / checksec.py 0.7.5 / pyzbar / stegano / xdis 6.3.0 / dpkt / web3 8.0 / androguard 4.1.4 | `AppData\Roaming\Python\Python313`（用户 site-packages，与既有 pwntools 同区） | 用户区共 ~915M（含既有库） |
+| 单文件工具：7za 23.01 / exiftool 13.60 / ffuf 2.3.0 / gobuster 3.8.2 / nuclei 3.11.1 / sqlite3 3.54 / upx 5.3.0 | `C:\Users\lenovo\.ctf-bin` | 199M |
+| nuclei 模板库 | `%USERPROFILE%\nuclei-templates` | ~88M |
+| WSL apt 批：radare2 / upx / steghide / zbar / qemu-user-static / nmap / sqlmap / john / gobuster / ruby + seccomp-tools 1.7.1 gem + unar | WSL vhdx（C 盘） | ~600M |
+| WSL python：pycryptodome（Crypto 命名空间）/ gmpy2 | WSL `~/.local` | ~20M |
+| SageMath 全局包装器 `/usr/local/bin/sage` | WSL | 0（复用既有 5.4G conda 环境） |
+
+**PATH 生效条件**：已追加到用户 PATH 的两个目录 `C:\Users\lenovo\.ctf-bin` 与 `...\Roaming\Python\Python313\Scripts`（ROPgadget/pwntools CLI 所在）。**只对改动后新启动的进程生效**——重启 console.js 后新派发的 Agent 会话可直接用短名；旧进程/当前会话请用绝对路径调用。
+
+### 验证结果（全部通过）
+native：ropper/ROPgadget/checksec（PE 与 ELF 双测）/pydisasm/pyzbar/dpkt/web3/androguard/stegano/xdis 导入全绿；frida 17.23.3 在 websockets 被升到 17.3 后实测仍正常。ctf-bin：7 个 exe 版本输出正常。WSL：gdb-multiarch/r2/nmap 7.94/sqlmap 1.8.4/john/steghide 0.5.1/zbarimg/upx/qemu-x86_64-static 8.2.2/seccomp-tools 1.7.1/unar/sage 10.7 包装器全绿；pwntools `import pwn` ✓、`from Crypto.Cipher import AES` ✓、gmpy2 ✓。
+
+### 安装坑（后续维护必读）
+1. **PyPI 无 `checksecpy` 包**，正确名字是 `checksec.py`；且 pip 事务式解析会因单个包名错误中止整批安装。
+2. **checksec-py 硬钉 `lief==0.16.6`**：它安装时会把已有 lief 降级。已回退并保持 0.16.6——升级 lief 前先看这个 pin。
+3. **web3 8.0 把 websockets 升到 17.3**，frida-tools 声明要求 <14；实测 frida CLI 正常，但若将来 frida 抽风，先怀疑这里。
+4. **WSL 的 PEP 668**：裸 `pip3 install` 被拒，用 `pip3 install --user --break-system-packages` 或 apt 同名包；**apt 的 `python3-pycryptodome` 装的是 `Cryptodome` 命名空间**（pycryptodomex 变体），要 `Crypto` 命名空间必须走 pip。
+5. **qemu 二进制在 noble 上带 `-static` 后缀**（`qemu-x86_64-static`），不是裸 `qemu-x86_64`。
+6. **seccomp-tools 是 Ruby gem**，需要 `ruby-dev` 才能编译 racc 依赖，裸 ruby 装不上。
+7. **`wsl.exe` 传参坑**：`wsl -- bash -c 'for c in ...; do $c ...'` 这类循环变量会被吞成空，复杂命令一律 `bash -s` + stdin heredoc 传入。
+8. **exiftool.exe 必须和 `exiftool_files/` 目录放在一起**（它的 perl 运行库），只拷 exe 会坏。
+9. 7-Zip 装的是 extra 包的 `7za.exe`（不支持 rar）；rar 解压统一走 WSL `unar`。
+
+### 遗留（P1，按需再补）
+pwninit、glibc-all-in-one、stegseek、testdisk/photorec、impacket/NetExec、jadx/apktool、msf(podman)、Burp。
 
 ### P2 —— 观望
 - Burp + burp-cn-mcp（旧框架有 wrapper）：重型 web 手工测试才需要，playwright + mitmproxy(pip) 先顶。
