@@ -1,0 +1,45 @@
+# Agent 大脑（brain/）—— 从 D:\vshare\ctf 旧框架移植说明
+
+2026-10-30 从旧 CTF Agent 工作区 `D:\vshare\ctf`（为 Linux VM + codex CLI 设计）移植到本控制台仓库。
+旧框架的"大脑"（规则体系 + 方法论 + 分类记忆）挂接到控制台派发的 zcode 会话上。
+
+## 接入机制
+
+- 派发会话的 workspace = 仓库根目录（`data/config.json` 的 `config.workspace`）。
+- 仓库根 `AGENTS.md` 是被派发 Agent 的路由入口（zcode 从 workspace 自动加载；同时全局模板第 1 条也显式要求先读它，双保险）。
+- 全局模板（console.js `T_GLOBAL` / data/templates.json）负责：身份、`FLAG: ` 协议行、只读边界、图片 OCR 降级约定。
+- `brain/` 是 Agent 的按需知识库：路由模块（root）、分类深水区（categories）、技术类比记忆（memory）、工具脚本（tools）。
+
+## 移植映射
+
+| 旧框架 | 新位置 | 改动 |
+| --- | --- | --- |
+| `AGENTS.md`（路由入口） | `/AGENTS.md` | 模式判定改为 挑战/快问/维护 三态；flag 输出协议 `[FLAG]`→`FLAG: `（控制台自动判定行）；状态目录 `.ctf-state`→题目录 `tasks/<题名>/`；删 start_ctf_task/quick_solve 相关流程 |
+| `prompt-modules/root/00-decision-quick.md` | `brain/prompt-modules/root/` | 路径改写；短题豁免简化 |
+| `prompt-modules/root/00-decision-and-logic.md` | 同上 | 仅路径改写 |
+| `prompt-modules/root/01-core-rules.md` | 同上 | 重写状态/隔离规则为控制台模型；yaml 配置摘要同步 |
+| `prompt-modules/root/03-tool-policy.md` | 同上 | MCP 指向本环境实际配置（playwright/ida/搜索类/context7）；删 mcp-on-demand |
+| `prompt-modules/root/04-flag-postprocess.md` | 同上 | 重写：交互式"两位数字后处理"→ 自主收尾 + 续喂点名 |
+| `prompt-modules/root/05-memory-writeup-env.md` | 同上 | 状态路径改题目录；memory 写回改追加式；环境检查由续喂触发 |
+| `prompt-modules/root/06-long-horizon-memory.md` | 同上 | 重写：删 identity 恢复引擎（控制台续喂/重派发承担）；保留 state/evidence/checkpoint 模板与上下文压力协议 |
+| `prompt-modules/categories/*.md`（11 分类 + _common） | `brain/prompt-modules/categories/` | 路径改写；_common 收口段适配 `FLAG: ` 协议。分类含控制台板块之外的 ai/blockchain/mobile/osint/hardware——misc 题露出相应特征时读 |
+| `memory/*.md`（分类类比库 + index） | `brain/memory/` | 路径改写；删 workspace-maintenance.md（旧仓库复位日志，无移植价值） |
+| `scripts/flag_extract.py` | `brain/tools/flag_extract.py` | `--flag-line` 输出改 `FLAG: <value>` |
+| `scripts/state_note.py` | `brain/tools/state_note.py` | 原样（state-dir 通用） |
+| `scripts/new_artifact_dir.sh` | `brain/tools/new_artifact_dir.sh` | 原样 |
+| `scripts/web_source_hunt.sh` | `brain/tools/web_source_hunt.sh` | 用法文案路径改题目录 |
+| （新增）`brain/tools/env-check.sh` | — | 改自旧 `check-ctf-offline-env.sh` 思路：native + WSL 双环境巡检 |
+
+## 未移植（及原因）
+
+- `scripts/start_ctf_task.sh`、`ctf_state_identity.py`、`quick_solve.sh`、`reset_competition_baseline.py`、`prompt_lint.py` 等：旧框架的 task_id/槽位/基线体系被控制台的 challenges.json + tasks/<题名>/ + 模板系统取代。
+- `.ctf-micromamba/`、`.ctf-wheelhouse/`、`.ctf-pydeps/`、`activate-ctf-offline-python.sh`、各 install 脚本：绑定旧 VM 的 HGFS 共享目录与 `/home/lf619/.codex` 原生路径，无法迁移；离线环境思路见 docs/tool-inventory.md 重新落地。
+- `.claude/settings.local.json` 工具白名单：Claude Code 专用；本环境派发模式为 yolo + zcode 自身权限体系。
+- MCP wrapper 脚本（pyghidra/burp-cn/mcp-on-demand 等）：pyghidra→已由 ida MCP 覆盖；playwright/搜索已内置；burp 如需要再评估。
+- `templates/challenge-slots/*.md`（题面事实字段清单）：控制台的板块自定义字段 + 模板占位符承担同等职责。
+
+## 维护约定
+
+- `brain/` 与根 `AGENTS.md` 对派发 Agent **只读**；维护改动手工进行。
+- Agent 解题沉淀的技术套路按 05 模块条件追加进 `brain/memory/`（追加式小编辑，多题并发时避免重排）。
+- 修改 brain 模块后，用 `grep -rn "scripts/\|active_state_dir\|\[FLAG\]\|start_ctf_task" brain/` 检查是否有旧引用残留。

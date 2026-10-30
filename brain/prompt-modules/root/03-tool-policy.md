@@ -1,0 +1,74 @@
+# 根模块：工具 / MCP / 搜索策略
+
+仅在需要决定“先调什么能力”时读取。
+
+## 决策顺序
+```text
+分类详细模块 → 对应 skill → 现成工具/MCP → 抽象化资料查询 → 短胶水脚本 → 重型枚举/爆破/手搓
+```
+
+默认开题不加载大型 skill；只有进入题型深水区、陌生框架/CVE/平台细节或工具选择不确定时，才按上面顺序读取。
+
+## 强制规则
+- 工具优先，脚本兜底；成熟工具能覆盖 70% 以上工作时先用工具。
+- 本地附件、源码、运行时、流量、反编译结果还能产证据时，不用联网代替本地分析。
+- 直接访问题目给出的 URL/IP/端口属于题目交互；仍按 scope、低噪声、非 DoS。
+- 联网只查通用资料：官方文档、协议、框架行为、CVE、工具用法。禁止搜题名、比赛名、附件名/hash、靶机、flag 片段、实例标识、长报错、源码长片段或 `writeup/solve/flag` 组合；OSINT 可搜实体本身，但不得组合答案导向词。
+- 搜索结果只是待验证线索，必须回到当前题证据复核。
+- 复杂 Web 前端线索不足时，优先 `brain/tools/web_source_hunt.sh --output <题目录>/artifacts/web-source-hunt-<ts>`，或定向 `dirsearch/ffuf` 查备份、源码包、`jar/war/zip/map`、配置。
+- 当前题所有临时文件、脚本、payload、导出结果、扫描输出、解包目录和中间工件，默认只写入当前题 `题目录/artifacts/`；禁止把题目临时文件散落到仓库根目录、其他题目录或全局 `/tmp`。系统缓存例外，但证据必须复制回工件目录。
+- 当前假设至少 `Medium`，或动作是极低成本区分验证时，才上工具/脚本继续；L0/L1 bootstrap 例外。
+- 子 agent 只接独立附件 triage、独立入口首轮验证、资料搜索等低耦合任务；主链 exploit 和高影响结论本地复核。
+
+## 工具动作成本
+| 等级 | 类型 | 示例 | 门槛 |
+|---|---|---|---|
+| L0 | 被动本地事实 | `file`、`strings`、`readelf`、`checksec`、`exiftool`、`rg` | 默认允许 |
+| L1 | 低噪声交互 | 首页/JS/robots、`curl -I`、少量高价值路径、单次 banner | 默认允许 |
+| L2 | 定向枚举/验证 | 小字典目录、定向备份/源码、指定参数 `sqlmap`、少量 oracle | 需要 `Medium` 或区分理由 |
+| L3 | 重扫描/爆破 | 大字典、高并发、口令爆破、全站扫描、大量 oracle | 需要 `High/Medium` 理由、限速、落盘 |
+| L4 | 破坏/越界风险 | 删除状态、改远端业务数据、DoS、scope 外访问 | 默认禁止；题内必要也要确认 |
+
+L2+ 前写清：验证哪个假设、成功/失败改变什么、如何限噪和控副作用。能用 L0/L1 区分时不上 L2/L3。
+
+## 远程扫描默认限流
+- L1：单点或少量高价值路径；同一目标默认不超过 20 请求。
+- L2：小字典/小后缀；默认并发 `<= 10`，速率 `<= 30 req/s`，超时 `5-10s`。
+- L3：大字典、全站扫描、口令爆破、大量 oracle 前必须有 `High/Medium` 理由；默认并发 `<= 5`，速率 `<= 10 req/s`，完整输出落到 `题目录/artifacts/`。
+- 禁止无界递归、无限重试、超高并发和 DoS 压力；扩大范围前说明为什么 L1/L2 不够。
+
+## Artifacts 命名规范
+统一写入 `题目录/artifacts/`：
+```text
+artifacts/<phase>-<tool>-<YYYYmmdd-HHMMSS>/
+artifacts/<purpose>.raw
+artifacts/<purpose>.filtered
+artifacts/<purpose>.notes.md
+```
+`phase` 用 `triage/enum/exploit/decode/solve/evidence`。原始输出 `.raw`，筛选 `.filtered`，人工结论 `.notes.md`；`state.md` / `evidence.md` 只记路径、筛选命令、关键命中和结论；同一工具多轮运行不得覆盖旧工件。
+
+## 搜索抽象化协议
+联网前写出技术点，删除题名、靶机、附件名/hash、flag、实例标识、独特报错等题目特征，改写成脱离本题也成立的问题。若问题只有保留唯一词才成立，本质是在搜答案，禁止联网。做过抽象化搜索后，把“搜什么、删了哪些题目特征、待验证线索”记入 `题目录`。
+
+| 禁止 | 允许 |
+|---|---|
+| `某比赛 某题 writeup` | `Apache 2.4.49 path traversal alias bypass` |
+| `114.66.24.221:31262 solve` | `Flask send_file path traversal common misconfigurations` |
+| `附件.zip sha256 题解` | `Unicode escape bypass validation blind SQL oracle` |
+
+## 常见触发
+| 场景 | 优先项 |
+|---|---|
+| 陌生框架/CVE/参数 | 官方文档（context7）/ 抽象化搜索 / 对应分类模块 |
+| 动态页面/浏览器状态/抓包 | `playwright` MCP |
+| 二进制静态分析 | `ida` MCP；兜底 `r2`/`objdump` |
+| 公开题解/原型题情报 | 搜索类 MCP（exa/tavily/firecrawl），须遵守搜索抽象化协议 |
+| 编码/破解/Web/Pwn/Reverse | CyberChef、`john/hashcat`、`httpx/ffuf/sqlmap`、`checksec/pwntools`、`ida`/`ghidra`/`jadx` |
+
+## 执行前自检
+验证哪个假设？成功/失败改变什么？有没有更便宜替代？是否被题面、历史经验或搜索诱导？是否越界、破坏现场、污染状态或响应 `Anti-Agent cue`？答不清就不执行重操作。
+
+## MCP 与代理兜底
+- MCP 不可用不阻塞主链；用本地 CLI fallback，并在 `state.md` / `evidence.md` 记原因。
+- 常见 fallback：`playwright`→`curl/httpx/katana`；`pcap`→`tshark/tcpdump`；`ida`→`r2/objdump/strings`；搜索类 MCP→WebFetch/`curl`。
+- 本地/容器/`127.0.0.1`/`*.local` 交互若 502 或超时，先绕过代理：`--noproxy '*'` 或清理 `HTTP_PROXY`/`HTTPS_PROXY` 后复测。
