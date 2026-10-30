@@ -33,6 +33,7 @@ node console.js
 - **布局**：板块按窗口宽度自动分列，窄屏纵向排列；顶栏操作自动换行。按钮、输入框和设置抽屉统一尺寸与主题颜色，支持键盘焦点和减少动画。
 - **录入**：题名即建 `tasks/<题名>/`；描述、URL、自定义字段（如靶机地址）随手填；附件拖进卡片 / 点击选择 / 聚焦后 Ctrl+V 粘贴截图，流式落盘。支持**连续录入**（回车提交、录完不清空）与**批量粘贴导入**（每行一题 `题名 | 描述 | URL`，重名行自动保留待改）。
 - **模板**：全局约定 + 每题型多变体（如「默认解题 / 仅本地分析」），`{{题名}} {{描述}} {{附件清单}} {{target}}` 等占位符合成完整提示词，设置页可编辑。
+- **Agent 大脑**：仓库根 `AGENTS.md`（路由大脑，派发会话自动加载）+ `brain/`（决策协议/分类深水区/技术类比记忆/工具脚本），自旧 CTF Agent 框架移植，见 `docs/agent-brain.md`；工具环境盘点见 `docs/tool-inventory.md`。
 - **派发**：一键建 zcode 会话（create → subscribe → setModel → setMode → send），并发闸（running 占槽 FIFO 排队），模型/模式按卡片可覆盖。桌面端任务列表实时出现该会话（indexer 直写）。
 - **实时指挥**：SSE 推送文本增量进卡片终端（环形缓冲 + session.log 全量落盘，回合中即时落盘）；flag 双通道检测——`FLAG: <内容>` 专用行自动判定 solved（金色横幅 + 终端整行金色 + 提示音），裸 `flag{...}` 正则命中终端内金色 mark 提示；随时续喂一句话（idle/solved 卡片同会话继续）。卡片「动态」面板展示最近事件时间线。
 - **日志与附件**：重启后从磁盘恢复最近的日志；终端栏可下载完整日志，点击附件名可下载原文件。下载由浏览器直接流式保存，校验当前令牌和实际文件路径。单题日志读取异常会显示提示，并在修复后恢复，其他题目与队列继续工作。
@@ -59,9 +60,11 @@ node console.js
 ```
 console.js        服务端全部逻辑（单文件零依赖）
 console.html      前端页面（原生 JS，无构建）
+AGENTS.md         派发 Agent 的路由大脑（常驻硬规则 + 标准流程）
+brain/            Agent 按需知识库：prompt-modules(root+分类) / memory / tools
 data/             运行时状态 + 索引备份（勿提交 git）
 tasks/<题名>/      附件 + meta.json + session.log（Agent 的解题现场）
-docs/             设计文档 console-design.md + 协议实测 zcode-integration.md
+docs/             设计文档 console-design.md + 协议实测 zcode-integration.md + agent-brain.md + tool-inventory.md
 probe/            已验证探针（事件捕获/SQLite 写库/API 冒烟/E2E/重启恢复）
 ```
 
