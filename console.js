@@ -102,7 +102,7 @@ function defaultConfig() {
     token: crypto.randomBytes(24).toString('base64url'),
     zcodeCli: 'D:/Zcode/resources/glm/zcode.cjs',
     workspace: ROOT,
-    defaultModel: { providerId: 'zai-api', modelId: 'GLM-5.3', reasoningLevel: 'high' },
+    defaultModel: { providerId: 'zai-api', modelId: 'GLM-5.3-Flash', reasoningLevel: 'high' },
     defaultMode: 'yolo',
     maxConcurrent: 4,
     flagRegex: 'flag\\{[^}\\s]{1,64}\\}',
@@ -354,9 +354,23 @@ function killOrphanAppServer() {
 //   一切前缀过滤必须用 substr(task_id,1,N)='xxx_' 精确比较(2026-10-29 事故教训)
 // ---------------------------------------------------------------------------
 const INDEX_REQUIRED_COLS = ['workspace_key', 'workspace_path', 'task_id', 'title', 'task_status', 'provider', 'mode', 'model', 'last_unread_at',
-  'created_at', 'updated_at', 'pinned', 'archived', 'deleted', 'title_overridden', 'meta_json',
+  'created_at', 'updated_at', 'pinned', 'archived', 'deleted', 'title_overridden', 'searchable_text', 'meta_json',
   'host_id', 'root_path', 'project_id', 'cli_title', 'cli_title_source', 'cli_created_at', 'cli_updated_at',
   'cli_last_outcome', 'cli_deleted', 'handoff_pending'];
+
+// 桌面端任务列表的格式化标题状态词(re-{题名}-{状态})
+const INDEX_STATUS_LABEL = { draft: '未派发', queued: '排队中', running: '解题中', idle: '待续喂', solved: '已解出', failed: '失败', interrupted: '中断' };
+// 控制台状态 → 桌面端 tasks 表 [task_status, cli_last_outcome](合法值实测自桌面端迁移 SQL:
+// task_status ∈ completed/running/interrupted/error;cli_last_outcome ∈ completed/error/interrupted/running)
+const INDEX_STATUS_MAP = {
+  draft: ['interrupted', 'interrupted'],   // 有旧行但回到草稿 = 会话已死
+  queued: ['running', 'running'],
+  running: ['running', 'running'],
+  idle: ['completed', 'completed'],        // 回合结束待续喂,按完成态显示
+  solved: ['completed', 'completed'],
+  failed: ['error', 'error'],
+  interrupted: ['interrupted', 'interrupted'],
+};
 
 const indexer = {
   ok: null, // null=未校验 true=可用 false=禁用
@@ -417,18 +431,24 @@ const indexer = {
       try {
         const t = now();
         const title = this._title(c);
-        const meta = JSON.stringify({ taskId: sessionId, traceId: traceId || '', title: c.title,
+        // title_overridden=1 + cli_title_source='custom' 双保险:桌面端同步时只认 'custom' 为
+        // "用户自定义标题"并永不覆盖(实测 SQL:WHEN cli_title_source='custom' ... THEN cli_title),
+        // 填 'default' 会被视为无正式标题,用户一打开会话就被模型输出重新生成(2026-10-31 demo6 实测)
+        // traceId 禁止空串:桌面端 meta schema 要求 ≥1 字符,空串会让 meta 整体被拒,
+        // 进而在桌面端接手(resume)时因参数回退撞上 "Gen UI output root ... must be absolute" 初始化失败(2026-10-31 实测)
+        const meta = JSON.stringify({ taskId: sessionId, traceId: traceId || sessionId, title: c.title,
           workspacePath: env.workspace_path, createdAt: t, updatedAt: t, mode: c.mode || 'yolo',
           model: modelLabel, thoughtLevel: (c.model && c.model.reasoningLevel) || store.config.defaultModel.reasoningLevel,
-          provider: 'glm', status: 'running', target: (c.extra && c.extra.target) || null, titleOverridden: false });
+          provider: 'glm', status: 'running', target: (c.extra && c.extra.target) || null, titleOverridden: true });
         db.prepare(`INSERT INTO tasks (workspace_key, workspace_path, task_id, title, task_status,
           provider, mode, model, created_at, updated_at, last_unread_at, pinned, archived, deleted,
-          title_overridden, meta_json, host_id, root_path, project_id, cli_title, cli_title_source,
+          title_overridden, searchable_text, meta_json, host_id, root_path, project_id, cli_title, cli_title_source,
           cli_created_at, cli_updated_at, cli_last_outcome, cli_deleted, handoff_pending)
-          VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+          VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
           .run(env.workspace_key, env.workspace_path, sessionId, title, 'running',
-            'glm', c.mode || 'yolo', modelLabel, t, t, 0, 0, 0, 0, 0, meta,
-            env.host_id, env.root_path, env.project_id, title, 'default', t, t, 'running', 0, 0);
+            'glm', c.mode || 'yolo', modelLabel, t, t, 0, 0, 0, 0, 1,
+            `${c.title}\n${c.desc || ''}`.slice(0, 4000), meta,
+            env.host_id, env.root_path, env.project_id, title, 'custom', t, t, 'running', 0, 0);
       } finally { db.close(); }
       log('[idx] 行已写入:', sessionId);
     }, 'INSERT');
@@ -441,8 +461,7 @@ const indexer = {
       const db = new DatabaseSync(INDEX_DB);
       try {
         const t = now();
-        const status = c.status === 'solved' ? 'completed' : (c.status === 'running' || c.status === 'idle' || c.status === 'queued') ? 'running' : 'completed';
-        const outcome = c.status === 'solved' ? 'completed' : (c.status === 'running' || c.status === 'idle') ? 'running' : 'stopped';
+        const [status, outcome] = INDEX_STATUS_MAP[c.status] || ['completed', 'completed'];
         db.prepare(`UPDATE tasks SET title=?, task_status=?, cli_last_outcome=?, updated_at=?, cli_updated_at=?
           WHERE task_id = ? AND substr(task_id,1,5)='sess_'`)
           .run(this._title(c), status, outcome, t, t, c.sessionId);
@@ -460,10 +479,9 @@ const indexer = {
     }, 'DELETE');
   },
   _title(c) {
-    if (c.status === 'solved' && c.flag) return `✅ ${c.title} - ${c.flag}`;
-    if (c.status === 'failed') return `❌ ${c.title}`;
-    if (c.status === 'interrupted') return `⚠ ${c.title}`;
-    return c.title;
+    // 桌面端任务列表统一标题格式:re-{题名}-{状态}
+    const s = INDEX_STATUS_LABEL[c.status] || c.status || '准备中';
+    return `re-${c.title}-${s}`;
   },
 };
 
@@ -523,8 +541,7 @@ function appendDelta(c, delta) {
   const s = sessions.get(c.sessionId); if (!s) return;
   s.seenEventAt = now();
   s.rb.push(delta);
-  try { fs.appendFileSync(sessionLogPath(c), delta); } // 同步追加:低频写入,杜绝缓冲滞留丢日志
-  catch (e) { console.error('session.log 写入失败:', e.message); }
+  s.logBuf = (s.logBuf || '') + delta; // 落盘走 flushLogBuf 批量刷:text_delta 是流式热路径,逐条 appendFileSync 每条要 open/write/close 三个系统调用
   sseSend({ type: 'delta', challengeId: c.id, data: delta });
   for (const hit of s.flagwin.feed(delta)) {
     if (hit.kind === 'flag' && c.flag !== hit.value) {
@@ -537,6 +554,32 @@ function appendDelta(c, delta) {
     }
   }
 }
+
+// 回合边界/续喂等 UI 横幅:进内存环 + SSE,同时走日志缓冲持久化(重启后 diskLogTail 恢复时仍在)
+function pushLine(c, line) {
+  const s = sessions.get(c.sessionId); if (!s) return;
+  s.rb.push(line);
+  s.logBuf = (s.logBuf || '') + line;
+  sseSend({ type: 'delta', challengeId: c.id, data: line });
+}
+
+// 把指定会话的日志缓冲落盘;失败丢弃(RingBuf/SSE 侧已有完整内容,别让写失败撑爆缓冲)
+// atSid:重新派发等场景旧会话的 sessionId(此时 c.sessionId 已指向新会话)
+function flushLogBuf(c, atSid) {
+  const sid = atSid || (c && c.sessionId);
+  const s = sid && sessions.get(sid);
+  if (!s || !s.logBuf) return;
+  const chunk = s.logBuf; s.logBuf = '';
+  try { fs.appendFileSync(sessionLogPath(c), chunk); }
+  catch (e) { console.error('session.log 写入失败:', e.message); }
+}
+function flushAllLogs() {
+  for (const s of sessions.values()) {
+    const c = challengeById(s.challengeId);
+    if (c) flushLogBuf(c); else s.logBuf = ''; // 卡片已删:丢弃,防缓冲泄漏
+  }
+}
+setInterval(flushAllLogs, 200);
 
 function setStatus(c, status, event, note) {
   c.status = status;
@@ -565,7 +608,8 @@ function turnCompleted(c, payload) {
   appendDelta(c, '\n');
   const dur = payload && payload.duration ? ` (${Math.round(payload.duration / 1000)}s)` : '';
   const line = `\n— 回合结束${dur} —\n`;
-  s.rb.push(line); sseSend({ type: 'delta', challengeId: c.id, data: line });
+  pushLine(c, line);
+  flushLogBuf(c); // 回合边界立即落盘:崩溃恢复时日志完整到回合末尾
   if (c.status === 'running' || c.status === 'solved') setStatus(c, c.flag ? 'solved' : 'idle', 'turn-completed');
   pump(); // 有槽位空出则出队下一个
 }
@@ -580,9 +624,9 @@ zc.notifyHandler = j => {
     if (p.type === 'model.streaming') {
       const pl = p.payload || {};
       if (pl.kind === 'text_delta' && typeof pl.delta === 'string') appendDelta(c, pl.delta);
-      else if (typeof pl.delta === 'string') { // thought 等其他通道:只落盘
+      else if (typeof pl.delta === 'string') { // thought 等其他通道:只落盘(同样走缓冲批量刷)
         const s = sessions.get(c.sessionId);
-        if (s) { try { fs.appendFileSync(sessionLogPath(c), pl.delta); } catch {} }
+        if (s) s.logBuf = (s.logBuf || '') + pl.delta;
       }
     } else if (p.type === 'turn.started') turnStarted(c);
     else if (p.type === 'turn.completed') turnCompleted(c, p.payload);
@@ -636,9 +680,15 @@ function pump() {
 async function precheckModel(c) {
   const m = c.model || store.config.defaultModel;
   try {
-    const r = await zc.req('provider/testModelConnectivity', { providerId: m.providerId, modelId: m.modelId }, 8000);
+    // 实测(2026-10-31):该方法的 params 形状是 { workspace:{workspacePath,workspaceKey}, selection:{providerId,modelId} },
+    // 成功返回 {success:true};不带 workspace 会被 -32602 拒掉导致预检永远被静默跳过
+    const r = await zc.req('provider/testModelConnectivity', {
+      workspace: { workspacePath: store.config.workspace, workspaceKey: store.config.workspace },
+      selection: { providerId: m.providerId, modelId: m.modelId },
+    }, 12000);
     const res = r.result || {};
-    if (res.ok === false || res.connected === false || res.reachable === false)
+    if (r.error) return { ok: false, msg: '模型连通性预检失败: ' + (r.error.message || r.error.code) };
+    if (res.success === false || res.ok === false || res.connected === false || res.reachable === false)
       return { ok: false, msg: '模型连通性预检失败' + (res.message ? ': ' + res.message : '') };
     return { ok: true };
   } catch (e) { return { ok: true, skipped: true }; } // 方法不可用/超时 → 提示不阻断
@@ -682,7 +732,11 @@ async function startSession(c) {
 
     const m = c.model || store.config.defaultModel;
     const modelParam = { providerId: m.providerId, modelId: m.modelId, options: { reasoningLevel: m.reasoningLevel || 'high' } };
-    const sm = await zc.req('session/setModel', { sessionId: sid, model: modelParam });
+    let sm = await zc.req('session/setModel', { sessionId: sid, model: modelParam });
+    if (sm.error) {
+      // 兼容不支持推理等级的渠道/模型(如第三方 deepseek/grok):去掉 options 重试一次
+      sm = await zc.req('session/setModel', { sessionId: sid, model: { providerId: m.providerId, modelId: m.modelId } });
+    }
     if (sm.error) throw new Error('setModel: ' + (sm.error.message || sm.error.code));
     const sd = await zc.req('session/setMode', { sessionId: sid, mode: c.mode || 'yolo' });
     if (sd.error) throw new Error('setMode: ' + (sd.error.message || sd.error.code));
@@ -693,13 +747,13 @@ async function startSession(c) {
     s.turnOpen = true;
     setStatus(c, 'running');
     const line = previous.sessionId ? '\n↻ 重新派发，新会话已建立…\n' : '\n⏳ 会话已建立，模型连接中…\n';
-    s.rb.push(line); sseSend({ type: 'delta', challengeId: c.id, data: line });
+    pushLine(c, line);
     const se = await zc.req('session/send', { sessionId: sid, content: prompt });
     if (se.error) throw new Error('session/send: ' + (se.error.message || se.error.code));
 
     const old = previous.sessionId;
     c.dispatchedAt = now();
-    if (old) sessions.delete(old);
+    if (old) { flushLogBuf(c, old); sessions.delete(old); }
     addTimeline(c, old ? 'redispatched' : 'dispatched', old ? `旧会话 ${old}` : '');
     const modelLabel = `${m.providerId}/${m.modelId}`;
     indexer.insertTask(c, sid, traceId, modelLabel);
@@ -710,6 +764,7 @@ async function startSession(c) {
     log(`[dispatch] ${c.title} → ${sid} (${modelLabel})`);
   } catch (e) {
     if (sid) {
+      flushLogBuf(c, sid);
       sessions.delete(sid);
       try { await zc.req('session/stop', { sessionId: sid }, 10000); } catch {}
     }
@@ -768,7 +823,7 @@ async function feedChallenge(c, text) {
     }
     addTimeline(c, 'manual-message', text.slice(0, 120));
     const echo = `\n▶ 续喂: ${text}\n`;
-    s.rb.push(echo); sseSend({ type: 'delta', challengeId: c.id, data: echo });
+    pushLine(c, echo);
     indexer.updateTask(c);
     mirrorMeta(c);
     sseSend({ type: 'refresh' });
@@ -805,7 +860,7 @@ async function stopChallenge(c) {
   const s = sessions.get(c.sessionId);
   if (s) s.turnOpen = false;
   setStatus(c, 'failed', 'stopped', procDown ? 'app-server 未运行，本地停止' : '');
-  if (s) { const line = '\n■ 已手动停止\n'; s.rb.push(line); sseSend({ type: 'delta', challengeId: c.id, data: line }); }
+  if (s) { pushLine(c, '\n■ 已手动停止\n'); flushLogBuf(c); }
   pump();
 }
 
@@ -820,21 +875,27 @@ async function reconcile() {
   const jobs = store.challenges.filter(c => (c.status === 'running' || c.status === 'idle') && c.sessionId);
   // 队列恢复
   for (const c of store.challenges) if (c.status === 'queued' && !queue.includes(c.id)) { queue.push(c.id); sseSend({ type: 'status', challengeId: c.id, data: 'queued' }); }
-  for (const c of jobs) {
-    let alive = false;
-    for (let i = 0; i < 3 && !alive; i++) {
-      try { await zc.subscribe(c.sessionId); alive = true; }
-      catch (e) { if (i < 2) await new Promise(r => setTimeout(r, 2500)); }
+  // 4 路并发对账:死会话最坏 3 次重试×15s 超时+间隔,串行时 N 张卡能把恢复拖到分钟级;
+  // zc.req 按 id 路由,subscribe 天然并发安全
+  let job = 0;
+  await Promise.all(Array.from({ length: Math.min(4, jobs.length) }, async () => {
+    while (job < jobs.length) {
+      const c = jobs[job++];
+      let alive = false;
+      for (let i = 0; i < 3 && !alive; i++) {
+        try { await zc.subscribe(c.sessionId); alive = true; }
+        catch (e) { if (i < 2) await new Promise(r => setTimeout(r, 2500)); }
+      }
+      if (alive) {
+        const s = trackSession(c.sessionId, c);
+        s.turnOpen = (c.status === 'running'); // 乐观假设;120s 无事件则校正
+        c._reconciledAt = now();
+        log('[reconcile] 恢复跟踪:', c.title, c.sessionId);
+      } else {
+        setStatus(c, 'interrupted', 'reconcile-dead', '会话已不存在');
+      }
     }
-    if (alive) {
-      const s = trackSession(c.sessionId, c);
-      s.turnOpen = (c.status === 'running'); // 乐观假设;120s 无事件则校正
-      c._reconciledAt = now();
-      log('[reconcile] 恢复跟踪:', c.title, c.sessionId);
-    } else {
-      setStatus(c, 'interrupted', 'reconcile-dead', '会话已不存在');
-    }
-  }
+  }));
   pump();
 }
 // 对账后 running 但长期无事件的卡片校正(回合早已结束或状态误标)。
@@ -858,6 +919,7 @@ zc.onDeath = () => {
   for (const c of store.challenges) {
     if (c.status === 'running' || c.status === 'idle') setStatus(c, 'interrupted', 'proc-dead', 'app-server 进程退出');
   }
+  flushAllLogs();
   sessions.clear();
   // 队列在进程恢复后由 restart 回调 pump
   const t = setInterval(() => { if (!zc.down) { clearInterval(t); pump(); } }, 2000);
@@ -984,7 +1046,8 @@ route('GET', /^\/api\/stream$/, async (req, res, m, urlObj) => {
 
 route('GET', /^\/api\/state$/, async (req, res) => {
   const challenges = store.challenges.map(c => {
-    const o = { ...c, _reconciledAt: undefined, turnActive: turnActive(c) };
+    // timeline 只发 UI 实际消费的尾 8 条(console.html 的变更签名也按尾 8 条算),整场大题能省上千条 JSON 序列化
+    const o = { ...c, _reconciledAt: undefined, turnActive: turnActive(c), timeline: (c.timeline || []).slice(-8) };
     const s = c.sessionId && sessions.get(c.sessionId);
     if (s?.logError) {
       try { const recovered = diskLogTail(c); if (!s.rb.tail(1)) s.rb.push(recovered); s.logError = null; }
@@ -1093,6 +1156,7 @@ route('DELETE', /^\/api\/challenges\/(c_[0-9a-f]+)$/, async (req, res, m) => {
   if (turnActive(c) || dispatches.has(c.id) || uploads.has(c.id)) throw httpError(409, '派发、回合或上传进行中，请结束后删除');
   const qi = queue.indexOf(c.id); if (qi >= 0) queue.splice(qi, 1);
   indexer.deleteTask(c);
+  flushLogBuf(c);
   sessions.delete(c.sessionId);
   logTailCache.delete(c.id);
   store.challenges = store.challenges.filter(x => x.id !== c.id);
@@ -1359,6 +1423,7 @@ function flushState() {
 process.on('SIGINT', () => {
   log('退出中...');
   zc.stop();
+  flushAllLogs();
   flushState();
   process.exit(0);
 });
@@ -1366,7 +1431,7 @@ process.on('SIGINT', () => {
 // 未处理的 rejection 只记录不退出——单点失败不该带走整场 CTF 的控制台
 process.on('uncaughtException', e => {
   console.error('[fatal] 未捕获异常:', e && e.stack || e);
-  try { zc.stop(); flushState(); } catch {}
+  try { zc.stop(); flushAllLogs(); flushState(); } catch {}
   process.exit(1);
 });
 process.on('unhandledRejection', e => {

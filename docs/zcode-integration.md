@@ -5,7 +5,7 @@
 
 ## 0. 架构一句话
 
-**Web 做任务入口和结果监听,ZCode 做 Agent 引擎,桌面端做人工观测/干预面板** —— 三者通过一条已经跑通的链路连接:Web 后端经 `app-server` 协议建会话跑题,按"原生格式"直写桌面版任务索引,会话即时刻出现在桌面端任务列表里,与手工创建的会话完全同权(可归档、可置顶、可点开继续聊)。
+**Web 做任务入口和结果监听,ZCode 做 Agent 引擎,桌面端做人工观测/干预面板** —— 三者通过一条已经跑通的链路连接:Web 后端经 `app-server` 协议建会话跑题,按"原生格式"直写桌面版任务索引,桌面端点一下列表刷新(或搜索/重启)即可看到新任务,与手工创建的会话完全同权(可归档、可置顶、可点开继续聊)。
 
 ```
 ┌─────────────┐   ①上传题目/附件    ┌──────────────────────┐
@@ -101,10 +101,18 @@ setModel | setMode | setThoughtLevel | requestRuntimePreferences`,
 WHERE deleted = 0
   AND coalesce(cli_deleted, 0) = 0
   AND cli_created_at IS NOT NULL     -- ★ 外部直插行必须补齐 cli_* 字段族,否则永被过滤
+  AND provider = 'glm'               -- ★ 列表只接受 glm provider(2026-10-30 复核 app.asar 补充)
   AND workspace_key IN (当前工作区范围)
 ```
 
-- 结论:**调度器建完会话后,自己往 tasks 表插一行"原生格式"的记录**,桌面端即时刻出现、无需重启、归档置顶全正常(已实测)。
+- 结论:**调度器建完会话后,自己往 tasks 表插一行"原生格式"的记录**——插行解决"可见性与可管理性"(字段合规、归档置顶正常、重启后必然可见),但**不解决"运行中实时可见"**(见下一条)。
+- **运行中不可见的根因:列表刷新是事件驱动而非轮询**(2026-10-30 逆向+实测确认):桌面端 UI 经 `subscribeControllerV4 topic=controller/workspaces` 收自身 controller 进程的 snapshot+deltas 推送,只在收到 `task_created`/`workspace_task_list_changed` 等事件时刷新列表。调度器/probe 用的是**独立 app-server 实例**,建会话只写共享 SQLite、不产生任何 controller 事件 → 运行中新插行/更新行均不可见(实测:18:35 完成的会话到 23:19 重启前不可见;本节此前"即时刻出现、无需重启已实测"为误判,已修正)。
+- **不重启让新行出现 = 触发一次全量查询**,按成本从低到高(2026-10-30 逆向 `useGlobalTaskList`/`windowControllerTaskListRegistry` 确认):
+  1. 任务列表的**强制刷新**:`useGlobalTaskList` 暴露 `refresh()`,每次调用 `manualRefreshSerial+1` → 列表缓存 key 必变 → 强制重查 SQLite,外部新行立刻出现(逆向确认该函数存在并被 UI 消费;入口应为列表上的刷新按钮,未逐像素定位,实操时在任务列表页找刷新图标/菜单项);**首选,无需重启**;
+  2. 改变查询条件:搜索框输入、切归档/置顶页签(注意同 query 回退可能命中 UI 结果缓存,以刷新动作为准);
+  3. 切换页面使列表组件卸载重挂载(重新订阅 controller 收 snapshot 时会清缓存重查);
+  4. 重启桌面端(必然生效,兜底)。
+  实时战况以控制台 SSE 为准,桌面端列表定位"事后管理"。纯外部进程无法自动触发以上任一动作(桌面端不监听本地端口、无按 taskId 打开的深链、列表事件只有其 controller 内部产生);若确需全自动,唯一路径是给桌面端加 `--remote-debugging-port` 用 CDP 注入点击,侵入性强且升级易碎,未采用。
 
 ### 3.2 INSERT 配方(照抄即可)
 
@@ -119,10 +127,10 @@ INSERT INTO tasks (
   model,                                -- 展示用,如 'zai-api/GLM-5.3'
   created_at, updated_at,               -- 毫秒时间戳
   pinned, archived, deleted,            -- 0
-  title_overridden,                     -- 0
-  meta_json,                            -- 见下
+  title_overridden,                     -- ★ 必须填 1,见下方"自动改名"坑
+  meta_json,                            -- 见下(titleOverridden 同样必须 true)
   host_id, root_path, project_id,       -- ★ 抄同工作区原生行的值(SELECT ... WHERE task_id LIKE 'session_%')
-  cli_title, cli_title_source,          -- 题目名, 'default'
+  cli_title, cli_title_source,          -- 格式化标题, ★ 'custom'(见下方"标题锁定"坑)
   cli_created_at, cli_updated_at,       -- ★ NOT NULL,过滤条件,毫秒时间戳
   cli_last_outcome,                     -- 'running' / 'completed'
   cli_deleted,                          -- 0
@@ -134,11 +142,22 @@ INSERT INTO tasks (
 
 ```json
 {"taskId":"sess_...","traceId":"...","title":"web1","workspacePath":"C:\\...\\ctf-web-zcode",
- "createdAt":1793...,"updatedAt":1793...,"mode":"build","model":"zai-api/GLM-5.3",
- "thoughtLevel":"high","provider":"glm","status":"running","target":null,"titleOverridden":false}
+ "createdAt":1793...,"updatedAt":1793...,"mode":"build","model":"zai-api/GLM-5.3-Flash",
+ "thoughtLevel":"high","provider":"glm","status":"running","target":null,"titleOverridden":true}
 ```
 
-运行中进度更新:`UPDATE tasks SET title=?, task_status=?, cli_last_outcome=?, updated_at=?, cli_updated_at=? WHERE task_id=?` —— 拿到 flag 后把标题改成「✅ web1 - flag{...}」,桌面端一眼扫完战况。*(行内 UPDATE 的实时刷新已验证 INSERT 场景;UPDATE 场景如有延迟属已知待验证项,不影响正确性。)*
+**★ traceId 非空是硬约束(2026-10-31 实测踩坑)**:桌面端 meta schema 要求 `traceId` ≥1 字符,空串会让整份 meta_json 被拒(`读取 task index meta_json 非法`)——列表能显示,但**桌面端点开接手时 resume 失败**,报 `Gen UI output root and workspace must be absolute`(meta 被拒 → 桌面端恢复参数回退出错 → 撞上路径校验),横幅「初始化失败,暂时无法发送」。取值:session/create 返回的 `traceId`,缺失时回退 `sessionId`。修复坏行后重开/重试即恢复。
+
+**★ 路径转义教训(2026-10-31)**:一切携带路径的协议测试**必须走脚本文件**(如 `probe/resume-desktop-surface.cjs`),禁止内联 `node -e "..."`——bash 双引号 + JSON 双层转义会把 `C:\Users\...` 吃成 `C:Userslenovo...`,制造出"resume 失败"的假象污染判断(demo5 排查时两次被此坑误导)。桌面端 resume 的自检模板:`node probe/resume-desktop-surface.cjs <sessionId>`(以 `--surface desktop` 同款方式验证可接手性)。
+
+**★ 标题锁定坑(实测踩过,`cli_title_source='custom'` 是决定性标记)**:桌面端会用模型输出自动生成标题且**运行中实时回写**——只设 `title_overridden=1` 不够:用户在桌面端打开会话后,桌面端把 `cli_title_source='default'` 视为"无正式标题",照样重新生成并清掉 `title_overridden`(demo6 实测)。桌面端同步 SQL(逆向确认)只认 `'custom'` 为"用户自定义标题"并永不覆盖:`WHEN cli_title_source='custom' AND ?<>'custom' THEN cli_title`。所以 INSERT 必须:
+
+1. `title_overridden=1` + `meta_json.titleOverridden=true` + **`cli_title_source='custom'`**(三者缺一不可);
+2. `session/send` 的首条消息开头别放长段指令(会被截断当标题)——题目上下文放附件或后续消息。
+
+**标题格式约定**:`re-{题名}-{状态}`,状态词映射(demo 系列实测后定为 console.js 的 `INDEX_STATUS_LABEL`):`draft=未派发 / queued=排队中 / running=解题中 / idle=待续喂 / solved=已解出 / failed=失败 / interrupted=中断`,如 `re-ezsql-已解出`。调度器在派发和每次状态变更时按此格式 UPDATE。
+
+运行中进度更新:`UPDATE tasks SET title=?, task_status=?, cli_last_outcome=?, updated_at=?, cli_updated_at=? WHERE task_id=?` —— 每次状态变更按 `re-{题名}-{状态}` 格式刷新标题。(2026-10-30 修正:UPDATE 与 INSERT 一样属外部直写,不会实时推送到桌面端;新标题在下次全量查询或重启后可见。)
 
 ### 3.3 操作红线
 
@@ -150,9 +169,13 @@ INSERT INTO tasks (
 ## 4. 多渠道混用
 
 - 渠道清单在 `~/.zcode/v2/provider_config.json`:`providerOrder`(顺序)+ `providerConfigRules`(每渠道 apiKey/baseUrl/api 类型/`personalModelIds` 模型清单);
+- **★ app-server 注册表的模型清单 = 各渠道 `personalModelIds` 的并集**(2026-10-31 枚举实测):默认 zai-api 只暴露 `GLM-5.3`;要用其它模型(如 `GLM-5.3-Flash`)**必须先把它加进对应渠道的 `personalModelIds`**,否则 setModel 报 "Provider Registry 中不存在 Model";
+- **桌面端内置渠道不在 CLI 注册表**:桌面会话用的 `account:bigmodel-start-plan`(GLM Coding Plan)等 builtin 渠道,app-server 注册表里没有;实测改 `setting.json` 的 `enabledBuiltinAgentCliProviders` 也无效(需桌面重启传播,且未验证生效)。**调度器一律用 provider_config.json 里的 API-key 渠道**(zai-api 已实测可用);
 - **会话级切渠道**:`session/setModel` 指定 `{providerId, modelId, options.reasoningLevel}`,一题一路、一路一个渠道,渠道挂了换下一个重发即可;
+- **连通性预检**:`provider/testModelConnectivity` 的 params 形状是 `{ workspace:{workspacePath,workspaceKey}, selection:{providerId,modelId} }` → 成功返回 `{success:true}`(不要传扁平的 providerId/modelId,会被 -32602 拒掉);
+- 枚举注册表的方法:建会话 → setModel(任意合法模型)→ subscribe → send,`state.updated` 事件的 `patch.model.available` 携带全量清单(`probe/model-probe.cjs`);
 - 进程级隔离(可选):环境变量 `ZCODE_PERSONAL_PROVIDER_CONFIG_FILE` 可为某个 app-server 进程指定独立渠道配置文件;
-- 已知坑:CLI `-p` 模式**没有** `--model` 参数,模型跟配置默认(当前默认 `z-ai/glm-5.2` 在本账号无渠道,报 503 "No available channel")→ 所以调度器必须走 app-server + 显式 setModel。
+- 已知坑:CLI `-p` 模式**没有** `--model` 参数,模型跟配置默认(默认 `z-ai/glm-5.2` 在本账号无渠道,报 503 "No available channel")→ 所以调度器必须走 app-server + 显式 setModel。
 
 ## 5. CTF 调度器落地设计
 
@@ -201,9 +224,11 @@ INSERT INTO tasks (
 | 能力 | 状态 |
 |---|---|
 | app-server 建会话/发消息/收事件 | ✅ 实测(70+ 事件,MCP 自动挂载) |
-| 会话级切渠道+模型+推理等级 | ✅ 实测(zai-api/GLM-5.3 high) |
-| 会话出现在桌面端列表(不重启) | ✅ 实测(完整字段直写索引) |
+| 会话级切渠道+模型+推理等级 | ✅ 实测(zai-api/GLM-5.3-Flash high,真实回复;注册表枚举+预检形状见 §4) |
+| 模型清单扩展(personalModelIds) | ✅ 实测(加入 GLM-5.3-Flash 后注册表即暴露并成功出话) |
+| 会话出现在桌面端列表(不重启) | ✅ 实测(完整字段直写索引 + 点列表刷新按钮即现;纯 INSERT 不实时刷新——列表事件驱动,见 §3.1) |
 | 归档/置顶与原生会话同权 | ✅ 用户确认 |
 | 事件流提取模型输出/状态 | ✅ 机制确认(工程化封装待做) |
 | 行内 UPDATE 实时刷新 | ⚠ INSERT 已验证,UPDATE 预期同路径,首次联调时确认 |
 | CLI headless(-p) | ✅ 可用但不可切模型,仅作旁路 |
+| **控制台生产路径全链路** | ✅ 2026-10-31 实机联调:建题→派发(GLM-5.3-Flash)→索引行(`re-联调自检-解题中`,custom 锁定,traceId 非空)→桌面端 resume 可接手→停止(`re-联调自检-失败`+error)→删除→行清除,全程无错 |

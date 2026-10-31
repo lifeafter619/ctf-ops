@@ -2,7 +2,7 @@
 const { spawn } = require('child_process');
 
 const WS = 'C:\\Users\\lenovo\\Desktop\\ctf-web-zcode';
-const TITLE = 'demo2 - 完整字段测试';
+const TITLE = process.argv[2] || 'demo2 - 完整字段测试';
 const p = spawn('node', ['D:/Zcode/resources/glm/zcode.cjs', 'app-server'], { stdio: ['pipe', 'pipe', 'pipe'] });
 let buf = '';
 const send = o => p.stdin.write(JSON.stringify(o) + '\n');
@@ -23,7 +23,7 @@ meta = {
   "workspacePath": wk,
   "createdAt": now, "updatedAt": now,
   "mode": "build", "model": "zai-api/GLM-5.3", "thoughtLevel": "high",
-  "provider": "glm", "status": "running", "target": None, "titleOverridden": False,
+  "provider": "glm", "status": "running", "target": None, "titleOverridden": True,
 }
 cur.execute("""INSERT INTO tasks (workspace_key, workspace_path, task_id, title, task_status,
   provider, mode, model, created_at, updated_at, last_unread_at, pinned, archived, deleted,
@@ -32,7 +32,7 @@ cur.execute("""INSERT INTO tasks (workspace_key, workspace_path, task_id, title,
 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
 (wk, wp, sid, "${TITLE}", "running",
   "glm", "build", "zai-api/GLM-5.3", now, now, 0, 0, 0, 0,
-  0, json.dumps(meta, ensure_ascii=False), hid, rp, pid, "${TITLE}", "default",
+  1, json.dumps(meta, ensure_ascii=False), hid, rp, pid, "${TITLE}", "default",
   now, now, "running", 0, 0))
 con.commit()
 print('完整行已写入, project_id:', pid)
@@ -53,7 +53,7 @@ p.stdout.on('data', d => {
         const sid = j.result?.session?.sessionId;
         const traceId = j.result?.session?.traceId || '';
         console.log('会话已建:', sid, 'trace:', traceId);
-        send({ id: 3, method: 'session/send', params: { sessionId: sid, content: '这是 demo2 会话。请只回复:demo2 就绪' } });
+        send({ id: 3, method: 'session/send', params: { sessionId: sid, content: `这是 ${TITLE} 会话。请只回复:${TITLE} 就绪` } });
         setTimeout(() => writeFullRow(sid, traceId), 4000);
       }
     } catch {}

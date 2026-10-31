@@ -373,7 +373,8 @@ test('index mutations preserve native rows and update only exact sess_ IDs', t =
     assert.equal(db.prepare('SELECT title FROM tasks WHERE task_id=?').get('sessXforeign').title, 'foreign');
     c.sessionId = 'sess_owned'; c.status = 'running';
     app.indexer.insertTask(c, c.sessionId, '', 'fixture/model');
-    assert.equal(db.prepare('SELECT title FROM tasks WHERE task_id=?').get(c.sessionId).title, 'indexed');
+    assert.equal(db.prepare('SELECT title FROM tasks WHERE task_id=?').get(c.sessionId).title, 're-indexed-解题中');
+    assert.equal(db.prepare('SELECT cli_title_source FROM tasks WHERE task_id=?').get(c.sessionId).cli_title_source, 'custom');
     c.status = 'solved'; c.flag = 'flag{owned}'; app.indexer.updateTask(c);
     assert.equal(db.prepare('SELECT cli_last_outcome FROM tasks WHERE task_id=?').get(c.sessionId).cli_last_outcome, 'completed');
     app.indexer.deleteTask(c);
