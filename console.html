@@ -433,7 +433,9 @@ function applyTaskFilters() {
   $('#filter-empty').hidden = !filtering || shown > 0;
   $('#filter-clear').disabled = !filtering;
 }
-$('#task-search').oninput = $('#task-status').onchange = applyTaskFilters;
+// 搜索逐键全量过滤(每题拼附件/字段大字符串),120ms 防抖合并连续键入;下拉筛选本身低频不防抖
+$('#task-search').oninput = debounce(applyTaskFilters, 120);
+$('#task-status').onchange = applyTaskFilters;
 $('#filter-clear').onclick = () => { $('#task-search').value = ''; $('#task-status').value = ''; applyTaskFilters(); };
 document.addEventListener('keydown', e => {
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); $('#task-search').focus(); }

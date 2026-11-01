@@ -256,14 +256,24 @@ class ZcClient {
     this._spawn();
   }
   _spawn() {
+    // 孤儿清理走 powershell 查询,同步版 execSync 最坏 8s 阻塞事件循环(HTTP/SSE/日志落盘全卡);
+    // 改异步回调后,一切依赖 app-server 的后续动作(reconcile)移到 _spawnProc 内部调度
+    killOrphanAppServer(() => this._spawnProc());
+  }
+  _spawnProc() {
+    if (!this.wantUp) return;
     const cli = store.config.zcodeCli;
-    killOrphanAppServer();
     log('[zc] 启动 app-server:', cli);
     let p;
     try {
       p = spawn(process.execPath, [cli, 'app-server'], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, cwd: ROOT });
     } catch (e) {
       log('[zc] spawn 失败:', e.message); this._scheduleRestart(); return;
+    }
+    // reconcile 依赖 app-server 已拉起:改为成功 spawn 后安排一次,替代 listen 里的固定 3s 定时器
+    if (!ZcClient._reconcileScheduled) {
+      ZcClient._reconcileScheduled = true;
+      setTimeout(() => { reconcile().catch(e => console.error('[reconcile]', e)); }, 3000);
     }
     try { fs.writeFileSync(path.join(DATA_DIR, 'appserver.pid'), String(p.pid)); } catch {}
     this.proc = p; this.down = false; this._backoff = 2000; this._buf = '';
@@ -330,21 +340,23 @@ class ZcClient {
 const zc = new ZcClient();
 
 // 上一个 console.js 被强杀时,app-server 子进程会沦为孤儿(Windows 不随父死):
-// 启动前按 pid 文件清理,且校验目标命令行确属 zcode.cjs 才杀,防 PID 复用误伤
-function killOrphanAppServer() {
+// 启动前按 pid 文件清理,且校验目标命令行确属 zcode.cjs 才杀,防 PID 复用误伤。
+// powershell 查询走异步 exec(查询可能秒级,同步版会卡住整个事件循环),查完回调继续
+function killOrphanAppServer(done) {
   const pidFile = path.join(DATA_DIR, 'appserver.pid');
+  const finish = () => { try { fs.unlinkSync(pidFile); } catch {} if (done) done(); };
   let old;
-  try { old = Number(fs.readFileSync(pidFile, 'utf8').trim()); } catch { return; }
-  if (!old || old === process.pid) return;
-  try {
-    const out = require('child_process').execSync(
-      `powershell -NoProfile -Command "(Get-CimInstance Win32_Process -Filter 'ProcessId=${old}').CommandLine"`,
-      { encoding: 'utf8', timeout: 8000 }).trim();
-    if (/zcode\.cjs/i.test(out)) {
-      try { process.kill(old); log('[zc] 已清理孤儿 app-server pid=' + old); } catch {}
-    }
-  } catch {} // 查无此进程/查询失败 → 无孤儿
-  try { fs.unlinkSync(pidFile); } catch {}
+  try { old = Number(fs.readFileSync(pidFile, 'utf8').trim()); } catch { if (done) done(); return; }
+  if (!old || old === process.pid) { finish(); return; }
+  require('child_process').exec(
+    `powershell -NoProfile -Command "(Get-CimInstance Win32_Process -Filter 'ProcessId=${old}').CommandLine"`,
+    { encoding: 'utf8', timeout: 8000 }, (err, stdout) => {
+      const out = String(stdout || '').trim();
+      if (!err && /zcode\.cjs/i.test(out)) {
+        try { process.kill(old); log('[zc] 已清理孤儿 app-server pid=' + old); } catch {}
+      }
+      finish();
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -404,13 +416,17 @@ const indexer = {
     this._backup();
     this._lastBackupAt = now();
   },
+  _envCache: null, // env 行在 workspace 固定时不变(重启才生效),缓存免每题派发重复开库查询
   _envRow(workspaceKey) {
+    if (this._envCache && this._envCache.key === workspaceKey) return this._envCache.row;
     const db = new DatabaseSync(INDEX_DB, { readOnly: true });
     try {
-      return db.prepare(`SELECT workspace_key, workspace_path, project_id, host_id, root_path FROM tasks
+      const row = db.prepare(`SELECT workspace_key, workspace_path, project_id, host_id, root_path FROM tasks
         WHERE workspace_key = ? AND project_id IS NOT NULL AND substr(task_id,1,8)='session_' LIMIT 1`).get(workspaceKey)
         || db.prepare(`SELECT workspace_key, workspace_path, project_id, host_id, root_path FROM tasks
         WHERE project_id IS NOT NULL AND substr(task_id,1,8)='session_' LIMIT 1`).get() || null;
+      if (row) this._envCache = { key: workspaceKey, row };
+      return row;
     } finally { db.close(); }
   },
   _retry(fn, what) {
@@ -532,9 +548,21 @@ function trackSession(sessionId, challenge) {
 }
 
 class RingBuf {
-  constructor(cap) { this.cap = Math.max(4096, cap); this.buf = ''; }
-  push(x) { this.buf = this.buf.length + x.length <= this.cap * 2 ? this.buf + x : (this.buf + x).slice(-this.cap * 2); }
-  tail(n) { return this.buf.slice(-n); }
+  // flat + chunks 两段攒批:流式热路径 push 只做数组 append(均摊 O(1)),
+  // 总长超 2*cap 才 join+裁剪一次;原实现每条 delta 都 buf+x,O(cap) 拷贝随会话变长线性放大
+  constructor(cap) { this.cap = Math.max(4096, cap); this.flat = ''; this.chunks = []; this.chunkLen = 0; }
+  push(x) {
+    if (!x) return;
+    this.chunks.push(x); this.chunkLen += x.length;
+    if (this.flat.length + this.chunkLen > this.cap * 2) {
+      this.flat = (this.flat + this.chunks.join('')).slice(-this.cap * 2);
+      this.chunks = []; this.chunkLen = 0;
+    }
+  }
+  tail(n) {
+    if (this.chunks.length) { this.flat += this.chunks.length === 1 ? this.chunks[0] : this.chunks.join(''); this.chunks = []; this.chunkLen = 0; }
+    return this.flat.slice(-n);
+  }
 }
 
 function appendDelta(c, delta) {
@@ -647,7 +675,17 @@ zc.notifyHandler = j => {
   }
 };
 
-const challengeBySession = sid => store.challenges.find(c => c.sessionId === sid);
+// 事件热路径(每条文本增量都查一次)的 O(1) 索引;命中校验 sessionId 归属,漏删自愈
+const sidIndex = new Map();
+const challengeBySession = sid => {
+  if (!sid) return undefined;
+  const hit = sidIndex.get(sid);
+  if (hit && hit.sessionId === sid) return hit;
+  if (hit) sidIndex.delete(sid);
+  const c = store.challenges.find(x => x.sessionId === sid);
+  if (c) sidIndex.set(sid, c);
+  return c;
+};
 
 // --- 队列与并发闸 ---
 const queue = []; // challengeId FIFO
@@ -985,6 +1023,8 @@ async function readJsonBody(req) {
   return body;
 }
 
+let tokenHash = null; // 常驻哈希缓存:token 仅在启动/reset-token 时变,免每请求重复 sha256
+const invalidateTokenHash = () => { tokenHash = null; };
 function checkToken(req, urlObj) {
   const h = req.headers.authorization || '';
   const bearer = h.startsWith('Bearer ') ? h.slice(7) : '';
@@ -992,9 +1032,9 @@ function checkToken(req, urlObj) {
   const given = bearer || q;
   if (!given || !store.config.token) return false;
   // 双方先哈希成定长再 timingSafeEqual:常数时间比较,防逐字节定时推测 token
+  if (!tokenHash) tokenHash = crypto.createHash('sha256').update(store.config.token, 'utf8').digest();
   const a = crypto.createHash('sha256').update(given, 'utf8').digest();
-  const b = crypto.createHash('sha256').update(store.config.token, 'utf8').digest();
-  return crypto.timingSafeEqual(a, b);
+  return crypto.timingSafeEqual(a, tokenHash);
 }
 
 // --- 题目 CRUD ---
@@ -1160,6 +1200,7 @@ route('DELETE', /^\/api\/challenges\/(c_[0-9a-f]+)$/, async (req, res, m) => {
   sessions.delete(c.sessionId);
   logTailCache.delete(c.id);
   store.challenges = store.challenges.filter(x => x.id !== c.id);
+  if (c.sessionId) sidIndex.delete(c.sessionId); // 唯一的数组删除点:sidIndex 不做存在性校验,幽灵条目必须在此清除
   saveChallenges();
   sseSend({ type: 'refresh' });
   json(res, 200, { ok: true });
@@ -1326,6 +1367,7 @@ route('PUT', /^\/api\/config$/, async (req, res) => {
 });
 route('POST', /^\/api\/config\/reset-token$/, async (req, res) => {
   store.config.token = crypto.randomBytes(24).toString('base64url');
+  invalidateTokenHash();
   saveConfig();
   json(res, 200, { ok: true, token: store.config.token });
   for (const client of sseClients) client.end();
@@ -1408,11 +1450,17 @@ function lanAddresses(port) {
 }
 
 store.load();
+// 监听失败(端口占用等)不能裸抛 uncaughtException:给出可操作的提示并安全落盘退出
+server.on('error', e => {
+  console.error('[fatal] 监听失败:', e.message);
+  if (e.code === 'EADDRINUSE') console.error(`端口 ${store.config.port} 已被占用 —— 可能已有一份控制台在运行;改 data/config.json 的 port 或结束占用进程后重启`);
+  try { zc.stop(); flushState(); } catch {}
+  process.exit(1);
+});
 server.listen(store.config.port, '0.0.0.0', () => {
   log(`CTF 控制台已启动: http://localhost:${store.config.port}/?token=${store.config.token}`);
   for (const u of lanAddresses(store.config.port)) log('局域网:', u);
   zc.start();
-  setTimeout(() => { reconcile().catch(e => console.error('[reconcile]', e)); }, 3000);
 });
 function flushState() {
   store._save('challenges.json', store.challenges);
@@ -1422,6 +1470,14 @@ function flushState() {
 }
 process.on('SIGINT', () => {
   log('退出中...');
+  zc.stop();
+  flushAllLogs();
+  flushState();
+  process.exit(0);
+});
+// systemd/容器/进程管理器发的都是 SIGTERM;Windows 下部分工具链也用它,漏掉会走 uncaughtException 兜底误报
+process.on('SIGTERM', () => {
+  log('收到 SIGTERM，退出中...');
   zc.stop();
   flushAllLogs();
   flushState();
