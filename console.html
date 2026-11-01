@@ -412,13 +412,18 @@ function applyTaskFilters() {
   if (!ST) return;
   const query = $('#task-search').value.trim().toLowerCase(), status = $('#task-status').value;
   const filtering = !!(query || status);
+  // 未筛选时的快速路径:跳过每题的附件/字段大字符串拼接(该函数随每条 status SSE 触发,非筛选期全是白算)
+  const visibleBoards = new Set(ST.boards.filter(b => b.visible !== false).map(b => b.id));
   let shown = 0;
   for (const c of ST.challenges) {
     const card = els.get(c.id); if (!card) continue;
-    const content = [c.title, c.desc, c.url, c.flag, ...Object.values(c.extra || {}), ...(c.attachments || []).map(a => a.origName)].join('\n').toLowerCase();
-    const matches = content.includes(query) && (!status || (status === 'running' ? c.turnActive || c.status === 'running' : c.status === status));
+    let matches = true;
+    if (filtering) {
+      const content = [c.title, c.desc, c.url, c.flag, ...Object.values(c.extra || {}), ...(c.attachments || []).map(a => a.origName)].join('\n').toLowerCase();
+      matches = content.includes(query) && (!status || (status === 'running' ? c.turnActive || c.status === 'running' : c.status === status));
+    } else if (!visibleBoards.has(c.boardId)) matches = false;
     card.hidden = !matches;
-    if (matches && ST.boards.some(b => b.id === c.boardId && b.visible !== false)) shown++;
+    if (matches) shown++;
   }
   for (const b of ST.boards) {
     const col = $(`.col[data-bid="${b.id}"]`); if (!col) continue;
@@ -433,9 +438,8 @@ function applyTaskFilters() {
   $('#filter-empty').hidden = !filtering || shown > 0;
   $('#filter-clear').disabled = !filtering;
 }
-// 搜索逐键全量过滤(每题拼附件/字段大字符串),120ms 防抖合并连续键入;下拉筛选本身低频不防抖
-$('#task-search').oninput = debounce(applyTaskFilters, 120);
-$('#task-status').onchange = applyTaskFilters;
+// 搜索即键即滤(几十题规模下每键全量过滤无感,防抖反而引入可感的结果延迟)
+$('#task-search').oninput = $('#task-status').onchange = applyTaskFilters;
 $('#filter-clear').onclick = () => { $('#task-search').value = ''; $('#task-status').value = ''; applyTaskFilters(); };
 document.addEventListener('keydown', e => {
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); $('#task-search').focus(); }
@@ -1009,7 +1013,8 @@ function termAppend(c, delta) {
   trimTerm(t);
   const card = els.get(c.id); if (!card) return;
   if (t.open) scheduleTermRender(c);
-  const live = card.querySelector('.term-h .live');
+  // 每条 delta 都走:缓存引用替代逐条 querySelector;卡片重建后 isConnected 失效自动重查
+  const live = (t.liveEl && t.liveEl.isConnected) ? t.liveEl : (t.liveEl = card.querySelector('.term-h .live'));
   // 只看尾部:流式高频增量下不做全量字符串拼接
   live.textContent = (last && last.k === 'text' ? last.s.slice(-400) : delta).trimEnd().split('\n').pop().slice(-90);
 }

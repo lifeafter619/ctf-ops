@@ -406,7 +406,9 @@ const indexer = {
       // Copy through SQLite so committed WAL data is included in the snapshot.
       db.prepare('VACUUM INTO ?').run(path.join(BACKUP_DIR, `tasks-index.sqlite.bak-${stamp}`));
       const files = fs.readdirSync(BACKUP_DIR).filter(f => f.endsWith('.bak') || f.includes('.bak-')).sort();
-      while (files.length > 10) fs.unlinkSync(path.join(BACKUP_DIR, files.shift()));
+      // 桌面索引实测 ~13MB/份,快照只为本控制台误写兜底(行数据可由 challenges.json 重建):
+      // 留 4 份足够回溯一次事故窗口,10 份在磁盘上白占 ~90MB
+      while (files.length > 4) fs.unlinkSync(path.join(BACKUP_DIR, files.shift()));
     } finally { db.close(); }
   },
   _backupIfNeeded() {
@@ -429,10 +431,13 @@ const indexer = {
       return row;
     } finally { db.close(); }
   },
-  _retry(fn, what) {
+  async _retry(fn, what) {
     for (let i = 1; i <= 3; i++) {
-      try { return fn(); }
-      catch (e) { console.error(`[idx] ${what} 第${i}次失败:`, e.message); }
+      try { return await fn(); }
+      catch (e) {
+        console.error(`[idx] ${what} 第${i}次失败:`, e.message);
+        if (i < 3) await new Promise(r => setTimeout(r, 200)); // 撞桌面端持锁时三连击无意义,小退避再试
+      }
     }
     return undefined; // 设计§10:索引失败不影响会话本身
   },
@@ -715,8 +720,13 @@ function pump() {
 }
 
 // --- 派发链路: create → subscribe → setModel → setMode → send → indexer ---
+// 派发预检结果缓存:批量逐题派发时每题都现打一次 testModelConnectivity(1-3s),
+// 同 provider/model 60s 内复用成功结论;失败不缓存,下一题仍现查
+const precheckCache = { key: '', at: 0 };
 async function precheckModel(c) {
   const m = c.model || store.config.defaultModel;
+  const key = `${m.providerId}/${m.modelId}`;
+  if (precheckCache.key === key && now() - precheckCache.at < 60000) return { ok: true, cached: true };
   try {
     // 实测(2026-10-31):该方法的 params 形状是 { workspace:{workspacePath,workspaceKey}, selection:{providerId,modelId} },
     // 成功返回 {success:true};不带 workspace 会被 -32602 拒掉导致预检永远被静默跳过
@@ -728,6 +738,7 @@ async function precheckModel(c) {
     if (r.error) return { ok: false, msg: '模型连通性预检失败: ' + (r.error.message || r.error.code) };
     if (res.success === false || res.ok === false || res.connected === false || res.reachable === false)
       return { ok: false, msg: '模型连通性预检失败' + (res.message ? ': ' + res.message : '') };
+    precheckCache.key = key; precheckCache.at = now();
     return { ok: true };
   } catch (e) { return { ok: true, skipped: true }; } // 方法不可用/超时 → 提示不阻断
 }
