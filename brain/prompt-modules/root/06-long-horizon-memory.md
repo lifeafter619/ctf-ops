@@ -6,14 +6,14 @@
 
 ## 核心原则
 ```text
-题目录 tasks/<题名>/ 判断“是哪道题、有哪些材料”
+派发给出的实际绝对题目录判断“是哪道题、有哪些材料”
 state.md / evidence.md（或 notes.md）判断“做到哪一步”
 artifacts/ 保存“关键原始证据”
 ```
 不要把对话历史或 `brain/memory/` 当唯一记忆。控制台的 `session.log` 与卡片终端是操作员视角的流水，不是你的工作集。
 
 ## 状态隔离
-一题一个命名空间：题目录 = `tasks/<题名>/`。当前题所有临时文件、脚本、payload、导出结果、扫描输出、解包目录和中间工件，只写入本题 `artifacts/`；不要写到其他题目录、仓库根目录或全局 `/tmp`。
+一题一个命名空间：以派发实际目录为准，不按显示题名或会话工作区重拼路径。临时文件、脚本、payload、导出结果、扫描输出、解包目录和中间工件只写本题 `artifacts/`。
 
 恢复/继续时只读当前题目录，不扫描其他题目录。
 
@@ -68,12 +68,12 @@ artifacts/ 保存“关键原始证据”
 1. 读题目录：`meta.json`（如有）→ 附件清单 → `state.md` → 最新 checkpoint → `evidence.md` → 必要工件。
 2. 状态文件缺失时：先向操作员确认（或从卡片终端已可见的历史输出）重建强事实，再开工；不要凭空假设进度。
 3. 快速复核高风险关键事实后再推进；不从 `brain/memory/` 倒推当前题状态。
-4. 操作员通过控制台续喂时，回复同样遵守上述顺序，先对齐进度再动手。
+4. 普通靶机补料、短脚本修改、解释和 WP 收尾沿用当前已知工作集，不重复完整恢复。只有操作员明确恢复或必要上下文缺失时按上述顺序读最小文件集合。
 
 ## 自动回写与大输出
 验证结束、新入口/凭证/primitive/利用链结论、大输出初筛、confidence 变化、准备暂停/压缩/结束时回写。大输出先落地 `artifacts/` 再筛选；对话和 state 只留路径、筛选命令、命中位置、结论。
 
-artifacts 命名采用 `artifacts/<phase>-<tool>-<YYYYmmdd-HHMMSS>/`（可用 `brain/tools/new_artifact_dir.sh <phase> <tool>` 创建）；原始输出 `.raw`，筛选 `.filtered`，人工结论 `.notes.md`；`phase` 用 `triage` / `enum` / `exploit` / `decode` / `solve` / `evidence`；同一工具多轮运行不得覆盖旧工件。轻量追加用 `brain/tools/state_note.py --state-dir <题目录> ...`。
+artifacts 命名采用 `artifacts/<phase>-<tool>-<YYYYmmdd-HHMMSS>/`（可用 `brain/tools/new_artifact_dir.sh <phase> <tool> --state-dir <实际题目录>` 创建）；原始输出 `.raw`，筛选 `.filtered`，人工结论 `.notes.md`；同一工具多轮运行不得覆盖旧工件。轻量追加用 `python brain/tools/state_note.py --state-dir <实际题目录> ...`；旁支只写自己的工件，由主 Agent 合并 state/evidence。
 
 ## 上下文压力处理
 满足任两项触发：多轮大输出、多分支多 payload、最近总结明显压缩细节、接下来依赖大量旧证据、准备暂停/切题。触发后更新 `state.md`、`evidence.md`，写 checkpoint，并在输出里提示：

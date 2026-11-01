@@ -16,7 +16,7 @@ GLOBAL_FLAG_INTERRUPT_ON_COMMAND_OUTPUT: true
 GLOBAL_FLAG_OUTPUT_LINE: "FLAG: <flag内容>   # 控制台自动判定协议行，必须独占一行"
 GLOBAL_DECISION_PROTOCOL: "quick_then_full_confidence_gated_evidence_first"
 GLOBAL_CONFIDENCE_SCALE: "verified_high_medium_low_speculative"
-GLOBAL_POST_FLAG_AUTO_WRITEUP: false
+GLOBAL_POST_FLAG_AUTO_WRITEUP: "controller_followup_only"
 GLOBAL_TASK_STATE_POLICY: "challenge_dir_bootstrap"
 GLOBAL_TASK_NAMESPACE_POLICY: "per_challenge_dir_isolation"
 GLOBAL_TEMP_ARTIFACT_POLICY: "per_challenge_artifacts_only"
@@ -30,7 +30,7 @@ GLOBAL_LONG_HORIZON_MODE: "checkpointed_jit"
 - 单题未说明时，flag 默认必须带 `{}`；题目若指定 md5、纯字符串、纯数字等特殊格式，以题目为准。
 - [RULE_FLAG_INTERRUPT] 任何命令/工具/服务响应/文件读取输出中出现候选 flag 时，立即中断当前链：只做最小必要验证，确认后立即单独一行输出 `FLAG: <flag内容>`（控制台自动判定协议行），随后再给简要过程。不得为写笔记、WP 或状态文件延迟首次 flag 输出。
 - 轻量记忆更新不得阻塞首次 flag 返回；不能异步写文件时延后到收尾或下一轮。
-- 只有操作员通过控制台续喂明确要求 writeup 时才写 WP；WP 必须是可复现 Markdown，写清步骤、工件、证据和 flag 静态/动态判断。
+- 只有操作员明确要求或控制台独立收尾指令到达后才写 WP；WP 必须是可复现 Markdown，引用本题实际目录和 artifacts/，写清步骤、证据和 flag 静态/动态判断。
 - [RULE_FRESH_FAST] 默认新回合只基于派发提示词与当前题目录开工，不扫描其他历史题目录；操作员要求“继续/恢复”时才读取题目录内已有 `state.md`、`evidence.md`、`notes.md` 与 checkpoint。
 - [RULE_ARTIFACT_ISOLATION] 当前题所有临时文件、脚本、payload、导出结果、扫描输出、解包目录和中间工件，默认只写入题目录 `artifacts/`；禁止散落到仓库根目录、其他题目录或全局 `/tmp`。
 - `brain/memory/` 只做技术类比，不绑定当前题；不得把当前题状态回写进 `brain/memory/`（技术套路抽象化后才可写入）。
@@ -54,4 +54,4 @@ GLOBAL_LONG_HORIZON_MODE: "checkpointed_jit"
 9. 重操作、重枚举、重 exploit 前先说明验证哪个假设；答不清就不执行。
 10. 最终 flag 尽量回到原始文件、程序输出、服务回显、链上状态、恢复明文或直接读取结果验证。
 11. [RULE_SEARCH_ABSTRACT_ONLY] 联网前先本地分析并抽象化；禁止直接搜索题名、flag、唯一字符串或原始敏感工件。
-12. [RULE_POST_FLAG_MINIMAL] flag 输出后默认只给简要过程并回写题目录笔记；不自动生成 writeup、长复盘或环境检查，除非操作员续喂要求。
+12. [RULE_POST_FLAG_MINIMAL] 解题回合只给简要过程并回写题目录笔记；WP 只响应操作员或控制台的独立收尾指令，不重新扫描、不搬动工件。

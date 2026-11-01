@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# CTF 工具环境巡检：native(Git Bash/Windows) + WSL(Ubuntu) 两套环境一次看完。
-# 用法: bash brain/tools/env-check.sh [WSL发行版名]   （默认 Ubuntu-24.04）
+# Native inventory by default; an explicit distro argument opts into the WSL inventory.
+# Usage: bash brain/tools/env-check.sh [WSL distro]; PowerShell alternative: env-check.ps1
 set -u
 # 2026-10-30 新增的 PATH 目录（旧进程里系统 PATH 可能还没带上，这里自补）
 export PATH="$HOME/.ctf-bin:$HOME/AppData/Roaming/Python/Python313/Scripts:$PATH"
 
-WSL_DISTRO="${1:-Ubuntu-24.04}"
+WSL_DISTRO="${1:-}"
 
 echo "== native (Git Bash / Windows PATH) =="
 for c in python pip node file strings xxd od 7za unzip tar curl wget openssl sqlite3 \
@@ -27,6 +27,7 @@ for n in ["pwntools","pycryptodome","sympy","z3-solver","gmpy2","angr","capstone
     except Exception: print(f"--  {n}")
 PY
 
+if [[ -z "$WSL_DISTRO" ]]; then exit 0; fi
 echo
 echo "== WSL ($WSL_DISTRO) =="
 if command -v wsl >/dev/null 2>&1; then

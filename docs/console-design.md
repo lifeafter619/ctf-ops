@@ -1,6 +1,7 @@
 # CTF 控制台（console）雏形 —— 设计文档
 
 > 状态：已实现并实测通过（2026-10-29）。实现物：`console.js`（服务端）+ `console.html`（前端，按 §2 允许拆为两文件）。
+> 2026-11-01 更新：本文件保留最初设计背景；当前行为以 README 与 `docs/agent-brain.md` 为准。Agent 按需委派且先回源验旗，`CANDIDATE:` 不改 solved；WP 为可关闭的独立续喂。通信增加流标识/偏移恢复、错误合并与写入重试；前端增加异步快照保护、键盘设置导航和持续错误提示。验证计划见 `docs/superpowers/plans/2026-11-01-comprehensive-optimization.md`。
 > 实测补充（实现时确认的协议细节，已并入代码）：① 文本增量必须先 `session/subscribe {sessionId, deliveryKind:"desktop-continuous"}`，
 > 随后经 `session/event` 通知携带 `model.streaming {kind:"text_delta", delta}`，不订阅收不到文本；
 > ② 回合边界三信号：`turn.completed` / `operation-event kind=turn-completed` / `state.updated reason=prompt_completed`（需去重）；

@@ -11,7 +11,8 @@
 - 没有回源验证前，最多只能记为 `High`，不能冒充 `Verified`。
 - 仅靠推测、理论路径或变量名不算验证。
 - 解后先单独一行输出 `FLAG: <flag内容>`（控制台自动判定协议行），再给简要过程；不等待确认，自主收尾。
-- 默认不写 writeup；操作员通过控制台续喂明确要求时，才按 `brain/prompt-modules/root/05-memory-writeup-env.md` 写可复现 WP。
+- 未验旗值仅用 `CANDIDATE:`；`FLAG:` 只能用于 `Verified`。
+- 解题回合不写 writeup；操作员明确要求或控制台独立收尾指令到达后，才按 `brain/prompt-modules/root/05-memory-writeup-env.md` 写可复现 WP。
 
 ## 子 agent 并行策略（通用）
 子 agent 使用受运行时最高优先级规则约束；若当前运行时要求用户显式授权，则未得到用户明确要求前不得派生子 agent。允许时，也仅用于独立旁支。

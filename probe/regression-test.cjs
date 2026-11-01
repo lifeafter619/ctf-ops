@@ -6,22 +6,27 @@ const path = require('node:path');
 const os = require('node:os');
 const vm = require('node:vm');
 const http = require('node:http');
+const { EventEmitter } = require('node:events');
+const { PassThrough } = require('node:stream');
 const { DatabaseSync } = require('node:sqlite');
 
 // Run the real server code against temporary files and a local protocol stub.
-function harness(t) {
+function harness(t, options = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ctf-console-test-'));
   const timers = new Set();
+  const intervals = new Map();
   const source = fs.readFileSync(path.join(__dirname, '..', 'console.js'), 'utf8');
   const boundary = source.lastIndexOf('\nstore.load();');
   assert.ok(boundary > 0);
   const context = vm.createContext({
     __dirname: root, Buffer, URL, console: { log() {}, error() {} }, process,
-    require: name => name === 'os' ? { ...os, homedir: () => root } : require(name),
+    require: name => name === 'os' ? { ...os, homedir: () => root }
+      : name === 'fs' && options.fs ? options.fs
+      : name === 'child_process' && options.spawn ? { spawn: options.spawn } : require(name),
     setTimeout: (fn, ms) => { const timer = setTimeout(fn, ms); timers.add(timer); return timer; },
-    clearTimeout, setInterval: () => 0, clearInterval,
+    clearTimeout, setInterval: (fn, ms) => { intervals.set(ms, fn); return 0; }, clearInterval,
   });
-  const app = vm.runInContext(source.slice(0, boundary) + '\n({store, zc, sessions, queue, indexer, server, INDEX_REQUIRED_COLS, makeFlagWindow, newChallenge, mirrorMeta, dispatchChallenge, stopChallenge, feedChallenge, turnStarted, turnCompleted, appendDelta, reconcile, correctStaleRunning, sseClients, sseSend, autoWriteup})', context);
+  const app = vm.runInContext(source.slice(0, boundary) + '\n({store, zc, ZcClient, RingBuf, sessions, queue, indexer, server, INDEX_REQUIRED_COLS, T_GLOBAL, DEFAULT_TEMPLATES, renderPrompt, precheckModel, makeFlagWindow, newChallenge, mirrorMeta, dispatchChallenge, stopChallenge, feedChallenge, turnStarted, turnCompleted, appendDelta, flushAllLogs, reconcile, correctStaleRunning, sseClients, sseSend, autoWriteup})', context);
   app.store.load();
   app.indexer.ok = false;
   app.zc.down = false;
@@ -35,6 +40,7 @@ function harness(t) {
     return c;
   };
   app.root = root;
+  app.intervals = intervals;
   t.after(async () => {
     for (const timer of timers) clearTimeout(timer);
     app.server.closeAllConnections();
@@ -50,6 +56,14 @@ function deferred() {
   let resolve;
   const promise = new Promise(r => { resolve = r; });
   return { promise, resolve };
+}
+
+function childFixture() {
+  const proc = new EventEmitter();
+  proc.pid = 12345;
+  proc.stdout = new PassThrough(); proc.stderr = new PassThrough(); proc.stdin = new PassThrough();
+  proc.kill = () => { proc.killed = true; return true; };
+  return proc;
 }
 
 async function api(app, method, pathname, body, token = app.store.config.token) {
@@ -71,9 +85,174 @@ async function api(app, method, pathname, body, token = app.store.config.token) 
   });
 }
 
+function delayedBody(app, method, pathname, prefix) {
+  const request = http.request({ host: '127.0.0.1', port: app.server.address().port,
+    method, path: pathname, headers: { Authorization: 'Bearer ' + app.store.config.token } });
+  const response = new Promise((resolve, reject) => {
+    request.on('response', incoming => { incoming.resume(); incoming.on('end', () => resolve(incoming.statusCode)); });
+    request.on('error', reject);
+  });
+  request.write(prefix);
+  return { request, response };
+}
+
 test('SSE rejects clients without the current token', async t => {
   const app = harness(t);
   assert.equal((await api(app, 'GET', '/api/stream', undefined, 'invalid')).status, 401);
+});
+
+test('child process errors reject pending RPCs and restart only once', async t => {
+  const child = childFixture(), app = harness(t, { spawn: () => child });
+  app.zc.req = app.ZcClient.prototype.req;
+  let deaths = 0, restarts = 0;
+  app.zc.wantUp = true; app.zc.onDeath = () => deaths++;
+  app.zc._scheduleRestart = () => restarts++;
+  app.zc._spawnProc();
+  const request = app.zc.req('fixture/request', {}).catch(error => error);
+  let escaped;
+  try { child.emit('error', new Error('spawn failed')); } catch (error) { escaped = error; }
+  child.emit('exit', 1, null);
+  assert.equal((await request).code, 'PROC_DEAD');
+  assert.equal(escaped, undefined);
+  assert.equal(deaths, 1); assert.equal(restarts, 1);
+  assert.equal(app.zc.pending.size, 0); assert.equal(app.zc.down, true);
+});
+
+test('stdin stream failures cannot escape the RPC client', async t => {
+  const child = childFixture(), app = harness(t, { spawn: () => child });
+  app.zc.req = app.ZcClient.prototype.req;
+  app.zc.wantUp = true; app.zc._scheduleRestart = () => {}; app.zc.onDeath = () => {};
+  app.zc._spawnProc();
+  const request = app.zc.req('fixture/request', {}).catch(error => error);
+  let escaped;
+  try { child.stdin.emit('error', new Error('broken pipe')); } catch (error) { escaped = error; }
+  child.emit('exit', 1, null);
+  assert.equal((await request).code, 'PROC_DEAD');
+  assert.equal(escaped, undefined);
+});
+
+test('asynchronous stdin write errors fail the RPC immediately', async t => {
+  const app = harness(t);
+  app.zc.req = app.ZcClient.prototype.req;
+  app.zc.proc = { stdin: { write(_line, callback) { if (callback) queueMicrotask(() => callback(new Error('broken pipe'))); } } };
+  await assert.rejects(app.zc.req('fixture/request', {}, 30), error => error.code === 'WRITE');
+  assert.equal(app.zc.pending.size, 0);
+});
+
+test('oversized unterminated RPC input closes only the faulty child', async t => {
+  const child = childFixture(), app = harness(t, { spawn: () => child });
+  app.zc.wantUp = true; app.zc._scheduleRestart = () => {}; app.zc.onDeath = () => {};
+  app.zc._spawnProc();
+  child.stdout.emit('data', 'x'.repeat(9 * 1024 * 1024));
+  assert.equal(child.killed, true);
+  assert.equal(app.zc.down, true); assert.equal(app.zc._buf, '');
+});
+
+test('RPC framing tolerates malformed values and split Unicode messages', async t => {
+  const child = childFixture(), app = harness(t, { spawn: () => child });
+  app.zc.req = app.ZcClient.prototype.req;
+  app.zc.wantUp = true; app.zc._scheduleRestart = () => {};
+  app.zc._spawnProc();
+  const notifications = [];
+  app.zc.notifyHandler = notification => notifications.push(notification);
+  const request = app.zc.req('fixture/request', {});
+  const id = app.zc.nextId - 1;
+  let escaped;
+  try { child.stdout.emit('data', 'null\n[]\nfalse\n{broken\n'); } catch (error) { escaped = error; }
+  const response = JSON.stringify({ id, result: { text: '汉字🙂' } });
+  child.stdout.emit('data', response.slice(0, 8));
+  child.stdout.emit('data', response.slice(8) + '\n' + JSON.stringify({ method: 'fixture/event', params: { text: '正常' } }) + '\n');
+  assert.equal(escaped, undefined);
+  assert.equal((await request).result.text, '汉字🙂');
+  assert.equal(notifications[0].params.text, '正常');
+});
+
+test('state write failures are visible and automatically retried', async t => {
+  let fail = false;
+  const app = harness(t, { fs: { ...fs, renameSync(from, to) {
+    if (fail && to.endsWith('challenges.json')) throw Object.assign(new Error('fixture write denied'), { code: 'EACCES' });
+    fs.renameSync(from, to);
+  } } });
+  const c = app.add('state-retry');
+  fail = true;
+  assert.equal(app.store._save('challenges.json', app.store.challenges), false);
+  const failedState = (await api(app, 'GET', '/api/state')).body;
+  assert.ok(failedState.persistenceErrors.some(message => message.includes('fixture write denied')));
+  app.store.saveSoon('challenges');
+  await new Promise(resolve => setTimeout(resolve, 550));
+  fail = false;
+  await new Promise(resolve => setTimeout(resolve, 2100));
+  assert.equal(JSON.parse(fs.readFileSync(path.join(app.root, 'data', 'challenges.json'), 'utf8'))[0].id, c.id);
+  assert.deepEqual((await api(app, 'GET', '/api/state')).body.persistenceErrors, []);
+});
+
+test('failed log writes retain a bounded buffer and resume without duplicate output', async t => {
+  let fail = false;
+  const app = harness(t, { fs: { ...fs, writeSync(fd, buffer, offset, length) {
+    if (fail) throw new Error('fixture disk unavailable');
+    return fs.writeSync(fd, buffer, offset, length);
+  } } });
+  const c = app.add('log-retry'); await app.dispatchChallenge(c, true); app.flushAllLogs();
+  const file = path.join(app.root, 'tasks', c.dir, 'session.log');
+  const before = fs.readFileSync(file, 'utf8');
+  fail = true;
+  app.appendDelta(c, 'retained\n'); app.flushAllLogs();
+  const session = app.sessions.get(c.sessionId);
+  assert.equal(session.logBuf, 'retained\n');
+  assert.match((await api(app, 'GET', '/api/state')).body.challenges[0].logWriteError, /fixture disk unavailable/);
+  fail = false; app.flushAllLogs(); app.flushAllLogs();
+  assert.equal(fs.readFileSync(file, 'utf8'), before + 'retained\n');
+  assert.equal((await api(app, 'GET', '/api/state')).body.challenges[0].logWriteError, undefined);
+  fail = true; app.appendDelta(c, 'x'.repeat(5 * 1024 * 1024)); app.flushAllLogs();
+  assert.ok(session.logBuf.length <= 4 * 1024 * 1024);
+  assert.ok((await api(app, 'GET', '/api/state')).body.challenges[0].logDropped > 0);
+});
+
+test('unsaved logs from a previous session survive redispatch and block task deletion', async t => {
+  let fail = false;
+  const app = harness(t, { fs: { ...fs, writeSync(fd, buffer, offset, length) {
+    if (fail) throw new Error('fixture disk unavailable');
+    return fs.writeSync(fd, buffer, offset, length);
+  } } });
+  const c = app.add('retired-session-logs'); await app.dispatchChallenge(c, true); app.turnCompleted(c);
+  const old = c.sessionId, session = app.sessions.get(old);
+  fail = true; session.logBuf = 'previous pending\n';
+  await app.dispatchChallenge(c, true); app.turnCompleted(c);
+  assert.equal(app.sessions.get(old).logBuf, 'previous pending\n');
+  app.sessions.get(c.sessionId).logBuf = ''; // Only the retired session still needs persistence.
+  assert.equal((await api(app, 'DELETE', '/api/challenges/' + c.id)).status, 503);
+  assert.ok(app.store.challenges.includes(c));
+  fail = false; app.flushAllLogs();
+  assert.equal(app.sessions.has(old), false);
+  assert.ok(fs.readFileSync(path.join(app.root, 'tasks', c.dir, 'session.log'), 'utf8').includes('previous pending\n'));
+  assert.equal((await api(app, 'DELETE', '/api/challenges/' + c.id)).status, 200);
+});
+
+test('failed task deletion preserves queued work until its pending logs are saved', async t => {
+  let fail = false;
+  const app = harness(t, { fs: { ...fs, writeSync(fd, buffer, offset, length) {
+    if (fail) throw new Error('fixture disk unavailable');
+    return fs.writeSync(fd, buffer, offset, length);
+  } } });
+  const c = app.add('queued-with-log'); await app.dispatchChallenge(c, true); app.turnCompleted(c);
+  c.status = 'queued'; app.queue.push(c.id); app.sessions.get(c.sessionId).logBuf = 'pending\n'; fail = true;
+  assert.equal((await api(app, 'DELETE', '/api/challenges/' + c.id)).status, 503);
+  assert.equal(c.status, 'queued'); assert.equal(app.queue.includes(c.id), true);
+});
+
+test('log retries do not duplicate a prefix written before a partial failure', async t => {
+  let partial = false, didWrite = false;
+  const app = harness(t, { fs: { ...fs, writeSync(fd, buffer, offset, length) {
+    if (partial && !didWrite) { didWrite = true; return fs.writeSync(fd, buffer, offset, 2); }
+    if (partial) throw new Error('fixture partial failure');
+    return fs.writeSync(fd, buffer, offset, length);
+  } } });
+  const c = app.add('partial-log'); await app.dispatchChallenge(c, true); app.flushAllLogs();
+  const file = path.join(app.root, 'tasks', c.dir, 'session.log'), before = fs.readFileSync(file);
+  partial = true; app.appendDelta(c, '汉字🙂-first\n'); app.flushAllLogs();
+  assert.equal(fs.readFileSync(file).length, before.length + 2);
+  partial = false; app.appendDelta(c, 'second\n'); app.flushAllLogs(); app.flushAllLogs();
+  assert.deepEqual(fs.readFileSync(file), Buffer.concat([before, Buffer.from('汉字🙂-first\nsecond\n')]));
 });
 
 test('malformed request paths return 400 and leave the server alive', async t => {
@@ -113,6 +292,62 @@ test('flag detection waits for a complete line and flushes at turn end', t => {
   assert.equal(c.flag, 'flag{final}');
 });
 
+test('candidate protocol lines never mark a task solved and wait for complete output', async t => {
+  const app = harness(t), c = app.add('candidate-contract');
+  await app.dispatchChallenge(c, true);
+  app.appendDelta(c, 'CANDIDATE: result{unver');
+  assert.equal(c.timeline.filter(event => event.event === 'suspect').length, 0);
+  app.appendDelta(c, 'ified}\n');
+  assert.equal(c.flag, null);
+  assert.equal(c.status, 'running');
+  assert.equal(c.timeline.filter(event => event.event === 'suspect').length, 1);
+  assert.equal(c.timeline.find(event => event.event === 'suspect').note, 'result{unverified}');
+  app.appendDelta(c, 'FLAG: result{verified}\n');
+  assert.equal(c.flag, 'result{verified}');
+  assert.equal(c.status, 'solved');
+});
+
+test('factory template upgrades preserve custom text and edited variant names', t => {
+  const app = harness(t);
+  const legacy = JSON.parse(fs.readFileSync(path.join(__dirname, 'fixtures', 'templates-v1.json'), 'utf8'));
+  legacy.byBoard.web[0].name = 'Operator label';
+  legacy.byBoard.web[1].body = 'Operator local-only instructions';
+  app.store._save('templates.json', legacy);
+  app.store.load();
+  const current = app.DEFAULT_TEMPLATES();
+  assert.equal(app.store.templates.global, current.global);
+  assert.notEqual(app.store.templates.global, legacy.global);
+  assert.equal(app.store.templates.byBoard.web[0].body, current.byBoard.web[0].body);
+  assert.equal(app.store.templates.byBoard.web[0].name, 'Operator label');
+  assert.equal(app.store.templates.byBoard.web[1].body, 'Operator local-only instructions');
+  app.store.templates.global = 'Operator global instructions';
+  app.store._save('templates.json', app.store.templates); app.store.load();
+  assert.equal(app.store.templates.global, 'Operator global instructions');
+});
+
+test('customized legacy global templates retain the category facts needed for dispatch', t => {
+  const app = harness(t), c = app.add('custom-legacy-prompt');
+  const legacy = JSON.parse(fs.readFileSync(path.join(__dirname, 'fixtures', 'templates-v1.json'), 'utf8'));
+  legacy.global += '\nOperator custom instruction';
+  app.store._save('templates.json', legacy); app.store.load();
+  c.desc = 'Required fixture description'; c.url = 'http://authorized.example/';
+  c.extra.target = 'http://target.example/'; c.attachments = [{ diskPath: 'tasks/custom-legacy-prompt/source.zip' }];
+  const prompt = app.renderPrompt(c);
+  for (const fact of [c.desc, c.url, c.extra.target, 'source.zip', 'Operator custom instruction']) assert.ok(prompt.includes(fact), fact);
+});
+
+test('factory prompts separate task facts from rules and include each description once', t => {
+  const app = harness(t), c = app.add('factory-prompt');
+  c.title = 'display title'; c.desc = 'Unique fixture description';
+  const prompt = app.renderPrompt(c);
+  assert.ok(prompt.includes(path.join(app.root, 'AGENTS.md')));
+  assert.ok(prompt.includes(path.join(app.root, 'tasks', c.dir)));
+  assert.ok(prompt.includes('CANDIDATE:'));
+  assert.equal(prompt.split(c.desc).length - 1, 1);
+  assert.ok(prompt.includes('Verified'));
+  assert.equal(prompt.includes('必要时可用比赛名+题名'), false);
+});
+
 test('two short turns complete while duplicate end signals are ignored', async t => {
   const app = harness(t);
   const c = app.add('short-turns');
@@ -138,6 +373,67 @@ test('pending session creation occupies one slot and queues the next task', asyn
   const result = await secondDispatch;
   assert.equal(result.queued, true);
   assert.equal(second.status, 'queued');
+});
+
+test('concurrent dispatch prechecks cannot exceed the concurrency limit', async t => {
+  const app = harness(t), gate = deferred(), original = app.zc.req;
+  app.store.config.maxConcurrent = 1;
+  app.zc.req = async (method, ...args) => {
+    if (method === 'provider/testModelConnectivity') await gate.promise;
+    return original(method, ...args);
+  };
+  const first = app.add('precheck-first'), second = app.add('precheck-second');
+  const runs = [app.dispatchChallenge(first, false), app.dispatchChallenge(second, false)];
+  gate.resolve();
+  await Promise.all(runs);
+  assert.equal(first.status, 'running');
+  assert.equal(second.status, 'queued');
+  assert.equal(app.sessions.size, 1);
+});
+
+test('concurrent model prechecks share a request and respect workspace changes', async t => {
+  const app = harness(t), gate = deferred();
+  let requests = 0;
+  app.zc.req = async () => { requests++; await gate.promise; return { result: { success: true } }; };
+  const c = app.add('shared-precheck');
+  const checks = [app.precheckModel(c), app.precheckModel(c)];
+  assert.equal(requests, 1);
+  gate.resolve();
+  assert.ok((await Promise.all(checks)).every(result => result.ok));
+  await app.precheckModel(c);
+  assert.equal(requests, 1);
+  app.store.config.workspace = path.join(app.root, 'another-workspace');
+  await app.precheckModel(c);
+  assert.equal(requests, 2);
+});
+
+test('an old connectivity probe cannot remove a newer probe after process restart', async t => {
+  const app = harness(t), c = app.add('probe-generation');
+  const first = deferred(), second = deferred();
+  let calls = 0;
+  app.zc.req = async () => { const number = ++calls; await (number === 1 ? first.promise : second.promise); return { result: { success: true } }; };
+  const oldProbe = app.precheckModel(c);
+  app.zc.onDeath();
+  const newProbe = app.precheckModel(c);
+  first.resolve(); await oldProbe;
+  const reused = app.precheckModel(c);
+  assert.equal(calls, 2);
+  second.resolve();
+  const results = await Promise.all([newProbe, reused]);
+  assert.ok(results.every(result => result.ok && !result.cached));
+});
+
+test('continuous state updates are persisted within the save window', async t => {
+  const app = harness(t), c = app.add('continuous-save');
+  const statePath = path.join(app.root, 'data', 'challenges.json');
+  for (let i = 0; i < 6; i++) {
+    c.desc = 'update-' + i;
+    app.store.saveSoon('challenges');
+    await new Promise(resolve => setTimeout(resolve, 110));
+  }
+  const persisted = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+  assert.equal(persisted.length, 1);
+  assert.match(persisted[0].desc, /^update-[0-5]$/);
 });
 
 test('initializing a new session preserves the last durable task state', async t => {
@@ -221,6 +517,33 @@ test('flags survive large output chunks and produce one timeline entry', async t
   assert.equal(c.timeline.filter(e => e.event === 'flag').length, 1);
 });
 
+test('stream snapshots and deltas carry matching offsets and stream identity', async t => {
+  const app = harness(t), c = app.add('stream-offsets');
+  await app.dispatchChallenge(c, true);
+  const messages = [];
+  app.sseClients.add({ write(data) { messages.push(JSON.parse(data.slice(6))); } });
+  const before = (await api(app, 'GET', '/api/state')).body.challenges[0];
+  assert.equal(typeof before.streamId, 'string');
+  assert.equal(before.logOffset, before.logTail.length);
+  app.appendDelta(c, 'alpha'); app.appendDelta(c, 'beta');
+  const deltas = messages.filter(message => message.type === 'delta');
+  assert.equal(deltas[0].offset, before.logOffset);
+  assert.equal(deltas[1].offset, before.logOffset + 5);
+  assert.equal(deltas[0].streamId, before.streamId);
+  assert.equal(deltas[0].sessionId, c.sessionId);
+  const after = (await api(app, 'GET', '/api/state')).body.challenges[0];
+  assert.equal(after.logOffset, before.logOffset + 9);
+  assert.ok(after.logTail.endsWith('alphabeta'));
+  assert.equal(after.streamId, before.streamId);
+});
+
+test('ring buffer offsets count discarded characters as well as retained characters', t => {
+  const app = harness(t), ring = new app.RingBuf(4096);
+  ring.push('x'.repeat(10000)); ring.push('tail');
+  assert.equal(ring.total, 10004);
+  assert.equal(ring.tail(4), 'tail');
+});
+
 test('an aborted replacement upload preserves the previous attachment', async t => {
   const app = harness(t);
   const c = app.add('aborted-upload');
@@ -238,6 +561,105 @@ test('an aborted replacement upload preserves the previous attachment', async t 
   assert.equal(fs.readdirSync(path.join(app.root, 'tasks', c.dir)).filter(name => name.startsWith('.upload-')).length, 0);
 });
 
+test('attachment deletion returns the remaining canonical attachment indexes', async t => {
+  const app = harness(t), c = app.add('delete-attachment-index');
+  for (const name of ['first.zip', 'second.zip']) {
+    fs.writeFileSync(path.join(app.root, 'tasks', c.dir, name), name);
+    c.attachments.push({ origName: name, diskPath: `tasks/${c.dir}/${name}`, size: name.length });
+  }
+  const response = await api(app, 'DELETE', `/api/challenges/${c.id}/attachments/0`);
+  assert.equal(response.status, 200);
+  assert.ok(Array.isArray(response.body.attachments));
+  assert.equal(response.body.attachments.length, 1);
+  assert.equal(response.body.attachments[0].origName, 'second.zip');
+  assert.equal(fs.existsSync(path.join(app.root, 'tasks', c.dir, 'first.zip')), false);
+});
+
+test('stale attachment indexes cannot download or delete a different file', async t => {
+  const app = harness(t), c = app.add('attachment-identity');
+  for (const name of ['first.zip', 'second.zip']) {
+    fs.writeFileSync(path.join(app.root, 'tasks', c.dir, name), name);
+    c.attachments.push({ origName: name, diskPath: `tasks/${c.dir}/${name}`, size: name.length });
+  }
+  const base = `/api/challenges/${c.id}/attachments/0`;
+  assert.equal((await api(app, 'DELETE', base + '?name=first.zip')).status, 200);
+  assert.equal((await api(app, 'GET', base + '?name=first.zip')).status, 409);
+  assert.equal((await api(app, 'DELETE', base + '?name=first.zip')).status, 409);
+  assert.equal(c.attachments.length, 1);
+  assert.equal(fs.readFileSync(path.join(app.root, 'tasks', c.dir, 'second.zip'), 'utf8'), 'second.zip');
+  assert.equal((await api(app, 'GET', base + '?name=second.zip')).body, 'second.zip');
+});
+
+test('attachment deletion cannot race with model precheck or queued dispatch', async t => {
+  const app = harness(t), c = app.add('attachment-dispatch'), gate = deferred(), original = app.zc.req;
+  fs.writeFileSync(path.join(app.root, 'tasks', c.dir, 'source.zip'), 'source');
+  c.attachments.push({ origName: 'source.zip', diskPath: `tasks/${c.dir}/source.zip`, size: 6 });
+  app.zc.req = async (method, params) => { if (method === 'provider/testModelConnectivity') await gate.promise; return original(method, params); };
+  const dispatch = app.dispatchChallenge(c, false);
+  assert.equal((await api(app, 'DELETE', `/api/challenges/${c.id}/attachments/0`)).status, 409);
+  gate.resolve(); await dispatch; app.turnCompleted(c);
+  c.status = 'queued';
+  assert.equal((await api(app, 'DELETE', `/api/challenges/${c.id}/attachments/0`)).status, 409);
+  assert.equal(c.attachments.length, 1);
+});
+
+test('attachment deletion rejects a path outside the task directory', async t => {
+  const app = harness(t), c = app.add('attachment-delete-boundary');
+  fs.writeFileSync(path.join(app.root, 'private.txt'), 'private');
+  c.attachments.push({ origName: 'private.txt', diskPath: 'private.txt', size: 7 });
+  assert.equal((await api(app, 'DELETE', `/api/challenges/${c.id}/attachments/0`)).status, 403);
+  assert.equal(fs.readFileSync(path.join(app.root, 'private.txt'), 'utf8'), 'private');
+  assert.equal(c.attachments.length, 1);
+});
+
+test('deleting a validated attachment link removes the link path rather than its target', async t => {
+  let linkPath, targetPath;
+  const app = harness(t, { fs: { ...fs, realpathSync(file) {
+    return file === linkPath ? targetPath : fs.realpathSync(file);
+  } } });
+  const c = app.add('attachment-link');
+  linkPath = path.join(app.root, 'tasks', c.dir, 'link.zip');
+  targetPath = path.join(app.root, 'tasks', c.dir, 'target.zip');
+  fs.writeFileSync(linkPath, 'link fixture'); fs.writeFileSync(targetPath, 'target fixture');
+  c.attachments.push({ origName: 'link.zip', diskPath: `tasks/${c.dir}/link.zip`, size: 12 });
+  assert.equal((await api(app, 'DELETE', `/api/challenges/${c.id}/attachments/0?name=link.zip`)).status, 200);
+  assert.equal(fs.existsSync(linkPath), false);
+  assert.equal(fs.readFileSync(targetPath, 'utf8'), 'target fixture');
+});
+
+test('attachment deletion rejects an outside link even when its target is inside the task', async t => {
+  let linkPath, targetPath;
+  const app = harness(t, { fs: { ...fs, realpathSync(file) {
+    return file === linkPath ? targetPath : fs.realpathSync(file);
+  } } });
+  const c = app.add('attachment-outside-link');
+  linkPath = path.join(app.root, 'outside-link.zip');
+  targetPath = path.join(app.root, 'tasks', c.dir, 'target.zip');
+  fs.writeFileSync(linkPath, 'outside fixture'); fs.writeFileSync(targetPath, 'target fixture');
+  c.attachments.push({ origName: 'outside-link.zip', diskPath: 'outside-link.zip', size: 15 });
+  assert.equal((await api(app, 'DELETE', `/api/challenges/${c.id}/attachments/0?name=outside-link.zip`)).status, 403);
+  assert.equal(fs.readFileSync(linkPath, 'utf8'), 'outside fixture');
+  assert.equal(fs.readFileSync(targetPath, 'utf8'), 'target fixture');
+  assert.equal(c.attachments.length, 1);
+});
+
+test('partial custom-field edits preserve other fields and validate the merged values', async t => {
+  const app = harness(t), c = app.add('partial-fields');
+  app.store.boards.find(b => b.id === c.boardId).fields = [
+    { key: 'target', label: 'Target', required: true }, { key: 'hint', label: 'Hint', required: false },
+  ];
+  c.extra = { target: 'original target', hint: 'original hint' };
+  const base = `/api/challenges/${c.id}`;
+  assert.equal((await api(app, 'PUT', base, { extra: { target: 'new target' } })).status, 200);
+  assert.equal(c.extra.hint, 'original hint');
+  assert.equal((await api(app, 'PUT', base, { extra: { hint: 'new hint' } })).status, 200);
+  assert.equal(c.extra.target, 'new target');
+  assert.equal(c.extra.hint, 'new hint');
+  assert.equal((await api(app, 'PUT', base, { extra: { target: '' } })).status, 400);
+  assert.equal(c.extra.target, 'new target');
+  assert.equal(c.extra.hint, 'new hint');
+});
+
 test('failed subscription aborts dispatch and preserves previous task state', async t => {
   const app = harness(t);
   const c = app.add('subscribe-error');
@@ -247,6 +669,44 @@ test('failed subscription aborts dispatch and preserves previous task state', as
   await assert.rejects(app.dispatchChallenge(c, true));
   assert.equal(c.status, 'solved'); assert.equal(c.flag, 'flag{previous}');
   assert.equal(app.sessions.size, 0);
+});
+
+test('periodic log flush during failed redispatch retains the rollback session tracker', async t => {
+  const app = harness(t), c = app.add('rollback-tracker');
+  await app.dispatchChallenge(c, true); app.turnCompleted(c);
+  c.wpFed = true;
+  const oldSid = c.sessionId, oldSession = app.sessions.get(oldSid), original = app.zc.req, gate = deferred();
+  app.zc.req = async (method, params) => {
+    if (method === 'session/send') { await gate.promise; return { error: { message: 'fixture send failed' } }; }
+    return original(method, params);
+  };
+  const run = app.dispatchChallenge(c, true).catch(error => error);
+  for (let attempt = 0; attempt < 10 && c.sessionId === oldSid; attempt++) await Promise.resolve();
+  assert.notEqual(c.sessionId, oldSid);
+  oldSession.logBuf = 'old pending\n'; app.flushAllLogs();
+  gate.resolve(); await run;
+  assert.equal(c.sessionId, oldSid);
+  assert.equal(c.wpFed, true);
+  assert.equal(app.sessions.get(oldSid), oldSession);
+  app.appendDelta(c, 'still tracked\n');
+  assert.ok(oldSession.rb.tail(100).includes('still tracked'));
+});
+
+test('an old reconciliation response cannot interrupt a newly dispatched session', async t => {
+  const app = harness(t), c = app.add('reconcile-generation');
+  await app.dispatchChallenge(c, true); app.turnCompleted(c);
+  const oldSid = c.sessionId, original = app.zc.subscribe, gate = deferred();
+  let oldResponseArrived = false;
+  app.zc.subscribe = async sid => {
+    if (sid === oldSid) { await gate.promise; oldResponseArrived = true; }
+    if (oldResponseArrived) throw new Error('old recovery channel failed');
+    return original.call(app.zc, sid);
+  };
+  const recovery = app.reconcile();
+  await app.dispatchChallenge(c, true);
+  const newSid = c.sessionId;
+  gate.resolve(); await recovery;
+  assert.notEqual(newSid, oldSid); assert.equal(c.sessionId, newSid); assert.equal(c.status, 'running');
 });
 
 test('redispatch clears the flag belonging to the previous session', async t => {
@@ -264,6 +724,69 @@ test('a failed stop request keeps the running task in its slot', async t => {
   await assert.rejects(app.stopChallenge(c));
   assert.equal(c.status, 'running');
   assert.equal(app.sessions.get(c.sessionId).turnOpen, true);
+});
+
+test('pending stop reserves its challenge until the original RPC settles', async t => {
+  const app = harness(t), c = app.add('pending-stop');
+  await app.dispatchChallenge(c, true);
+  const oldSid = c.sessionId, original = app.zc.req, gate = deferred();
+  app.zc.req = async (method, params) => method === 'session/stop' ? gate.promise : original(method, params);
+  const stopping = app.stopChallenge(c);
+  app.turnCompleted(c);
+  try {
+    await assert.rejects(app.dispatchChallenge(c, true), e => e.status === 409);
+    await assert.rejects(app.feedChallenge(c, 'next turn'), e => e.status === 409);
+    await assert.rejects(app.stopChallenge(c), e => e.status === 409);
+    assert.equal((await api(app, 'DELETE', '/api/challenges/' + c.id)).status, 409);
+    assert.equal((await api(app, 'PUT', '/api/challenges/' + c.id, { title: 'renamed-stop' })).status, 409);
+  } finally { gate.resolve({ result: {} }); await stopping; }
+  assert.equal(c.sessionId, oldSid); assert.equal(c.status, 'failed');
+  await app.dispatchChallenge(c, true);
+  assert.notEqual(c.sessionId, oldSid); assert.equal(c.status, 'running');
+});
+
+test('late stop response cannot close a new desktop turn on the same session', async t => {
+  const app = harness(t), c = app.add('desktop-turn-stop');
+  await app.dispatchChallenge(c, true);
+  const gate = deferred(); app.zc.req = async () => gate.promise;
+  const stopping = app.stopChallenge(c);
+  app.turnCompleted(c); app.turnStarted(c);
+  gate.resolve({ result: {} }); await stopping;
+  assert.equal(c.status, 'running');
+  assert.equal(app.sessions.get(c.sessionId).turnOpen, true);
+  assert.equal(c.timeline.some(e => e.event === 'stopped'), false);
+});
+
+for (const nextTurn of ['redispatch', 'continuation']) {
+  test(`late continuation failure cannot interrupt a newer ${nextTurn}`, async t => {
+    const app = harness(t), c = app.add('late-feed-' + nextTurn);
+    await app.dispatchChallenge(c, true); app.turnCompleted(c);
+    const gate = deferred(), original = app.zc.req;
+    app.zc.req = async (method, params) => method === 'session/send' && params.content === 'old pending content'
+      ? gate.promise : original(method, params);
+    const feeding = app.feedChallenge(c, 'old pending content').catch(error => error);
+    app.turnCompleted(c);
+    if (nextTurn === 'redispatch') await app.dispatchChallenge(c, true);
+    else await app.feedChallenge(c, 'new turn');
+    gate.resolve({ error: { message: 'not active' } });
+    const error = await feeding;
+    assert.equal(error.status, 410);
+    assert.equal(error.message.includes('已标记为中断'), false);
+    assert.equal(c.status, 'running'); assert.equal(app.sessions.get(c.sessionId).turnOpen, true);
+  });
+}
+
+test('late successful continuation cannot echo into a newly dispatched session', async t => {
+  const app = harness(t), c = app.add('late-feed-echo');
+  await app.dispatchChallenge(c, true); app.turnCompleted(c);
+  const gate = deferred(), original = app.zc.req;
+  app.zc.req = async (method, params) => method === 'session/send' && params.content === 'old pending content'
+    ? gate.promise : original(method, params);
+  const feeding = app.feedChallenge(c, 'old pending content');
+  app.turnCompleted(c); await app.dispatchChallenge(c, true);
+  gate.resolve({ result: {} }); await feeding;
+  assert.equal(app.sessions.get(c.sessionId).rb.tail(8000).includes('old pending content'), false);
+  assert.equal(c.status, 'running');
 });
 
 test('failed continuation frees its slot and drains the waiting queue', async t => {
@@ -285,6 +808,45 @@ test('failed continuation frees its slot and drains the waiting queue', async t 
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(first.status, 'idle');
   assert.equal(second.status, 'running');
+});
+
+test('a late continuation RPC failure cannot undo verified streaming output', async t => {
+  const app = harness(t), c = app.add('feed-late-error');
+  app.store.config.autoWriteup = false;
+  await app.dispatchChallenge(c, true); app.turnCompleted(c);
+  const original = app.zc.req;
+  app.zc.req = async (method, params) => {
+    if (method === 'session/send') {
+      app.appendDelta(c, 'FLAG: result{verified_before_error}\n');
+      throw { code: 'TIMEOUT', message: 'fixture late timeout' };
+    }
+    return original(method, params);
+  };
+  await assert.rejects(app.feedChallenge(c, 'continue'));
+  assert.equal(c.status, 'solved');
+  assert.equal(app.sessions.get(c.sessionId).turnOpen, true);
+  app.turnCompleted(c);
+  assert.equal(c.status, 'solved');
+});
+
+test('a continuation failure preserves an externally started tool-only turn', async t => {
+  const app = harness(t), c = app.add('feed-tool-event');
+  await app.dispatchChallenge(c, true); app.turnCompleted(c);
+  app.zc.req = async () => {
+    app.zc.notifyHandler({ method: 'session/event', params: { sessionId: c.sessionId, type: 'tool.started', payload: {} } });
+    throw { code: 'TIMEOUT', message: 'fixture timeout during tool' };
+  };
+  await assert.rejects(app.feedChallenge(c, 'continue'));
+  assert.equal(c.status, 'running'); assert.equal(app.sessions.get(c.sessionId).turnOpen, true);
+});
+
+test('an expired continuation session releases its concurrency slot', async t => {
+  const app = harness(t), c = app.add('expired-feed');
+  await app.dispatchChallenge(c, true); app.turnCompleted(c);
+  app.zc.req = async () => ({ error: { message: 'no such session' } });
+  await assert.rejects(app.feedChallenge(c, 'continue'), error => error.status === 410);
+  assert.equal(c.status, 'interrupted');
+  assert.equal(app.sessions.get(c.sessionId).turnOpen, false);
 });
 
 test('model precheck failures retain the force-dispatch hint', async t => {
@@ -437,6 +999,100 @@ test('board ordering validates first and persists a valid order', async t => {
   assert.equal(app.store.boards[1].id, 'web');
 });
 
+test('delayed challenge requests cannot edit or dispatch a deleted task', async t => {
+  const app = harness(t);
+  await api(app, 'GET', '/api/state');
+  for (const [method, suffix, prefix, tail] of [
+    ['PUT', '', '{"title":', '"ghost-renamed"}'],
+    ['POST', '/dispatch', '{"force":', 'true}'],
+    ['POST', '/message', '{"text":', '"hello"}'],
+  ]) {
+    const c = app.add('deleted-' + (suffix || 'patch').replace('/', ''));
+    const pending = delayedBody(app, method, '/api/challenges/' + c.id + suffix, prefix);
+    await new Promise(resolve => setTimeout(resolve, 25));
+    assert.equal((await api(app, 'DELETE', '/api/challenges/' + c.id)).status, 200);
+    pending.request.end(tail);
+    assert.equal(await pending.response, 404);
+    assert.ok(fs.existsSync(path.join(app.root, 'tasks', c.dir)));
+    assert.equal(app.store.challenges.length, 0);
+    assert.equal(app.sessions.size, 0);
+  }
+});
+
+test('delayed board updates cannot modify a deleted board', async t => {
+  const app = harness(t);
+  await api(app, 'GET', '/api/state');
+  const board = app.store.boards[0];
+  const pending = delayedBody(app, 'PUT', '/api/boards/' + board.id, '{"name":');
+  await new Promise(resolve => setTimeout(resolve, 25));
+  assert.equal((await api(app, 'DELETE', '/api/boards/' + board.id)).status, 200);
+  pending.request.end('"ghost"}');
+  assert.equal(await pending.response, 404);
+  assert.equal(board.name, 'Web');
+});
+
+test('invalid default model and path settings preserve the previous configuration', async t => {
+  const app = harness(t), before = JSON.stringify(app.store.config);
+  for (const patch of [
+    { defaultModel: { providerId: [], modelId: {} } },
+    { defaultModel: { providerId: ' ', modelId: 'model' } },
+    { defaultModel: { providerId: 'provider', modelId: 'model', reasoningLevel: {} } },
+    { zcodeCli: ' ' }, { workspace: '' },
+  ]) {
+    assert.equal((await api(app, 'PUT', '/api/config', patch)).status, 400);
+    assert.equal(JSON.stringify(app.store.config), before);
+  }
+});
+
+test('invalid board patches leave every board property unchanged', async t => {
+  const app = harness(t), before = JSON.stringify(app.store.boards);
+  for (const patch of [
+    { name: 'changed', fields: [{ key: 'fresh' }], slots: 9 },
+    { name: 'changed', fields: null },
+    { name: 'changed', fields: [{ key: ['target'] }] },
+  ]) {
+    assert.equal((await api(app, 'PUT', '/api/boards/web', patch)).status, 400);
+    assert.equal(JSON.stringify(app.store.boards), before);
+  }
+});
+
+test('delayed board request bodies cannot revert completed disjoint patches', async t => {
+  const app = harness(t);
+  await api(app, 'GET', '/api/state');
+  const pending = http.request({ host: '127.0.0.1', port: app.server.address().port,
+    method: 'PUT', path: '/api/boards/web', headers: { Authorization: 'Bearer ' + app.store.config.token } });
+  const finished = new Promise((resolve, reject) => {
+    pending.on('response', response => { response.resume(); response.on('end', () => resolve(response.statusCode)); });
+    pending.on('error', reject);
+  });
+  pending.write('{"slots":');
+  await new Promise(resolve => setTimeout(resolve, 30));
+  assert.equal((await api(app, 'PUT', '/api/boards/web', { name: 'New name' })).status, 200);
+  pending.end('1}'); assert.equal(await finished, 200);
+  assert.equal(app.store.boards[0].name, 'New name'); assert.equal(app.store.boards[0].slots, 1);
+});
+
+test('template updates reject malformed collections and duplicate variant IDs', async t => {
+  const app = harness(t), before = JSON.stringify(app.store.templates);
+  for (const byBoard of [[], { web: [{ name: 'missing-id', body: '' }] },
+    { web: [{ id: 'same', name: 'a', body: '' }, { id: 'same', name: 'b', body: '' }] }]) {
+    assert.equal((await api(app, 'PUT', '/api/templates', { global: '', byBoard })).status, 400);
+    assert.equal(JSON.stringify(app.store.templates), before);
+  }
+});
+
+test('prompt rendering preserves reserved facts and uses actual task paths', t => {
+  const app = harness(t), c = app.add('prompt-path');
+  c.title = 'display title';
+  c.extra = { '题名': 'spoof', '工作区': 'spoof', target: 'http://authorized.example/' };
+  app.store.templates.global = '{{题名}}|{{工作区}}|{{题目录}}|{{附件清单}}|{{target}}|{{constructor}}';
+  app.store.templates.byBoard.web = [];
+  c.attachments = [{ origName: 'source.zip', diskPath: 'tasks/prompt-path/source.zip' }];
+  const prompt = app.renderPrompt(c);
+  assert.equal(prompt, [c.title, app.root, path.join(app.root, 'tasks', c.dir),
+    '- ' + path.join(app.root, 'tasks', c.dir, 'source.zip'), c.extra.target, ''].join('|'));
+});
+
 test('state restores a bounded UTF-8 log tail before and after reconciliation', async t => {
   const app = harness(t), c = app.add('restored-log');
   const log = 'start\n' + '中文🙂'.repeat(12000) + '\nFLAG: flag{restored}\n';
@@ -499,6 +1155,58 @@ test('downloads reject Windows junctions leading outside the task directory', as
   assert.equal((await api(app, 'GET', '/api/challenges/' + c.id + '/attachments/0')).status, 403);
 });
 
+test('task directory junctions cannot redirect uploads, metadata or log writes', async t => {
+  const app = harness(t), c = app.add('junction-write');
+  await app.dispatchChallenge(c, true); app.turnCompleted(c);
+  const outside = path.join(app.root, 'outside'); fs.mkdirSync(outside);
+  fs.writeFileSync(path.join(outside, 'meta.json'), 'original metadata');
+  fs.writeFileSync(path.join(outside, 'session.log'), 'original log');
+  fs.symlinkSync(outside, path.join(app.root, 'tasks', 'linked-write'), 'junction');
+  c.dir = 'linked-write';
+  assert.equal((await api(app, 'PUT', '/api/challenges/' + c.id + '/attachments?name=evidence.bin', 'payload')).status, 403);
+  app.mirrorMeta(c); app.appendDelta(c, 'pending output'); app.flushAllLogs();
+  assert.equal(fs.readFileSync(path.join(outside, 'meta.json'), 'utf8'), 'original metadata');
+  assert.equal(fs.readFileSync(path.join(outside, 'session.log'), 'utf8'), 'original log');
+  assert.equal(fs.existsSync(path.join(outside, 'evidence.bin')), false);
+  assert.equal(c.attachments.length, 0);
+  assert.ok(app.sessions.get(c.sessionId).logBuf.includes('pending output'));
+});
+
+test('invalid task directories are rejected before mkdir or session creation', async t => {
+  const app = harness(t), c = app.add('invalid-write-directory');
+  c.dir = '../outside-new';
+  assert.equal((await api(app, 'PUT', '/api/challenges/' + c.id + '/attachments?name=evidence.bin', 'payload')).status, 403);
+  await assert.rejects(app.dispatchChallenge(c, true), e => e.status === 403);
+  assert.equal(fs.existsSync(path.join(app.root, 'outside-new')), false);
+  assert.equal(c.sessionId, null);
+});
+
+test('renaming an invalid task cannot move a directory outside tasks', async t => {
+  const app = harness(t), c = app.add('invalid-rename-directory');
+  const outside = path.join(app.root, 'outside'); fs.mkdirSync(outside);
+  fs.writeFileSync(path.join(outside, 'private.bin'), 'original'); c.dir = '../outside';
+  assert.equal((await api(app, 'PUT', '/api/challenges/' + c.id, { title: 'safe-new-title' })).status, 403);
+  assert.equal(fs.readFileSync(path.join(outside, 'private.bin'), 'utf8'), 'original');
+  assert.equal(fs.existsSync(path.join(app.root, 'tasks', 'safe-new-title')), false);
+  assert.equal(c.title, 'invalid-rename-directory');
+});
+
+test('task metadata and logs cannot modify outside files through hard links', t => {
+  const app = harness(t), c = app.add('hard-link-write');
+  c.sessionId = 'sess_link_fixture'; c.status = 'idle';
+  const outside = path.join(app.root, 'outside'); fs.mkdirSync(outside);
+  for (const name of ['meta.json', 'session.log']) {
+    const file = path.join(app.root, 'tasks', c.dir, name), target = path.join(outside, name);
+    fs.writeFileSync(target, 'original');
+    if (fs.existsSync(file)) fs.unlinkSync(file);
+    fs.linkSync(target, file);
+  }
+  app.sessions.set(c.sessionId, { challengeId: c.id, logBuf: 'pending output' });
+  app.mirrorMeta(c); app.flushAllLogs();
+  for (const name of ['meta.json', 'session.log']) assert.equal(fs.readFileSync(path.join(outside, name), 'utf8'), 'original');
+  assert.equal(app.sessions.get(c.sessionId).logBuf, 'pending output');
+});
+
 test('one unsafe log path cannot prevent other tasks from loading', async t => {
   const app = harness(t), c = app.add('unsafe-log'), good = app.add('safe-log');
   fs.writeFileSync(path.join(app.root, 'tasks', good.dir, 'session.log'), 'safe output');
@@ -555,6 +1263,62 @@ test('SSE drops clients once their write buffer exceeds the bound', t => {
   alive.write = () => { throw new Error('socket gone'); };
   app.sseSend({ type: 'refresh' });
   assert.equal(app.sseClients.has(alive), false);
+});
+
+test('SSE heartbeats drop blocked and throwing clients while retaining healthy clients', t => {
+  const app = harness(t), heartbeat = app.intervals.get(25000);
+  const blocked = { socket: { writableLength: 4 * 1024 * 1024 }, destroy() { this.destroyed = true; },
+    write(data) { this.socket.writableLength += Buffer.byteLength(data); } };
+  const healthy = { socket: { writableLength: 0 }, received: '', write(data) { this.received += data; }, destroy() { this.destroyed = true; } };
+  const broken = { write() { throw new Error('socket gone'); }, destroy() { this.destroyed = true; } };
+  for (const client of [blocked, healthy, broken]) app.sseClients.add(client);
+  heartbeat();
+  assert.equal(blocked.destroyed, true);
+  assert.equal(broken.destroyed, true);
+  assert.deepEqual([...app.sseClients], [healthy]);
+  assert.equal(healthy.received, ': ping\n\n');
+  heartbeat();
+  assert.equal(healthy.received, ': ping\n\n: ping\n\n');
+});
+
+test('idle log flush avoids reading challenge entries', t => {
+  const app = harness(t);
+  const challenges = Array.from({ length: 128 }, (_, i) => ({ id: 'c_' + i, sessionId: 'sess_' + i }));
+  let reads = 0;
+  app.store.challenges = new Proxy(challenges, { get(target, key, receiver) {
+    if (typeof key === 'string' && /^\d+$/.test(key)) reads++;
+    return Reflect.get(target, key, receiver);
+  } });
+  for (const c of challenges) app.sessions.set(c.sessionId, { challengeId: c.id, logBuf: '' });
+  app.flushAllLogs();
+  assert.equal(reads, 0);
+});
+
+test('pending log flush visits challenges once and writes each session buffer exactly once', t => {
+  const app = harness(t), c = app.add('pending-logs');
+  c.sessionId = 'sess_current';
+  const challenges = Array.from({ length: 128 }, (_, i) => ({ id: 'c_' + i, sessionId: 'sess_' + i }));
+  challenges.push(c);
+  let reads = 0;
+  app.store.challenges = new Proxy(challenges, { get(target, key, receiver) {
+    if (typeof key === 'string' && /^\d+$/.test(key)) reads++;
+    return Reflect.get(target, key, receiver);
+  } });
+  const previous = { challengeId: c.id, logBuf: 'previous\n' };
+  const current = { challengeId: c.id, logBuf: 'current\n' };
+  const orphan = { challengeId: 'missing', logBuf: 'discard\n' };
+  app.sessions.set('sess_previous', previous);
+  for (const other of challenges.slice(0, -1)) app.sessions.set(other.sessionId, { challengeId: other.id, logBuf: '' });
+  app.sessions.set(c.sessionId, current);
+  app.sessions.set('sess_orphan', orphan);
+  app.flushAllLogs();
+  assert.ok(reads <= challenges.length, `expected at most ${challenges.length} challenge reads, received ${reads}`);
+  assert.equal(fs.readFileSync(path.join(app.root, 'tasks', c.dir, 'session.log'), 'utf8'), 'previous\ncurrent\n');
+  for (const session of [previous, current, orphan]) assert.equal(session.logBuf, '');
+  reads = 0;
+  app.flushAllLogs();
+  assert.equal(reads, 0);
+  assert.equal(fs.readFileSync(path.join(app.root, 'tasks', c.dir, 'session.log'), 'utf8'), 'previous\ncurrent\n');
 });
 
 test('repeated index writes within the window reuse one backup snapshot', t => {
@@ -660,10 +1424,25 @@ test('a confirmed flag auto-feeds a writeup request once the turn goes idle', as
   app.turnCompleted(c); // 回合自然结束 → 自动派发 WP 收尾
   assert.equal(sends.length, 1);
   assert.ok(sends[0].includes('writeup.md'), 'feed must ask for writeup.md');
+  assert.ok(sends[0].includes(path.join(app.root, 'tasks', c.dir)));
+  assert.ok(sends[0].includes('artifacts/'));
   assert.equal(c.wpFed, true);
   assert.equal(c.status, 'running'); // WP 回合进行中
   app.turnCompleted(c); // WP 回合结束,不得二次派发
   assert.equal(sends.length, 1);
+});
+
+test('automatic writeup can be disabled without changing verified flag handling', async t => {
+  const app = harness(t), c = app.add('manual-writeup');
+  assert.equal((await api(app, 'PUT', '/api/config', { autoWriteup: 'false' })).status, 400);
+  assert.equal((await api(app, 'PUT', '/api/config', { autoWriteup: false })).status, 200);
+  assert.equal((await api(app, 'GET', '/api/state')).body.config.autoWriteup, false);
+  await app.dispatchChallenge(c, true);
+  let sends = 0; const original = app.zc.req;
+  app.zc.req = async (method, params) => { if (method === 'session/send') sends++; return original(method, params); };
+  app.appendDelta(c, 'FLAG: result{verified}\n'); app.turnCompleted(c);
+  assert.equal(c.status, 'solved'); assert.equal(c.flag, 'result{verified}');
+  assert.equal(sends, 0); assert.equal(c.wpFed, false);
 });
 
 test('redispatch resets the flag and the auto-writeup latch', async t => {

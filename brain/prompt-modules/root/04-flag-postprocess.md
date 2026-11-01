@@ -10,15 +10,15 @@
 FLAG: flag{xxxxxxxx}
 ```
 
-随后给 2~5 条关键路径/验证依据/必要命令响应的简要过程。不要停下来等确认，自主继续收尾。
+随后给 2~5 条关键路径/验证依据/必要命令响应的简要过程；轻量笔记后结束解题回合，控制台再按设置决定是否发送独立收尾指令。
 
-候选 flag 最小验证：格式匹配题目要求、来源属于当前题工件/服务/可复核计算、可用一次最短命令或原始响应回指；满足即 `Verified`，否则标 `Candidate`。未达 `Verified` 的候选照常输出 `FLAG: ...` 行（控制台标记为待人工确认），但在过程里写明 confidence 与疑点，禁止编造。
+候选 flag 最小验证：格式匹配题目要求、来源属于当前题工件/服务/可复核计算、可用一次最短命令或原始响应回指；满足即 `Verified`，否则标 `Candidate`。未达 `Verified` 仅输出 `CANDIDATE: <值>` 并说明疑点；控制台只作疑似提示，不改 solved。`FLAG:` 表示 Agent 已验旗，控制台不会独立验证内容。
 
 ## 返回 flag 后
 1. 输出 flag + 简要过程（已尝试什么、关键转折、结论）。
 2. 轻量状态回写不阻塞 flag 输出；收尾时把主路径、confidence、关键命令追加到题目录 `notes.md`（或 `state.md`/`evidence.md`，若已创建）。
-3. 默认不生成 writeup、长复盘、环境检查；操作员通过控制台续喂提出要求时再做。
-4. 操作员要求 WP 时按 `brain/prompt-modules/root/05-memory-writeup-env.md` 的结构写可复现 Markdown，落题目录，输出时只给路径 + 1~3 句总结。
+3. 解题回合默认不生成 writeup、长复盘、环境检查；操作员明确要求或控制台独立收尾指令到达后再做。控制台开启自动 WP 时也须等 Verified flag 所在回合结束，不提前开收尾。
+4. 收到 WP 指令时按 `brain/prompt-modules/root/05-memory-writeup-env.md` 写可复现 Markdown，落实际题目录；新增脚本只放 artifacts/，不搬动、删除或覆盖已有工件。只回路径 + 1~3 句总结，不重复 `FLAG:` 协议行。
 5. 不得删除 `brain/memory/`、题目录内任何工件、writeup、checkpoint；清理现场只清自己本轮产生的纯临时文件。
 
 ## 沉淀技术套路

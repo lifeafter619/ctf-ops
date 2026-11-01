@@ -41,8 +41,11 @@ def main() -> int:
     parser.add_argument("file", nargs="*", help="Optional files to scan; stdin is also read when piped")
     parser.add_argument("--pattern", action="append", default=[], help="Extra regex pattern")
     parser.add_argument("--first", action="store_true", help="Print only the first candidate")
-    parser.add_argument("--flag-line", action="store_true", help="Print first candidate as 'FLAG: <value>' console protocol line")
+    parser.add_argument("--flag-line", action="store_true", help="Print the first externally verified value as a console protocol line; requires --verified")
+    parser.add_argument("--verified", action="store_true", help="Assert that the caller already verified this value against original task evidence")
     args = parser.parse_args()
+    if args.flag_line and not args.verified:
+        parser.error("--flag-line requires --verified; extracted matches are candidates until checked against original evidence")
 
     text = iter_text(args)
     patterns = args.pattern or DEFAULT_PATTERNS

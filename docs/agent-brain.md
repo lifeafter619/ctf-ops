@@ -7,7 +7,9 @@
 
 - 派发会话的 workspace = 仓库根目录（`data/config.json` 的 `config.workspace`）。
 - 仓库根 `AGENTS.md` 是被派发 Agent 的路由入口（zcode 从 workspace 自动加载；同时全局模板第 1 条也显式要求先读它，双保险）。
-- 全局模板（console.js `T_GLOBAL` / data/templates.json）负责：身份、`FLAG: ` 协议行、只读边界、图片 OCR 降级约定。
+- 根规则负责验证、隔离、搜索和收尾策略。全局模板（`T_GLOBAL` / `data/templates.json`）只提供执行入口、实际绝对路径和一次题目事实；题型变体只提供证据驱动的薄路由，不重复描述与附件。
+- `FLAG:` 仅用于 Agent 已回源验旗的 `Verified`；`CANDIDATE:` 只产生疑似提示。控制台不独立验证旗值。自动 WP 是验旗回合结束后的独立续喂，可在派发设置关闭。
+- 一个主会话维护主假设、state 与验旗链；独立旁支按 `03-tool-policy.md` 的预算/证据交接契约委派，独占 artifacts 子目录，不改主 state、不输出 `FLAG:`。
 - `brain/` 是 Agent 的按需知识库：路由模块（root）、分类深水区（categories）、技术类比记忆（memory）、工具脚本（tools）。
 
 ## 移植映射
@@ -24,11 +26,11 @@
 | `prompt-modules/root/06-long-horizon-memory.md` | 同上 | 重写：删 identity 恢复引擎（控制台续喂/重派发承担）；保留 state/evidence/checkpoint 模板与上下文压力协议 |
 | `prompt-modules/categories/*.md`（11 分类 + _common） | `brain/prompt-modules/categories/` | 路径改写；_common 收口段适配 `FLAG: ` 协议。分类含控制台板块之外的 ai/blockchain/mobile/osint/hardware——misc 题露出相应特征时读 |
 | `memory/*.md`（分类类比库 + index） | `brain/memory/` | 路径改写；删 workspace-maintenance.md（旧仓库复位日志，无移植价值） |
-| `scripts/flag_extract.py` | `brain/tools/flag_extract.py` | `--flag-line` 输出改 `FLAG: <value>` |
+| `scripts/flag_extract.py` | `brain/tools/flag_extract.py` | 默认提取候选；`--flag-line` 必须附 `--verified`，由调用者保证已回源验旗 |
 | `scripts/state_note.py` | `brain/tools/state_note.py` | 原样（state-dir 通用） |
 | `scripts/new_artifact_dir.sh` | `brain/tools/new_artifact_dir.sh` | 原样 |
 | `scripts/web_source_hunt.sh` | `brain/tools/web_source_hunt.sh` | 用法文案路径改题目录 |
-| （新增）`brain/tools/env-check.sh` | — | 改自旧 `check-ctf-offline-env.sh` 思路：native + WSL 双环境巡检 |
+| （新增）`brain/tools/env-check.ps1` / `env-check.sh` | — | native Windows 只读巡检；PowerShell 支持 `-Json`，Git Bash 仅显式给发行版才检查 WSL |
 
 ## 未移植（及原因）
 
@@ -42,4 +44,6 @@
 
 - `brain/` 与根 `AGENTS.md` 对派发 Agent **只读**；维护改动手工进行。
 - Agent 解题沉淀的技术套路按 05 模块条件追加进 `brain/memory/`（追加式小编辑，多题并发时避免重排）。
-- 修改 brain 模块后，用 `grep -rn "scripts/\|active_state_dir\|\[FLAG\]\|start_ctf_task" brain/` 检查是否有旧引用残留。
+- 修改模块后运行 `node --test probe/brain-check.cjs` 检查引用与工具契约；用 `rg -n 'active_state_dir|\[FLAG\]|start_ctf_task' brain/prompt-modules` 检查旧入口。
+- 出厂文本升级仅匹配已知旧内容的 SHA-256（规范化换行）；自定义 global/body、变体名称、排序和新增变体保留。升级由首次加载保存，不重写用户配置。
+- 路由顺序是维护 → 已有本题续喂/收尾 → 新题挑战；普通短续喂不重复完整恢复。目录必须使用派发给出的 `{{题目录}}`，不能用显示题名重拼。

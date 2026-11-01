@@ -1,5 +1,6 @@
 // Invoke with the existing Playwright page; all API traffic stays in this fixture.
 async (page) => {
+  page.setDefaultTimeout(10000);
   const prefix = 'check';
   const failures = [];
   const pageErrors = [];
@@ -21,7 +22,10 @@ async (page) => {
       flagRegex: 'flag\\{[^}]+\\}', ringBufferKB: 128, port: 7891, zcodeCli: 'fixture', workspace: 'fixture', tokenMasked: 'test…test' },
     stats: { total: 6, running: 2, solved: 1 }, serverOk: true,
   };
+  state.challenges[0].model = { providerId: 'saved-provider', modelId: 'saved-model', reasoningLevel: 'high' };
   await page.unrouteAll({ behavior: 'wait' });
+  let releaseModels;
+  const modelGate = new Promise(resolve => releaseModels = resolve);
   await page.route('**/api/**', async route => {
     const request = route.request();
     const url = new URL(request.url());
@@ -30,7 +34,7 @@ async (page) => {
     }
     let result = { ok: true };
     if (url.pathname === '/api/state') result = state;
-    else if (url.pathname === '/api/models') result = { providers: [{ providerId: 'fixture', models: ['fixture-model'] }] };
+    else if (url.pathname === '/api/models') { await modelGate; result = { providers: [{ providerId: 'fixture', models: ['fixture-model'] }] }; }
     else if (url.pathname === '/api/templates') result = { global: 'Analyze {{title}}', byBoard: Object.fromEntries(boards.map(b => [b.id, [{ id: 'default', name: 'Default', body: '{{target}}' }]])) };
     else if (url.pathname.startsWith('/api/boards/') && request.method() === 'PUT') {
       const b = boards.find(x => x.id === url.pathname.split('/').pop()); const patch = request.postDataJSON();
@@ -38,7 +42,9 @@ async (page) => {
       if (patch.order) { const others = boards.filter(x => x !== b).sort((a,b) => a.order - b.order); others.splice(patch.order - 1, 0, b); boards.splice(0, boards.length, ...others); boards.forEach((x,i) => x.order = i + 1); }
       result = { ok: true, board: b };
     } else if (/\/api\/challenges\/c_[a-f0-9]+$/.test(url.pathname) && request.method() === 'PUT') {
-      const c = state.challenges.find(x => x.id === url.pathname.split('/').pop()); Object.assign(c, request.postDataJSON()); result = { ok: true, challenge: c };
+      const c = state.challenges.find(x => x.id === url.pathname.split('/').pop()), patch = request.postDataJSON();
+      if (patch.extra) patch.extra = { ...c.extra, ...patch.extra };
+      Object.assign(c, patch); result = { ok: true, challenge: c };
     }
     await route.fulfill({ contentType: 'application/json', body: JSON.stringify(result) });
     if (request.method() === 'PUT') await page.evaluate(() => handleSSE({ type: 'refresh' }));
@@ -50,6 +56,28 @@ async (page) => {
   });
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.goto('http://127.0.0.1:7891/');
+  const paintedBeforeModels = await page.locator('.card').first().waitFor({ state: 'visible', timeout: 1000 }).then(() => true, () => false);
+  check(paintedBeforeModels, 'initial task rendering must not wait for model discovery');
+  if (paintedBeforeModels) {
+    const preserved = await page.evaluate(async () => {
+      const c = ST.challenges[0], detail = els.get(c.id).querySelector('.detail');
+      detail.querySelector('[name=mr]').value = 'low';
+      saveModelOverride(c, detail);
+      await new Promise(resolve => setTimeout(resolve, 50));
+      return c.model;
+    });
+    check(preserved?.providerId === 'saved-provider' && preserved?.modelId === 'saved-model', 'slow model discovery must preserve an existing override when changing reasoning');
+    await page.evaluate(() => {
+      const card = els.get(ST.challenges[0].id); card.querySelector('.adv').open = true;
+      card.querySelector('[name=mp]').focus();
+    });
+  }
+  releaseModels();
+  if (paintedBeforeModels) {
+    await page.waitForFunction(() => MODELS.length > 0);
+    check(await page.locator('.card[data-cid="c_000000"] [name=mp]').inputValue() === 'saved-provider', 'loading model options must preserve a focused provider selection');
+    await page.evaluate(() => { document.activeElement.blur(); els.get(ST.challenges[0].id).querySelector('.adv').open = false; });
+  }
   await page.waitForSelector('.card');
   const identity = await page.evaluate(async () => { const c = ST.challenges[0]; await fetchState(); return ST.challenges[0] === c; });
   check(identity, 'state refresh must retain objects captured by card handlers');
@@ -96,6 +124,16 @@ async (page) => {
     return line.textContent === 'flag{<img src=x onerror=alert(1)>}' && line.querySelectorAll('img').length === 0 && line.querySelectorAll('mark').length === 1;
   });
   check(highlighted, 'flag highlighting must escape markup without changing the text');
+  const boundedTerminalDOM = await page.evaluate(() => {
+    const c = ST.challenges[1], t = ensureTerm(c), body = els.get(c.id).querySelector('.term-body');
+    t.items = []; t.inited = false;
+    for (let i = 0; i < 1800; i++) {
+      termMark(c, 'sus', i + ':' + 'x'.repeat(512));
+      renderTermInc(t, body);
+    }
+    return body.textContent.length <= TERM_CAP_CHARS && !body.textContent.includes('⚑ 疑似 0:xxx') && body.textContent.includes('1799:xxx');
+  });
+  check(boundedTerminalDOM, 'terminal trimming must remove old DOM as well as stored markers');
   const hasFilters = await page.locator('#task-search').count();
   check(hasFilters === 1, 'task search and status controls must exist');
   if (hasFilters) {
@@ -215,6 +253,329 @@ async (page) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await page.evaluate(() => { theme = 'light'; applyTheme(); });
   await page.screenshot({ path: output + prefix + '-mobile.png' });
+  const refreshRace = await page.evaluate(async () => {
+    const original = window.fetch, snapshot = JSON.stringify(ST), responses = [];
+    let calls = 0;
+    window.fetch = (url, options) => url === '/api/state' ? new Promise(resolve => { calls++; responses.push(resolve); }) : original(url, options);
+    try {
+      const requests = [fetchState(), fetchState()];
+      const id = ST.challenges[0].id;
+      handleSSE({ type: 'status', challengeId: id, data: 'running', active: true });
+      responses.forEach(resolve => resolve(new Response(snapshot, { headers: { 'Content-Type': 'application/json' } })));
+      await Promise.all(requests);
+      return { calls, status: ST.challenges.find(c => c.id === id).status };
+    } finally { window.fetch = original; }
+  });
+  check(refreshRace.calls === 1, 'simultaneous state refreshes must share one request');
+  check(refreshRace.status === 'running', 'an older snapshot must not replace a newer SSE status');
+  await page.evaluate(() => fetchState());
+  const freshRead = await page.evaluate(async () => {
+    await fetchState();
+    const original = window.fetch, replies = [], oldState = JSON.parse(JSON.stringify(ST)), newState = JSON.parse(JSON.stringify(ST));
+    newState.boards.reverse();
+    let calls = 0;
+    window.fetch = (url, options) => url === '/api/state' ? new Promise(resolve => { calls++; replies.push(resolve); }) : original(url, options);
+    try {
+      const oldRead = fetchState(), afterWrite = fetchState(true);
+      let done = false; afterWrite.then(() => done = true);
+      replies.shift()(new Response(JSON.stringify(oldState), { headers: { 'Content-Type': 'application/json' } }));
+      await oldRead; await new Promise(resolve => setTimeout(resolve, 10));
+      const waited = !done && calls === 2;
+      for (const reply of replies) reply(new Response(JSON.stringify(newState), { headers: { 'Content-Type': 'application/json' } }));
+      await afterWrite;
+      return waited && ST.boards[0].id === newState.boards[0].id;
+    } finally { window.fetch = original; }
+  });
+  check(freshRead, 'post-write refreshes must await a fresh snapshot when an older request is pending');
+  await page.evaluate(() => fetchState());
+  const streamTask = state.challenges[1], originalStream = { ...streamTask };
+  Object.assign(streamTask, { streamId: 'fixture-stream', logOffset: 9, logTail: 'alphabeta' });
+  const streamRecovery = await page.evaluate(async () => {
+    const c = ST.challenges[1], t = ensureTerm(c);
+    if (t.open) toggleTerm(c);
+    c.logTail = ''; c.streamId = 'fixture-stream'; c.logOffset = 0;
+    t.items = []; t.inited = false; t.streamId = c.streamId; t.offset = 0;
+    toggleTerm(c);
+    const message = { type: 'delta', challengeId: c.id, sessionId: c.sessionId, streamId: c.streamId, offset: 0, data: 'alpha' };
+    handleSSE(message); handleSSE(message);
+    await fetchState(); await fetchState();
+    await new Promise(resolve => requestAnimationFrame(resolve));
+    return { text: els.get(c.id).querySelector('.term-body').textContent, offset: t.offset };
+  });
+  check(streamRecovery.text === 'alphabeta' && streamRecovery.offset === 9, 'snapshot recovery must fill a nonempty terminal without duplicate chunks');
+  Object.assign(streamTask, { logOffset: 18, logTail: 'alphabeta-gap-tail' });
+  const gapRecovery = await page.evaluate(async () => {
+    const c = ST.challenges[1];
+    handleSSE({ type: 'delta', challengeId: c.id, streamId: 'fixture-stream', offset: 14, data: 'tail' });
+    await fetchState();
+    await new Promise(resolve => requestAnimationFrame(resolve));
+    return els.get(c.id).querySelector('.term-body').textContent;
+  });
+  check(gapRecovery === 'alphabeta-gap-tail', 'a stream gap must recover missed output from the snapshot');
+  const continuousRecovery = await page.evaluate(async () => {
+    const original = window.fetch, c = ST.challenges[1], t = ensureTerm(c);
+    try {
+      for (let iteration = 0; iteration < 3; iteration++) {
+        let release;
+        window.fetch = (url, options) => url === '/api/state' ? new Promise(resolve => release = resolve) : original(url, options);
+        const snapshot = JSON.parse(JSON.stringify(ST));
+        const target = snapshot.challenges.find(task => task.id === c.id);
+        target.streamId = 'fixture-stream'; target.logOffset = 19 + iteration; target.logTail = 'x'.repeat(target.logOffset);
+        const pending = fetchState();
+        handleSSE({ type: 'delta', challengeId: c.id, streamId: 'fixture-stream', offset: target.logOffset + 2, data: 'future' });
+        release(new Response(JSON.stringify(snapshot), { headers: { 'Content-Type': 'application/json' } }));
+        await pending;
+        if (t.offset !== target.logOffset) return false;
+      }
+      return true;
+    } finally { window.fetch = original; }
+  });
+  check(continuousRecovery, 'fresh snapshots must heal gaps while further output continues arriving');
+  delete streamTask.streamId; delete streamTask.logOffset; Object.assign(streamTask, originalStream);
+  state.persistenceErrors = ['fixture state write failed']; streamTask.logWriteError = 'fixture log write failed';
+  await page.evaluate(() => fetchState());
+  check(await page.locator('#health').isVisible(), 'state-save failures must be visible outside transient toasts');
+  check(await page.locator('.card[data-cid="c_000001"] .log-warning').isVisible(), 'log write failures must be visible on the affected task');
+  state.persistenceErrors = []; delete streamTask.logWriteError;
+  await page.evaluate(() => fetchState());
+  check(!await page.locator('#health').isVisible(), 'recovered state writes must clear the persistent warning');
+  const unlabeled = await page.evaluate(() => [...document.querySelectorAll('input,textarea,select')].filter(e =>
+    e.getBoundingClientRect().width && !e.hasAttribute('aria-label') && !e.hasAttribute('aria-labelledby') && !e.labels?.length).length);
+  check(unlabeled === 0, 'every visible form control must have an accessible name');
+  await page.locator('#btn-set').click();
+  check(await page.locator('#drawer').getAttribute('role') === 'dialog', 'settings must expose dialog semantics');
+  check(await page.locator('#drawer-x').evaluate(e => e === document.activeElement), 'opening settings must place focus inside the drawer');
+  await page.locator('[data-tab="tpl"]').focus();
+  await page.keyboard.press('ArrowRight');
+  check(await page.locator('[data-tab="board"]').getAttribute('aria-selected') === 'true', 'settings tabs must support arrow-key navigation');
+  await page.keyboard.press('Escape');
+  check(!await page.locator('#drawer').isVisible(), 'Escape must close settings');
+  check(await page.locator('#btn-set').evaluate(e => e === document.activeElement), 'closing settings must restore focus to its trigger');
+  if (await page.locator('#drawer').isVisible()) await page.locator('#drawer-x').click();
+  let failTemplates = true, templateWrites = 0, releaseWrite;
+  const writeGate = new Promise(resolve => releaseWrite = resolve);
+  await page.route('**/api/templates', async route => {
+    if (route.request().method() === 'PUT') {
+      templateWrites++; await writeGate;
+      return route.fulfill({ contentType: 'application/json', body: '{"ok":true}' });
+    }
+    return route.fulfill({ status: failTemplates ? 503 : 200, contentType: 'application/json', body: JSON.stringify(failTemplates
+      ? { error: 'fixture settings unavailable' }
+      : { global: 'Analyze {{题名}}', byBoard: Object.fromEntries(boards.map(b => [b.id, [{ id: 'default', name: 'Default', body: '' }]])) }) });
+  });
+  await page.locator('#btn-set').click();
+  await page.locator('#d-body').getByRole('button', { name: '重新读取' }).waitFor({ state: 'visible' });
+  check(await page.locator('#d-body').textContent().then(text => text.includes('fixture settings unavailable')), 'settings load failures must show a readable recovery state');
+  failTemplates = false;
+  await page.locator('#d-body').getByRole('button', { name: '重新读取' }).click();
+  await page.locator('[data-tab="tpl"]').click();
+  const saveTemplates = page.getByRole('button', { name: '保存模板', exact: true });
+  await saveTemplates.click(); await page.waitForTimeout(50);
+  check(await saveTemplates.isDisabled(), 'template saving must disable its action while the request is pending');
+  await saveTemplates.evaluate(button => button.click());
+  await page.waitForTimeout(50); releaseWrite();
+  await page.waitForTimeout(100);
+  check(templateWrites === 1 && !await saveTemplates.isDisabled(), 'duplicate template submissions must be prevented and the action must recover');
+  await page.locator('#drawer-x').click();
+  await page.unroute('**/api/templates');
+  let settingsRequests = 0, releaseOldSettings;
+  const oldSettingsGate = new Promise(resolve => releaseOldSettings = resolve);
+  await page.route('**/api/templates', async route => {
+    const first = ++settingsRequests === 1;
+    if (first) await oldSettingsGate;
+    return route.fulfill({ status: first ? 503 : 200, contentType: 'application/json', body: JSON.stringify(first
+      ? { error: 'stale settings failure' } : { global: 'new settings', byBoard: {} }) });
+  });
+  await page.locator('#btn-set').click();
+  await page.waitForTimeout(30); await page.locator('#drawer-x').click();
+  await page.locator('#btn-set').click(); await page.locator('[data-tab="sys"]').click();
+  await page.locator('#d-body [name=pt]').fill('9002'); releaseOldSettings();
+  await page.waitForTimeout(100);
+  check(await page.locator('#d-body [name=pt]').inputValue() === '9002', 'a previous drawer request must not overwrite a reopened drawer with an error');
+  await page.locator('#drawer-x').click(); await page.unroute('**/api/templates');
+  let releaseSettings;
+  const settingsGate = new Promise(resolve => releaseSettings = resolve);
+  await page.route('**/api/templates', async route => {
+    await settingsGate;
+    return route.fulfill({ contentType: 'application/json', body: JSON.stringify({ global: 'fixture', byBoard: {} }) });
+  });
+  await page.locator('#btn-set').click();
+  await page.locator('[data-tab="sys"]').click();
+  const settingsPort = page.locator('#d-body [name=pt]');
+  await settingsPort.fill('9001'); releaseSettings();
+  await page.waitForTimeout(100);
+  check(await settingsPort.inputValue() === '9001', 'a late templates response must not replace another settings tab or erase edits');
+  check(await settingsPort.evaluate(input => input === document.activeElement), 'a late settings response must preserve the focused field');
+  await page.locator('#drawer-x').click();
+  const editRace = await page.evaluate(async () => {
+    const original = window.fetch, c = ST.challenges[1], snapshot = JSON.parse(JSON.stringify(c));
+    let release;
+    window.fetch = (url, options) => url === '/api/challenges/' + c.id && options.method === 'PUT'
+      ? new Promise(resolve => release = resolve) : original(url, options);
+    try {
+      const edit = saveField(c, { desc: 'new description' });
+      handleSSE({ type: 'flag', challengeId: c.id, sessionId: c.sessionId, data: 'result{live_verified}' });
+      snapshot.desc = 'new description';
+      release(new Response(JSON.stringify({ ok: true, challenge: snapshot }), { headers: { 'Content-Type': 'application/json' } }));
+      await edit;
+      return { status: c.status, flag: c.flag, desc: c.desc };
+    } finally { window.fetch = original; }
+  });
+  check(editRace.status === 'solved' && editRace.flag === 'result{live_verified}' && editRace.desc === 'new description', 'a late edit response must preserve newer live flag and status while applying the edit');
+  await page.evaluate(() => fetchState());
+  const savedSnapshotRace = await page.evaluate(async () => {
+    await fetchState();
+    const original = window.fetch, c = ST.challenges[1], snapshot = JSON.stringify(ST);
+    let release;
+    window.fetch = (url, options) => url === '/api/state' ? new Promise(resolve => release = resolve)
+      : url === '/api/challenges/' + c.id && options.method === 'PUT'
+        ? Promise.resolve(new Response(JSON.stringify({ ok: true, challenge: { ...c, ...JSON.parse(options.body) } }), { headers: { 'Content-Type': 'application/json' } })) : original(url, options);
+    try {
+      const stateRead = fetchState(); await saveField(c, { desc: 'saved after snapshot' });
+      release(new Response(snapshot, { headers: { 'Content-Type': 'application/json' } })); await stateRead;
+      return c.desc === 'saved after snapshot';
+    } finally { window.fetch = original; }
+  });
+  check(savedSnapshotRace, 'an older state snapshot must preserve an edit successfully saved after that request started');
+  await page.evaluate(() => fetchState());
+  const editOrdering = await page.evaluate(async () => {
+    const original = window.fetch, c = ST.challenges[1], responses = [], patches = [];
+    window.fetch = (url, options) => url === '/api/challenges/' + c.id && options.method === 'PUT'
+      ? new Promise(resolve => { patches.push(JSON.parse(options.body)); responses.push(resolve); }) : original(url, options);
+    try {
+      const first = saveField(c, { desc: 'first edit' }), second = saveField(c, { desc: 'latest edit' });
+      const serialized = responses.length === 1;
+      responses.shift()(new Response(JSON.stringify({ ok: true, challenge: { ...c, ...patches[0] } }), { headers: { 'Content-Type': 'application/json' } }));
+      await first; await new Promise(resolve => setTimeout(resolve, 10));
+      responses.shift()(new Response(JSON.stringify({ ok: true, challenge: { ...c, ...patches[1] } }), { headers: { 'Content-Type': 'application/json' } }));
+      await second;
+      return serialized && c.desc === 'latest edit';
+    } finally { window.fetch = original; }
+  });
+  check(editOrdering, 'writes to the same task must preserve the user edit order');
+  await page.evaluate(() => fetchState());
+  const customEditOrdering = await page.evaluate(async () => {
+    const original = window.fetch, c = ST.challenges[1], responses = [], patches = [];
+    c.extra = { target: 'original target', hint: 'original hint' }; refreshCardShell(c);
+    window.fetch = (url, options) => url === '/api/challenges/' + c.id && options.method === 'PUT'
+      ? new Promise(resolve => { patches.push(JSON.parse(options.body)); responses.push(resolve); }) : original(url, options);
+    try {
+      const detail = els.get(c.id).querySelector('.detail');
+      for (const key of ['target', 'hint']) {
+        const input = detail.querySelector('[name=x_' + key + ']');
+        input.value = 'new ' + key; input.dispatchEvent(new Event('change'));
+      }
+      let server = { ...c, extra: { ...c.extra } };
+      const reply = index => {
+        server = { ...server, extra: { ...server.extra, ...patches[index].extra } };
+        responses.shift()(new Response(JSON.stringify({ ok: true, challenge: server }), { headers: { 'Content-Type': 'application/json' } }));
+      };
+      const completion = pendingEdits.get(c.id);
+      reply(0); await new Promise(resolve => setTimeout(resolve, 10)); reply(1); await completion;
+      return c.extra.target === 'new target' && c.extra.hint === 'new hint';
+    } finally { window.fetch = original; }
+  });
+  check(customEditOrdering, 'overlapping custom-field edits must preserve both changed values');
+  await page.evaluate(() => fetchState());
+  const terminalMarkers = await page.evaluate(() => {
+    const c = ST.challenges[1], t = ensureTerm(c); t.items = []; t.inited = false;
+    for (let i = 0; i < 600; i++) termMark(c, 'sus', 'x'.repeat(512));
+    return t.items.reduce((sum, item) => sum + (item.s?.length || item.value?.length || 0), 0) <= TERM_CAP_CHARS;
+  });
+  check(terminalMarkers, 'terminal marker text must count against the memory cap');
+  const oversizedTerminalItems = await page.evaluate(() => {
+    const c = ST.challenges[1], t = ensureTerm(c);
+    t.items = []; t.inited = false; termMark(c, 'sus', 'x'.repeat(TERM_CAP_CHARS * 2));
+    const markerBounded = t.items.reduce((sum, item) => sum + termItemSize(item), 0) <= TERM_CAP_CHARS;
+    t.items = [{ k: 'mark', kind: 'sys', value: 'x'.repeat(TERM_CAP_CHARS * 0.75) },
+      { k: 'text', s: 'x'.repeat(TERM_CAP_CHARS * 0.4) }];
+    trimTerm(t);
+    return markerBounded && t.items.reduce((sum, item) => sum + termItemSize(item), 0) <= TERM_CAP_CHARS;
+  });
+  check(oversizedTerminalItems, 'a single oversized marker and mixed large items must remain within the terminal cap');
+  const failedFeedRefresh = await page.evaluate(async () => {
+    await fetchState();
+    const original = window.fetch, c = ST.challenges[1], card = els.get(c.id), input = card.querySelector('.feedrow input');
+    c.status = 'idle'; c.turnActive = false; refreshCardShell(c); input.value = 'fixture follow-up';
+    window.fetch = (url, options) => url === '/api/state' ? Promise.reject(new Error('fixture refresh failed'))
+      : url.endsWith('/message') ? Promise.resolve(new Response('{"ok":true}', { headers: { 'Content-Type': 'application/json' } })) : original(url, options);
+    try { await doFeed(c); return !card._feeding && !input.disabled && !card.querySelector('[name=send]').disabled; }
+    finally { window.fetch = original; }
+  });
+  check(failedFeedRefresh, 'continuation controls must recover even when the post-send state refresh fails');
+  await page.evaluate(() => fetchState());
+  const sourceAttachments = [...streamTask.attachments];
+  streamTask.attachments = [{ origName: 'first.zip', diskPath: 'tasks/misc/first.zip', size: 5 },
+    { origName: 'second.zip', diskPath: 'tasks/misc/second.zip', size: 5 }];
+  await page.evaluate(() => fetchState());
+  let deleteRequests = 0, releaseDelete;
+  const deleteGate = new Promise(resolve => releaseDelete = resolve);
+  await page.route('**/api/challenges/c_000001/attachments/0**', async route => {
+    if (route.request().method() !== 'DELETE') return route.fallback();
+    deleteRequests++; await deleteGate;
+    streamTask.attachments.splice(0, 1);
+    return route.fulfill({ contentType: 'application/json', body: JSON.stringify({ ok: true, attachments: streamTask.attachments }) });
+  });
+  const detailToggle = page.locator('.card[data-cid="c_000001"]').getByRole('button', { name: '展开或收起题目详情' });
+  await detailToggle.click();
+  const removeAttachment = page.locator('.card[data-cid="c_000001"] .attrow .x').first();
+  await removeAttachment.click(); await page.waitForTimeout(30);
+  const deletionBusy = await removeAttachment.isDisabled();
+  await removeAttachment.evaluate(button => button.click()); await page.waitForTimeout(30);
+  const removeNextAttachment = page.locator('.card[data-cid="c_000001"] .attrow .x').nth(1);
+  const nextDeletionBusy = await removeNextAttachment.isDisabled();
+  await removeNextAttachment.evaluate(button => button.click()); await page.waitForTimeout(30);
+  releaseDelete(); await page.waitForTimeout(100);
+  check(deletionBusy && deleteRequests === 1 && streamTask.attachments.length === 1, 'a repeated attachment deletion must not remove the next indexed attachment');
+  check(nextDeletionBusy, 'attachment deletions on one task must be serialized until indexes refresh');
+  await page.unroute('**/api/challenges/c_000001/attachments/0**');
+  streamTask.attachments = [...sourceAttachments, { origName: 'remaining.zip', diskPath: 'tasks/misc/remaining.zip', size: 9 }];
+  await page.evaluate(() => fetchState());
+  await page.route('**/api/state', route => route.fulfill({ status: 503, contentType: 'application/json', body: '{"error":"fixture refresh unavailable"}' }));
+  await page.route('**/api/challenges/c_000001/attachments/0**', async route => {
+    if (route.request().method() !== 'DELETE') return route.fallback();
+    streamTask.attachments.splice(0, 1);
+    return route.fulfill({ contentType: 'application/json', body: JSON.stringify({ ok: true, attachments: streamTask.attachments }) });
+  });
+  await page.locator('.card[data-cid="c_000001"] .attrow .x').first().click();
+  await page.waitForTimeout(100);
+  const shownAttachments = await page.locator('.card[data-cid="c_000001"] .attrow a').allTextContents();
+  check(shownAttachments.length === 1 && shownAttachments[0] === 'remaining.zip', 'successful attachment deletion must update indexes even if the follow-up state read fails');
+  await page.unroute('**/api/state'); await page.unroute('**/api/challenges/c_000001/attachments/0**');
+  streamTask.attachments = sourceAttachments; await page.evaluate(() => fetchState());
+  const attachmentIdentity = await page.locator('.card[data-cid="c_000001"] .attrow a').first().getAttribute('href');
+  check(new URL(attachmentIdentity, 'http://127.0.0.1:7891').searchParams.get('name') === streamTask.attachments[0].origName,
+    'attachment downloads must carry the expected filename as well as the index');
+  const refreshedToken = await page.evaluate(() => {
+    const oldToken = TOKEN, c = ST.challenges[1]; TOKEN = 'rotated-fixture-token'; refreshCardShell(c);
+    const link = els.get(c.id).querySelector('.attrow a').href;
+    TOKEN = oldToken; refreshCardShell(c);
+    return new URL(link).searchParams.get('token') === 'rotated-fixture-token';
+  });
+  check(refreshedToken, 'attachment links must refresh after token rotation even when the attachment list is unchanged');
+  await detailToggle.click();
+  await page.locator('#btn-set').click();
+  await page.locator('#drawer-x').click(); await page.unroute('**/api/templates');
+  let requestNumber = 0, releaseOldTab;
+  const oldTabGate = new Promise(resolve => releaseOldTab = resolve);
+  await page.evaluate(() => TPL = null);
+  await page.route('**/api/templates', async route => {
+    const old = ++requestNumber <= 2;
+    if (old) await oldTabGate;
+    return route.fulfill({ contentType: 'application/json', body: JSON.stringify({ global: old ? 'stale templates' : 'current templates', byBoard: {} }) });
+  });
+  await page.locator('#btn-set').click(); await page.locator('[data-tab="tpl"]').click();
+  await page.waitForTimeout(30); await page.locator('#drawer-x').click(); await page.locator('#btn-set').click();
+  await page.locator('textarea[aria-label="全局提示词"]').waitFor(); releaseOldTab();
+  await page.waitForTimeout(100);
+  check(await page.evaluate(() => TPL.global === 'current templates'), 'an old Template-tab response must not replace the current template object');
+  await page.locator('[data-tab="sys"]').click();
+  await page.route('**/api/config', route => route.fulfill({ status: 401, contentType: 'application/json', body: '{"error":"expired"}' }));
+  await page.getByRole('button', { name: '保存系统设置' }).click();
+  await page.waitForTimeout(100);
+  check(await page.locator('#boot-token').evaluate(input => input === document.activeElement), 'authentication expiry must move focus to the login token field');
+  await page.keyboard.press('Tab');
+  check(await page.locator('#boot-go').evaluate(button => button === document.activeElement), 'authentication expiry must release the settings focus trap');
   check(pageErrors.length === 0, 'browser must have no uncaught errors: ' + pageErrors.join(', '));
   page.off('pageerror', onPageError);
   if (failures.length) throw new Error(failures.join('\n'));

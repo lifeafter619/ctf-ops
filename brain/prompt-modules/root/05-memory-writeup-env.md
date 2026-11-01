@@ -16,12 +16,12 @@ brain/tools/state_note.py --state-dir <题目录> --fact ... --artifact ... --co
 ```
 
 ## Writeup 策略
-- 默认不写 WP；只有操作员通过控制台续喂明确要求 writeup/WP 时才写。
+- 解题回合默认不写 WP；只有操作员明确要求或控制台在 Verified flag 回合结束后发送独立收尾指令时才写。
 - WP 是一个本地 Markdown 主文件；默认 `{题目录}/writeup.md`。
 - 基于题目录的 `state.md`、`evidence.md`、`checkpoints/` 和 artifacts 回放，不只靠聊天记录。
 - WP 必须可复现：入口、附件/服务、环境依赖、关键观察、失败/转折、关键命令/请求/payload、脚本与工件路径、预期输出、最终验证。
 - WP 必须写明 flag 类型：静态 / 动态 / 不确定，并给依据。行文像参赛者给队友的复盘，不写 AI 腔或不可复核表述。
-- 生成后只回 `writeup 路径 + 1~3 句总结`。
+- 生成后只回 `writeup 路径 + 1~3 句总结`，不重复 `FLAG:` 协议行；新增脚本放本题 artifacts/，不搬动、删除或覆盖已有工件。
 
 ## WP 最小结构
 ```markdown

@@ -31,6 +31,13 @@
 
 L2+ 前写清：验证哪个假设、成功/失败改变什么、如何限噪和控副作用。能用 L0/L1 区分时不上 L2/L3。
 
+## 子 Agent 交接契约
+运行时允许且任务确实独立时才委派；默认最多 2 个旁支。短题、接近 flag、连续反馈链和主链验旗不委派。
+
+派发包含：本题实际绝对目录、授权目标、附件/证据路径、一个待验证假设、最低成本动作、请求/时间预算、停止条件、独占 `artifacts/<branch>/`。不传全量会话或敏感凭证到外部搜索，不要求子 Agent 读取其他题目。
+
+返回包含：`Verified/High/Medium/Low/Speculative`、结论、支持/排除证据路径、原始输出定位、失败原因、下一步最多 3 条。候选 flag 立即发给主 Agent 最小回源验证；子 Agent 不输出控制台 `FLAG:` 协议行、不改主 state、不触发 WP。主 Agent 保持主线，按证据合并；收口时停止无用旁支。
+
 ## 远程扫描默认限流
 - L1：单点或少量高价值路径；同一目标默认不超过 20 请求。
 - L2：小字典/小后缀；默认并发 `<= 10`，速率 `<= 30 req/s`，超时 `5-10s`。
@@ -72,7 +79,7 @@ artifacts/<purpose>.notes.md
 - MCP 不可用不阻塞主链；用本地 CLI fallback，并在 `state.md` / `evidence.md` 记原因。
 - 常见 fallback：`playwright`→`curl/httpx/katana`；`pcap`→`tshark/tcpdump`；`ida`→`r2/objdump/strings`；搜索类 MCP→WebFetch/`curl`。
 
-## 本机工具位图（2026-10-30 装齐，动手前可跑 `bash brain/tools/env-check.sh` 核对）
+## 本机工具位图（2026-10-30 的历史盘点；当前以 `powershell -NoProfile -File brain/tools/env-check.ps1` 核对）
 
 **native（Windows / Git Bash）**：
 - pip CLI：`ropper`、`ROPgadget`、`checksec`（checksec.py，ELF/PE 都支持，位置参数不是 --file）、`pydisasm`（跨版本 pyc 反汇编，uncompyle6 在 Py3.13 宿主不可用）、`pwn` 等 pwntools CLI。
@@ -80,7 +87,7 @@ artifacts/<purpose>.notes.md
 - PATH 目录 `C:\Users\lenovo\.ctf-bin`：`7za`（无 rar，rar 走 WSL `unar`）、`exiftool`、`ffuf`、`gobuster`、`nuclei`（模板在 `%USERPROFILE%\nuclei-templates`）、`sqlite3`、`upx`。会话看不到 PATH 时用绝对路径调用。
 - pwntools/ROPgadget 部分脚本在 `C:\Users\lenovo\AppData\Roaming\Python\Python313\Scripts`（同样在用户 PATH）。
 
-**WSL（`wsl -d Ubuntu-24.04 -- bash -s < 脚本` 或 `-c '...'`；仓库路径 `/mnt/c/Users/lenovo/Desktop/ctf-web-zcode`）**：
+**WSL（仅操作员明确要求时使用；以下是历史库存，不表示本轮授权）**：
 - 直接可用：`gdb`/`gdb-multiarch`（ELF 动态调试首选）、`r2`、`ROPgadget`、`one_gadget`、`seccomp-tools`、`upx`、`binwalk`、`foremost`、`exiftool`、`steghide`、`zbarimg`、`unar`（rar/通用解包）、`tshark`、`nmap`、`sqlmap`、`john`、`gobuster`、`qemu-x86_64-static`（注意 `-static` 后缀）、`gcc/make/patchelf`。
 - python3.12：pwntools（`process()` 打本地 ELF 必须在 WSL 跑）、pycryptodome、gmpy2、sympy、z3。
 - `sage` 已做成全局包装器，直接 `wsl -d Ubuntu-24.04 -- sage 脚本.sage`（v10.7）。

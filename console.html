@@ -45,6 +45,8 @@ body{background:var(--bg0);color:var(--tx);font:14px/1.5 var(--sans);overflow:hi
 button{font:inherit;color:inherit;background:none;border:0;cursor:pointer}
 input,textarea,select{font:inherit;color:var(--tx);background:var(--bg2);border:1px solid var(--line);border-radius:5px;padding:7px 9px;outline:0;width:100%;min-width:0;min-height:36px}
 input:focus,textarea:focus,select:focus{border-color:var(--acc)}
+input[type="checkbox"]{width:18px;min-height:18px;accent-color:var(--acc);flex:none}
+.checkrow{display:flex;align-items:center;gap:9px;cursor:pointer}
 button:focus-visible,input:focus-visible,textarea:focus-visible,select:focus-visible,[tabindex]:focus-visible,summary:focus-visible{outline:2px solid var(--acc);outline-offset:3px}
 button:disabled{opacity:.5;cursor:not-allowed}
 input::placeholder,textarea::placeholder{color:var(--faint)}
@@ -62,6 +64,10 @@ textarea{resize:vertical;min-height:44px}
 #brand span{font-size:11px;color:var(--faint);letter-spacing:.08em}
 #srv-dot{width:7px;height:7px;border-radius:50%;background:var(--c-failed);flex:none}
 #srv-dot.ok{background:var(--c-running)}
+#connection-label{font-size:12px;color:var(--dim)}
+#health{display:flex;align-items:center;gap:12px;padding:9px 20px;background:var(--bg2);border-bottom:1px solid var(--line2);color:var(--c-failed);flex:none}
+#health span{flex:1;min-width:0;overflow-wrap:anywhere}
+.log-warning{font-size:12px;color:var(--c-failed);overflow-wrap:anywhere}
 #stats{display:flex;gap:16px;margin-left:auto;font-size:12px;color:var(--dim);white-space:nowrap}
 #stats b{font-family:var(--mono);color:var(--tx);font-weight:600;margin-left:5px}
 #stats .s-run b{color:var(--c-running)} #stats .s-flag b{color:var(--c-solved)}
@@ -197,12 +203,15 @@ details.tline summary:hover{color:var(--dim)}
 /* ---------- 设置抽屉 ---------- */
 #drawer{position:fixed;top:0;right:0;bottom:0;width:520px;max-width:100vw;background:var(--bg1);border-left:1px solid var(--line2);box-shadow:-12px 0 32px rgba(0,0,0,.16);transform:translateX(110%);visibility:hidden;transition:transform .24s ease,visibility .24s;z-index:40;display:flex;flex-direction:column}
 #drawer.open{transform:none;visibility:visible}
+#drawer{transition-property:transform}
 #drawer .d-h{display:flex;align-items:center;padding:13px 16px;border-bottom:1px solid var(--line);gap:6px}
 #drawer .d-h b{font-size:13px;letter-spacing:.1em}
 #drawer .d-tabs{display:flex;border-bottom:1px solid var(--line)}
 #drawer .d-tabs button{flex:1;padding:9px;font-size:12px;color:var(--faint);border-bottom:2px solid transparent;letter-spacing:.08em}
 #drawer .d-tabs button.on{color:var(--acc);border-bottom-color:var(--acc)}
 #drawer .d-b{flex:1;overflow-y:auto;padding:14px 16px;display:flex;flex-direction:column;gap:14px}
+.d-content{display:flex;flex-direction:column;gap:14px}
+#drawer-backdrop{position:fixed;inset:0;background:rgba(20,18,16,.35);z-index:39}
 .sec{border:1px solid var(--line);border-radius:6px;padding:11px;display:flex;flex-direction:column;gap:8px}
 .sec>.sec-t{font-size:11px;letter-spacing:.12em;color:var(--dim);text-transform:uppercase;display:flex;align-items:center}
 .sec>.sec-t .rt{margin-left:auto}
@@ -245,7 +254,8 @@ details.tline summary:hover{color:var(--dim)}
   input,textarea,select{font-size:16px}
   .qcard input,.qcard textarea,.vsel,.feedrow input,.adv input,.adv select{font-size:16px}
   .btn,.tbtn,.iconbtn,.x{min-height:44px}
-  .iconbtn{width:40px}
+  .iconbtn{width:44px}
+  .x{min-width:44px}
   .boardrow{flex-wrap:wrap}
   .newform .fbtns{flex-wrap:wrap}
   #drawer .d-b{padding:12px}
@@ -259,6 +269,7 @@ details.tline summary:hover{color:var(--dim)}
 <header id="top">
   <div id="brand"><b>CTF<i>·</i>OPS</b><span>zcode 调度台</span></div>
   <div id="srv-dot" title="app-server 状态"></div>
+  <span id="connection-label" aria-live="polite">连接中</span>
   <div id="stats">
     <span>题目<b id="st-total">0</b></span>
     <span class="s-run">进行中<b id="st-run">0</b></span>
@@ -282,26 +293,28 @@ details.tline summary:hover{color:var(--dim)}
   <span id="filter-count" aria-live="polite"></span>
 </div>
 <div id="filter-empty" hidden>没有匹配的题目，可更换关键词或清除筛选。</div>
+<div id="health" role="status" hidden><span></span><button class="tbtn" id="health-retry">重新检查</button></div>
 
 <main id="boards"></main>
 
-<aside id="drawer">
-  <div class="d-h"><b style="flex:1">设置</b><button class="x" id="drawer-x" aria-label="关闭设置">✕</button></div>
-  <div class="d-tabs">
-    <button data-tab="tpl" class="on">模板</button><button data-tab="board">板块</button>
-    <button data-tab="disp">派发</button><button data-tab="sys">系统</button>
+<div id="drawer-backdrop" hidden></div>
+<aside id="drawer" role="dialog" aria-modal="true" aria-labelledby="drawer-title" tabindex="-1">
+  <div class="d-h"><b id="drawer-title" style="flex:1">设置</b><button class="x" id="drawer-x" aria-label="关闭设置">✕</button></div>
+  <div class="d-tabs" role="tablist" aria-label="设置分类">
+    <button id="tab-tpl" data-tab="tpl" role="tab" aria-controls="d-body" aria-selected="true" class="on">模板</button><button id="tab-board" data-tab="board" role="tab" aria-controls="d-body" aria-selected="false" tabindex="-1">板块</button>
+    <button id="tab-disp" data-tab="disp" role="tab" aria-controls="d-body" aria-selected="false" tabindex="-1">派发</button><button id="tab-sys" data-tab="sys" role="tab" aria-controls="d-body" aria-selected="false" tabindex="-1">系统</button>
   </div>
-  <div class="d-b" id="d-body"></div>
+  <div class="d-b" id="d-body" role="tabpanel" aria-labelledby="tab-tpl"></div>
 </aside>
 
 <div id="boot"><div class="bx">
   <h1>CTF<i>·</i>OPS</h1>
   <p>输入访问令牌进入调度台<br><span class="hint" style="letter-spacing:.05em">令牌见 console.js 启动日志 · data/config.json</span></p>
-  <input id="boot-token" type="password" autocomplete="current-password" placeholder="访问令牌" autofocus title="令牌见 console.js 启动日志，可粘贴后回车">
+  <input id="boot-token" type="password" aria-label="访问令牌" autocomplete="current-password" placeholder="访问令牌" autofocus title="令牌见 console.js 启动日志，可粘贴后回车">
   <button class="btn acc" id="boot-go">进入</button>
 </div></div>
 
-<div id="toasts"></div>
+<div id="toasts" aria-live="polite" aria-relevant="additions"></div>
 
 <script>
 'use strict';
@@ -311,12 +324,31 @@ const el = (tag, cls, html) => { const e = document.createElement(tag); if (cls)
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const fmtSize = n => n == null ? '' : n < 1024 ? n + 'B' : n < 1048576 ? (n/1024).toFixed(1) + 'K' : (n/1048576).toFixed(1) + 'M';
 const debounce = (fn, ms) => { let t; return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); }; };
+let fieldId = 0;
+function labelFields(root) {
+  for (const field of root.querySelectorAll('.fld')) {
+    const label = field.querySelector('label'), control = field.querySelector('input,textarea,select');
+    if (!label || !control) continue;
+    control.id ||= 'field-' + (++fieldId); label.htmlFor = control.id;
+  }
+}
+async function runAction(button, action) {
+  if (button.disabled) return;
+  button.disabled = true; button.setAttribute('aria-busy', 'true');
+  try { return await action(); }
+  catch (error) { toast(error.message, 'err'); }
+  finally { button.disabled = false; button.removeAttribute('aria-busy'); }
+}
 
 let TOKEN = new URLSearchParams(location.search).get('token');
 if (TOKEN) { localStorage.setItem('ops-token', TOKEN); history.replaceState(null, '', location.pathname); }
 TOKEN = TOKEN || localStorage.getItem('ops-token') || '';
 
 let ST = null;                 // /api/state 结果
+const challengesById = new Map();
+const liveRevisions = new Map();
+const pendingEdits = new Map(), savedEdits = new Map();
+let liveRevision = 0, stateRequest = null, refreshAgain = false, refreshTimer = 0;
 const terms = new Map();       // cid → 终端状态 {items, rendered, follow, open, inited, seedDone}
 const els = new Map();         // cid → 卡片 DOM
 let MODELS = [];
@@ -343,7 +375,11 @@ async function api(method, path, body, raw) {
 }
 
 /* ================= 启动令牌 ================= */
-function showBoot() { if (sse) sse.close(); $('#boot').classList.add('show'); }
+function showBoot() {
+  if (sse) sse.close(); streamConnected = false;
+  if ($('#drawer').classList.contains('open')) closeDrawer();
+  $('#boot').classList.add('show'); $('#boot-token').focus();
+}
 $('#boot-go').onclick = $('#boot-token').onkeydown = async e => {
   if (e.type === 'keydown' && e.key !== 'Enter') return;
   TOKEN = $('#boot-token').value.trim();
@@ -355,19 +391,38 @@ $('#boot-go').onclick = $('#boot-token').onkeydown = async e => {
 
 /* ================= SSE ================= */
 let sse = null;
+let streamConnected = false, streamFailed = false;
+function updateHealth() {
+  const ready = !!ST?.serverOk;
+  $('#srv-dot').classList.toggle('ok', ready && streamConnected);
+  $('#connection-label').textContent = !ready ? 'Agent 服务离线' : streamConnected ? '实时已连接' : '实时连接中';
+  $('#srv-dot').title = $('#connection-label').textContent;
+  const problems = (ST?.persistenceErrors || []).map(error => '状态保存失败，正在重试：' + error);
+  if (streamFailed) problems.push('实时连接已断开，正在自动重连；也可以点击重新连接');
+  else if (ST && !ready) problems.push('Agent 服务离线，控制台正在尝试恢复');
+  $('#health').hidden = !problems.length;
+  $('#health span').textContent = problems.join('；');
+  $('#health-retry').textContent = streamFailed ? '重新连接' : '重新检查';
+}
+$('#health-retry').onclick = () => { fetchStateSoon(); if (!streamConnected) connectSSE(); };
 function connectSSE() {
   if (sse) sse.close();
+  streamConnected = false; streamFailed = false; updateHealth();
   sse = new EventSource('/api/stream?token=' + encodeURIComponent(TOKEN));
-  sse.onopen = () => fetchStateSoon();
-  sse.onerror = () => { $('#srv-dot').classList.remove('ok'); $('#srv-dot').title = '实时连接已断开，正在重连'; };
+  sse.onopen = () => { streamConnected = true; streamFailed = false; updateHealth(); fetchStateSoon(); };
+  sse.onerror = () => { streamConnected = false; streamFailed = true; updateHealth(); $('#connection-label').textContent = '连接已断开，自动重连'; fetchStateSoon(); };
   sse.onmessage = ev => {
     let m; try { m = JSON.parse(ev.data); } catch { return; }
     try { handleSSE(m); } catch (e) { console.error('[sse]', m.type, e); }
   };
 }
 function handleSSE(m) {
-  const c = ST && ST.challenges.find(x => x.id === m.challengeId);
-  if (m.type === 'delta' && c) termAppend(c, m.data);
+  const c = challengesById.get(m.challengeId);
+  if (c && (m.type === 'status' || m.type === 'flag')) {
+    liveRevisions.set(c.id, ++liveRevision);
+    if (m.sessionId && m.sessionId !== c.sessionId) { c.sessionId = m.sessionId; c.flag = null; }
+  }
+  if (m.type === 'delta' && c) receiveDelta(c, m);
   else if (m.type === 'status' && c) { c.status = m.data; c.turnActive = m.active ?? m.data === 'running'; if (m.data !== 'queued') delete c.queuePos; refreshCardShell(c); updateStats(); applyTaskFilters(); fetchStateSoon(); }
   else if (m.type === 'flag' && c) { c.flag = m.data; c.status = 'solved'; refreshCardShell(c); updateStats(); applyTaskFilters(); if (soundOn) beep(); toast('🎯 ' + c.title + ' 拿到 flag: ' + m.data, 'ok'); }
   else if (m.type === 'suspect' && c) { termMark(c, 'sus', m.data); toast('⚑ 疑似 flag [' + c.title + ']: ' + m.data); }
@@ -376,28 +431,53 @@ function handleSSE(m) {
 }
 
 /* ================= 状态拉取与渲染 ================= */
-const fetchStateSoon = debounce(() => fetchState().catch(e => { if (e.message !== '未授权') toast(e.message, 'err'); }), 250);
-async function fetchState() {
+function fetchStateSoon() {
+  if (refreshTimer) return;
+  refreshTimer = setTimeout(() => { refreshTimer = 0; fetchState().catch(e => { if (e.message !== '未授权') toast(e.message, 'err'); }); }, 250);
+}
+function fetchState(fresh = false) {
+  if (stateRequest) { refreshAgain = true; return fresh ? stateRequest.then(() => fetchState()) : stateRequest; }
+  if (refreshTimer) { clearTimeout(refreshTimer); refreshTimer = 0; }
+  const revision = liveRevision;
+  stateRequest = loadState(revision).finally(() => {
+    stateRequest = null;
+    if (refreshAgain) { refreshAgain = false; fetchStateSoon(); }
+  });
+  return stateRequest;
+}
+async function loadState(revision) {
   const next = await api('GET', '/api/state');
   const oldBoards = new Map((ST?.boards || []).map(b => [b.id, b]));
   const oldChallenges = new Map((ST?.challenges || []).map(c => [c.id, c]));
   next.boards = next.boards.map(b => Object.assign(oldBoards.get(b.id) || {}, b));
   next.challenges = next.challenges.map(c => {
     const old = oldChallenges.get(c.id);
-    if (old) { delete old.queuePos; delete old.logError; }
-    return Object.assign(old || {}, c);
+    const newer = old && (liveRevisions.get(c.id) || 0) > revision
+      ? { status: old.status, flag: old.flag, turnActive: old.turnActive, sessionId: old.sessionId, queuePos: old.queuePos } : null;
+    const terminal = terms.get(c.id);
+    if (terminal && terminal.revision > revision && terminal.streamId !== c.streamId) {
+      c.streamId = terminal.streamId; c.logOffset = terminal.offset; c.logTail = '';
+    }
+    if (old) { delete old.queuePos; delete old.logError; delete old.logWriteError; delete old.logDropped; }
+    const edits = savedEdits.get(c.id);
+    if (edits) {
+      for (const [key, edit] of edits) {
+        if (edit.revision > revision) c[key] = edit.value;
+        else edits.delete(key);
+      }
+      if (!edits.size) savedEdits.delete(c.id);
+    }
+    return Object.assign(old || {}, c, newer);
   });
   ST = next;
-  $('#srv-dot').classList.toggle('ok', !!ST.serverOk);
-  $('#srv-dot').title = ST.serverOk ? 'app-server 运行中' : 'app-server 未运行';
+  challengesById.clear();
+  for (const c of ST.challenges) challengesById.set(c.id, c);
+  for (const id of liveRevisions.keys()) if (!challengesById.has(id)) liveRevisions.delete(id);
+  for (const id of savedEdits.keys()) if (!challengesById.has(id)) savedEdits.delete(id);
+  updateHealth();
   syncBoards(); updateStats();
   for (const c of ST.challenges) {
-    const t = terms.get(c.id);
-    if (t && !t.items.length && c.logTail) {
-      t.items = [{ k: 'text', s: c.logTail }]; t.inited = false;
-      if (t.open && els.has(c.id)) renderTermInc(t, els.get(c.id).querySelector('.term-body'));
-    }
-    if (els.has(c.id)) refreshCardShell(c);
+    syncTermSnapshot(c);
   }
   syncCards();
 }
@@ -442,6 +522,7 @@ function applyTaskFilters() {
 $('#task-search').oninput = $('#task-status').onchange = applyTaskFilters;
 $('#filter-clear').onclick = () => { $('#task-search').value = ''; $('#task-status').value = ''; applyTaskFilters(); };
 document.addEventListener('keydown', e => {
+  if ($('#drawer').classList.contains('open')) return;
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); $('#task-search').focus(); }
   if (e.key === 'Escape' && document.activeElement === $('#task-search')) $('#filter-clear').click();
 });
@@ -477,14 +558,16 @@ function syncQuick(col, b) {
 function buildQuickCard(b) {
   const f = el('div', 'qcard');
   f.tabIndex = -1;
-  f.innerHTML = `<div class="q-t"><input name="title" placeholder="题名 · 回车录入"><button class="btn acc" name="go">录入</button></div>
-    <textarea name="desc" rows="1" placeholder="描述（flag 请直接贴文本）"></textarea>
+  f.innerHTML = `<div class="q-t"><input name="title" aria-label="题名" placeholder="题名 · 回车录入"><button class="btn acc" name="go">录入</button></div>
+    <textarea name="desc" aria-label="题目描述" rows="1" placeholder="描述（flag 请直接贴文本）"></textarea>
     <div class="q-row"><input name="url" aria-label="题目 URL" placeholder="题目 URL"></div>
     <div class="dropzone">拖附件到此 · 提交时一并上传</div>
     <div class="attrow"></div>`;
   renderQuickFields(f, b);
   const dropzone = f.querySelector('.dropzone');
   dropzone.onclick = () => { const inp = el('input'); inp.type = 'file'; inp.multiple = true; inp.onchange = () => qAddFiles(f, inp.files); inp.click(); };
+  dropzone.tabIndex = 0; dropzone.setAttribute('role', 'button'); dropzone.setAttribute('aria-label', '选择本题附件');
+  dropzone.onkeydown = e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); dropzone.click(); } };
   f.addEventListener('dragover', e => { e.preventDefault(); f.classList.add('drag'); });
   f.addEventListener('dragleave', () => f.classList.remove('drag'));
   f.addEventListener('drop', e => { e.preventDefault(); f.classList.remove('drag'); qAddFiles(f, e.dataTransfer.files); });
@@ -614,11 +697,13 @@ function renderSingleForm(f, bid, b) {
   };
   f.querySelector('[name=c]').onclick = () => f.remove();
   f.querySelector('[name=bulk]').onclick = () => renderBulkForm(f, bid, b);
-  f.querySelector('[name=ok]').onclick = async () => {
+  const submit = f.querySelector('[name=ok]');
+  submit.onclick = () => runAction(submit, async () => {
     try { await readAndPost(); f.querySelectorAll('[name=title],[name=url]').forEach(i => i.value = ''); f.querySelector('[name=desc]').value = ''; f.querySelector('[name=title]').focus(); }
     catch (e) { toast(e.message, 'err'); }
-  };
+  });
   f.querySelector('[name=title]').onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); f.querySelector('[name=ok]').click(); } if (e.key === 'Escape') f.remove(); };
+  labelFields(f);
 }
 
 function renderBulkForm(f, bid, b) {
@@ -631,7 +716,8 @@ function renderBulkForm(f, bid, b) {
   const upd = () => { pv.textContent = parseBulk(ta.value).length ? `识别 ${parseBulk(ta.value).length} 题` : ''; };
   ta.oninput = upd;
   f.querySelector('[name=back]').onclick = () => { renderSingleForm(f, bid, b); f.querySelector('[name=title]').focus(); };
-  f.querySelector('[name=go]').onclick = async () => {
+  const submit = f.querySelector('[name=go]');
+  submit.onclick = () => runAction(submit, async () => {
     const rows = parseBulk(ta.value);
     if (!rows.length) { toast('没有可导入的行', 'err'); return; }
     let ok = 0; const remain = [];
@@ -643,7 +729,8 @@ function renderBulkForm(f, bid, b) {
     ta.value = remain.join('\n'); upd();
     if (!remain.length) f.remove();
     else ta.focus();
-  };
+  });
+  labelFields(f);
 }
 function parseBulk(text) {
   return String(text || '').split('\n').map(l => l.trim()).filter(Boolean).map(raw => {
@@ -688,7 +775,7 @@ function buildCard(c) {
 
   const h = el('div', 'card-h');
   const chip = el('span', 'chip', '<span class="dot"></span><span class="txt"></span>');
-  const ttl = el('div', 'ttl'); const tinp = el('input'); tinp.placeholder = '题名';
+  const ttl = el('div', 'ttl'); const tinp = el('input'); tinp.placeholder = '题名'; tinp.setAttribute('aria-label', '题名');
   ttl.append(tinp);
   const edit = el('button', 'iconbtn', '✎'); edit.title = '展开/收起详情';
   edit.setAttribute('aria-label', '展开或收起题目详情');
@@ -710,20 +797,21 @@ function buildCard(c) {
     <div class="fld"><label>附件 <span class="hint">图片关键信息请写入描述</span></label>
       <div class="dropzone">拖入或选择附件 · Ctrl+V 粘贴截图</div><div class="attrow"></div></div>
     <details class="adv"><summary>高级 · 模式 / 模型</summary>
-      <div class="row3"><select name="mode"><option value="yolo">yolo 无人值守</option><option value="build">build 确认</option><option value="plan">plan 只读</option></select></div>
-      <div class="row3"><select name="mp"></select><input name="mm" list="mlist-${c.id}" placeholder="模型"><select name="mr"><option value="low">low</option><option value="high">high</option><option value="max">max</option></select></div>
+      <div class="row3"><select name="mode" aria-label="Agent 模式"><option value="yolo">yolo 无人值守</option><option value="build">build 确认</option><option value="plan">plan 只读</option></select></div>
+      <div class="row3"><select name="mp" aria-label="模型渠道"></select><input name="mm" aria-label="模型名称" list="mlist-${c.id}" placeholder="模型"><select name="mr" aria-label="推理等级"><option value="low">low</option><option value="high">high</option><option value="max">max</option></select></div>
       <datalist id="mlist-${c.id}"></datalist>
     </details>`;
   const disp = el('div', 'dispatchrow');
-  disp.innerHTML = `<select class="vsel"></select><button class="btn acc" name="go">▶ 派发</button>`;
+  disp.innerHTML = `<select class="vsel" aria-label="提示词变体"></select><button class="btn acc" name="go">▶ 派发</button>`;
   const term = el('div', 'term');
-  term.innerHTML = `<div class="term-h"><button class="tg" aria-expanded="false" aria-controls="term-${c.id}">▸ 实时输出</button><span class="live"></span><a name="download-log" download>下载日志</a></div><div class="term-body" id="term-${c.id}"></div>`;
+  term.innerHTML = `<div class="term-h"><button class="tg" aria-expanded="false" aria-controls="term-${c.id}">▸ 实时输出</button><span class="live"></span><a name="download-log" download>下载日志</a></div><div class="term-body" id="term-${c.id}" tabindex="0" aria-label="本题实时输出"></div>`;
+  const logWarning = el('div', 'log-warning'); logWarning.hidden = true; logWarning.setAttribute('role', 'status');
   term.querySelector('[name=download-log]').onclick = e => e.stopPropagation();
   const tline = el('details', 'tline');
   tline.innerHTML = `<summary>动态</summary><div class="tl-b"></div>`;
   const feed = el('div', 'feedrow');
-  feed.innerHTML = `<input placeholder="续喂一句话: 靶机已开放 nc 1.2.3.4 9999 …"><button class="btn ghost" name="send">发送</button>`;
-  body.append(detail, disp, term, tline, feed);
+  feed.innerHTML = `<input aria-label="续喂指令" placeholder="续喂一句话: 靶机已开放 nc 1.2.3.4 9999 …"><button class="btn ghost" name="send">发送</button>`;
+  body.append(detail, disp, term, logWarning, tline, feed);
   card.append(body);
 
   /* --- 事件 --- */
@@ -736,8 +824,8 @@ function buildCard(c) {
   });
   tinp.onchange = () => saveField(c, { title: tinp.value });
   detail.querySelector('[name=board]').onchange = async e => {
-    const board = ST.boards.find(b => b.id === e.target.value), extra = { ...c.extra };
-    for (const f of board.fields || []) if (f.required && !String(extra[f.key] || '').trim()) {
+    const board = ST.boards.find(b => b.id === e.target.value), extra = {};
+    for (const f of board.fields || []) if (f.required && !String(c.extra?.[f.key] || '').trim()) {
       const value = prompt(`转移到「${board.name}」需填写「${f.label}」`);
       if (!value?.trim()) { e.target.value = c.boardId; return; }
       extra[f.key] = value.trim();
@@ -755,21 +843,47 @@ function buildCard(c) {
     const inp = el('input'); inp.type = 'file'; inp.multiple = true;
     inp.onchange = () => uploadFiles(c, inp.files); inp.click();
   };
+  const dropzone = detail.querySelector('.dropzone');
+  dropzone.tabIndex = 0; dropzone.setAttribute('role', 'button'); dropzone.setAttribute('aria-label', '选择本题附件');
+  dropzone.onkeydown = e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); dropzone.click(); } };
   edit.onclick = () => { card._detailTouched = true; detail.style.display = detail.style.display === 'none' ? '' : 'none'; };
-  del.onclick = async () => {
+  del.onclick = () => runAction(del, async () => {
     if (!confirm(`删除题目「${c.title}」？\n(磁盘目录 tasks/${c.dir}/ 保留)`)) return;
-    try { await api('DELETE', '/api/challenges/' + c.id); } catch (e) { toast(e.message, 'err'); }
-  };
+    await api('DELETE', '/api/challenges/' + c.id); await fetchState(true);
+  });
   disp.querySelector('[name=go]').onclick = () => doDispatch(c);
   term.querySelector('.term-h').onclick = () => toggleTerm(c);
   feed.querySelector('[name=send]').onclick = () => doFeed(c);
   feed.querySelector('input').onkeydown = e => { if (e.key === 'Enter') doFeed(c); };
 
+  labelFields(card);
   return card;
 }
 
-async function saveField(c, patch) {
-  try { const r = await api('PUT', '/api/challenges/' + c.id, patch); Object.assign(c, r.challenge); syncCards(); }
+function saveField(c, patch) {
+  const previous = pendingEdits.get(c.id);
+  const request = previous ? previous.then(() => writeField(c, patch)) : writeField(c, patch);
+  const completion = request.finally(() => { if (pendingEdits.get(c.id) === completion) pendingEdits.delete(c.id); });
+  pendingEdits.set(c.id, completion);
+  return completion;
+}
+async function writeField(c, patch) {
+  if (challengesById.get(c.id) !== c) return;
+  try {
+    const r = await api('PUT', '/api/challenges/' + c.id, patch);
+    if (challengesById.get(c.id) !== c) return;
+    const live = {
+      status: c.status, flag: c.flag, turnActive: c.turnActive, sessionId: c.sessionId,
+      queuePos: c.queuePos, streamId: c.streamId, logOffset: c.logOffset,
+    };
+    Object.assign(c, r.challenge, live);
+    const edits = savedEdits.get(c.id) || new Map(), revision = ++liveRevision;
+    const keys = new Set(Object.keys(patch));
+    if (keys.has('title')) { keys.add('dir'); keys.add('attachments'); }
+    if (keys.has('boardId')) keys.add('variantId');
+    for (const key of keys) edits.set(key, { revision, value: c[key] });
+    savedEdits.set(c.id, edits); syncCards();
+  }
   catch (e) { toast(e.message, 'err'); fetchStateSoon(); }
 }
 function saveModelOverride(c, detail) {
@@ -809,7 +923,7 @@ async function doDispatch(c) {
     } else toast(e.message, 'err');
   } finally {
     card._dispatching = false;
-    await fetchState().catch(e => toast(e.message, 'err'));
+    await fetchState(true).catch(e => toast(e.message, 'err'));
     if (go) { go.disabled = false; refreshCardShell(c); }
   }
 }
@@ -820,7 +934,7 @@ async function doFeed(c) {
   const card = els.get(c.id); card._feeding = true; refreshCardShell(c);
   try { await api('POST', `/api/challenges/${c.id}/message`, { text }); inp.value = ''; }
   catch (e) { toast(e.message, 'err'); }
-  finally { card._feeding = false; await fetchState().catch(e => toast(e.message, 'err')); }
+  finally { card._feeding = false; refreshCardShell(c); await fetchState(true).catch(e => toast(e.message, 'err')); }
 }
 
 /* ---- 卡片状态刷新(仅就地更新,不重建 DOM) ---- */
@@ -845,6 +959,10 @@ function refreshCardShell(c) {
   logLink.href = `/api/challenges/${c.id}/log?token=${encodeURIComponent(TOKEN)}`;
   logLink.title = c.logError || '下载完整会话日志';
   logLink.textContent = c.logError ? '日志不可读' : '下载日志';
+  const warning = card.querySelector('.log-warning');
+  warning.hidden = !c.logWriteError && !c.logDropped;
+  warning.textContent = [c.logWriteError && '日志写入失败，正在重试：' + c.logWriteError,
+    c.logDropped && `磁盘故障期间已舍弃 ${c.logDropped} 个字符，请保留当前终端输出`].filter(Boolean).join('；');
   if (!card._detailTouched) detail.style.display = c.status === 'draft' ? '' : 'none';
 
   const tinp = card.querySelector('.ttl input');
@@ -874,11 +992,11 @@ function refreshCardShell(c) {
     xf.dataset.keys = wantKeys;
     xf.innerHTML = (b?.fields || []).map(f =>
       `<div class="fld"><label>${esc(f.label)}</label><input name="x_${esc(f.key)}" placeholder="${esc(f.placeholder || '')}"></div>`).join('');
+    labelFields(xf);
     for (const f of (b?.fields || [])) {
       const inp = xf.querySelector(`[name="x_${f.key}"]`);
       inp.onchange = () => {
-        const extra = { ...c.extra }; extra[f.key] = inp.value;
-        saveField(c, { extra });
+        saveField(c, { extra: { [f.key]: inp.value } });
       };
     }
   }
@@ -888,16 +1006,27 @@ function refreshCardShell(c) {
   }
   // 附件(内容未变不重建,避免状态刷新打断悬停/选中)
   const ar = detail.querySelector('.attrow');
-  const attSig = JSON.stringify((c.attachments || []).map((a, i) => [i, a.origName, a.size]));
+  const attSig = JSON.stringify([TOKEN, (c.attachments || []).map((a, i) => [i, a.origName, a.size, a.diskPath])]);
   if (ar.dataset.sig !== attSig) {
     ar.dataset.sig = attSig;
     ar.innerHTML = (c.attachments || []).map((a, i) =>
-      `<span class="att" title="${esc(a.diskPath)} (${fmtSize(a.size)})"><a href="/api/challenges/${c.id}/attachments/${i}?token=${encodeURIComponent(TOKEN)}" download>${esc(a.origName)}</a><button class="x" data-i="${i}" aria-label="删除 ${esc(a.origName)}">✕</button></span>`).join('');
-    ar.querySelectorAll('.x').forEach(x => x.onclick = async e => {
+      `<span class="att" title="${esc(a.diskPath)} (${fmtSize(a.size)})"><a href="/api/challenges/${c.id}/attachments/${i}?token=${encodeURIComponent(TOKEN)}&amp;name=${encodeURIComponent(a.origName)}" download>${esc(a.origName)}</a><button class="x" data-i="${i}" data-name="${esc(a.origName)}" aria-label="删除 ${esc(a.origName)}">✕</button></span>`).join('');
+    ar.querySelectorAll('.x').forEach(x => x.onclick = e => {
       e.stopPropagation();
-      try { await api('DELETE', `/api/challenges/${c.id}/attachments/${x.dataset.i}`); } catch (err) { toast(err.message, 'err'); }
+      if (card._deletingAttachment) return;
+      return runAction(x, async () => {
+        card._deletingAttachment = true;
+        ar.querySelectorAll('.x').forEach(button => button.disabled = true);
+        try {
+          const result = await api('DELETE', `/api/challenges/${c.id}/attachments/${x.dataset.i}?name=${encodeURIComponent(x.dataset.name)}`);
+          if (Array.isArray(result.attachments)) { c.attachments = result.attachments; refreshCardShell(c); }
+          await fetchState(true);
+        }
+        finally { card._deletingAttachment = false; refreshCardShell(c); }
+      });
     });
   }
+  ar.querySelectorAll('.x').forEach(button => button.disabled = !!card._deletingAttachment);
   // 模型覆盖控件
   fillModelControls(c, detail);
   // 变体下拉
@@ -964,23 +1093,27 @@ function ensureStopBtn(card) {
   let b = card.querySelector('[name=stop]');
   if (!b) {
     b = el('button', 'btn red', '■ 停止'); b.name = 'stop';
-    b.onclick = async () => {
+    b.onclick = () => runAction(b, async () => {
       const c = ST.challenges.find(x => x.id === b.closest('.card').dataset.cid);
       if (!confirm(c.status === 'queued' ? '取消排队？' : '停止该会话回合？（状态记为已停止）')) return;
-      try { await api('POST', `/api/challenges/${c.id}/stop`); } catch (e) { toast(e.message, 'err'); }
-    };
+      await api('POST', `/api/challenges/${c.id}/stop`); await fetchState(true);
+    });
     card.querySelector('.dispatchrow').append(b);
   }
   return b;
 }
 function fillModelControls(c, detail) {
   const mp = detail.querySelector('[name=mp]'), mm = detail.querySelector('[name=mm]'), mr = detail.querySelector('[name=mr]');
-  const modelSignature = JSON.stringify(MODELS.map(p => p.providerId));
+  const modelSignature = JSON.stringify([MODELS.map(p => p.providerId), c.model?.providerId]);
   if (mp.dataset.built !== modelSignature) {
+    const selected = mp.value;
     mp.dataset.built = modelSignature;
+    const providers = new Set(MODELS.map(p => p.providerId));
+    if (c.model?.providerId) providers.add(c.model.providerId);
     const opts = ['<option value="">(跟随默认模型)</option>'].concat(
-      MODELS.map(p => `<option value="${esc(p.providerId)}">${esc(p.providerId)}</option>`));
+      [...providers].map(provider => `<option value="${esc(provider)}">${esc(provider)}</option>`));
     mp.innerHTML = opts.join('');
+    mp.value = selected;
     mm.setAttribute('list', 'mlist-' + c.id);
     const dl = detail.querySelector('datalist'); dl.id = 'mlist-' + c.id;
   }
@@ -998,8 +1131,43 @@ function fillModelControls(c, detail) {
 const TERM_CAP_CHARS = 256 * 1024; // 浏览器侧终端缓冲上限(与服务端环形缓冲同量级),防长会话内存无限增长
 function ensureTerm(c) {
   let t = terms.get(c.id);
-  if (!t) { t = { items: [], follow: true, open: false, inited: false, caret: null, raf: 0 }; terms.set(c.id, t); }
+  if (!t) { t = { items: c.logTail ? [{ k: 'text', s: c.logTail }] : [], follow: true, open: false, inited: false,
+    caret: null, raf: 0, streamId: c.streamId, offset: c.logOffset || 0 }; terms.set(c.id, t); }
   return t;
+}
+function syncTermSnapshot(c) {
+  const t = terms.get(c.id); if (!t) return;
+  const tail = c.logTail || '';
+  if (c.streamId && Number.isFinite(c.logOffset)) {
+    if (t.streamId !== c.streamId) {
+      t.streamId = c.streamId; t.offset = c.logOffset;
+      t.items = tail ? [{ k: 'text', s: tail }] : []; t.inited = false;
+    } else if (c.logOffset > t.offset) {
+      const start = c.logOffset - tail.length;
+      if (t.offset < start) { termMark(c, 'sys', '输出有缺口，已恢复最近日志；完整内容可下载日志查看'); termAppend(c, tail); }
+      else termAppend(c, tail.slice(t.offset - start));
+      t.offset = c.logOffset;
+    }
+  } else if (!t.items.length && tail) { t.items = [{ k: 'text', s: tail }]; t.inited = false; }
+  if (t.open) {
+    if (!t.inited && els.has(c.id)) renderTermInc(t, els.get(c.id).querySelector('.term-body'));
+    else scheduleTermRender(c);
+  }
+}
+function receiveDelta(c, message) {
+  const t = ensureTerm(c);
+  if (!message.streamId || !Number.isFinite(message.offset)) { termAppend(c, message.data); return; }
+  if (t.streamId !== message.streamId) {
+    t.revision = ++liveRevision; liveRevisions.set(c.id, t.revision);
+    t.streamId = message.streamId; t.offset = 0; t.items = []; t.inited = false;
+    if (message.sessionId && message.sessionId !== c.sessionId) { c.sessionId = message.sessionId; c.flag = null; }
+    fetchStateSoon();
+  }
+  c.streamId = t.streamId; c.logOffset = t.offset;
+  if (message.offset > t.offset) { fetchStateSoon(); return; }
+  const text = message.data.slice(Math.max(0, t.offset - message.offset));
+  if (text) termAppend(c, text);
+  t.offset = Math.max(t.offset, message.offset + message.data.length); c.logOffset = t.offset;
 }
 // 流式高频增量合帧:打开的终端每帧最多渲染一次,避免逐 delta 强制重排
 function scheduleTermRender(c) {
@@ -1011,17 +1179,20 @@ function scheduleTermRender(c) {
     if (card && t.open) renderTermInc(t, card.querySelector('.term-body'));
   });
 }
-const termItemSize = it => it.k === 'text' ? it.s.length : 16;
+const termItemSize = it => it.k === 'text' ? it.s.length : 16 + (it.value?.length || 0);
 function trimTerm(t) {
   let total = 0; for (const it of t.items) total += termItemSize(it);
   if (total <= TERM_CAP_CHARS) return;
   let cut = 0;
-  while (t.items.length > 1 && total - termItemSize(t.items[0]) >= TERM_CAP_CHARS / 2) { total -= termItemSize(t.items[0]); t.items.shift(); cut++; }
+  while (cut < t.items.length - 1 && total - termItemSize(t.items[cut]) >= TERM_CAP_CHARS / 2) { total -= termItemSize(t.items[cut]); cut++; }
+  if (cut) t.items.splice(0, cut);
   const first = t.items[0];
-  const chopped = !!(first && first.k === 'text' && first.s.length > TERM_CAP_CHARS);
-  if (chopped) first.s = first.s.slice(-Math.floor(TERM_CAP_CHARS / 2));
-  if (t.r && cut <= t.r.i && !chopped) { t.r.i -= cut; return; } // 渲染位点仍有效:平移索引即可
-  t.r = { i: 0, c: 0, atStart: true }; t.inited = false;        // 位点被裁:下次渲染整体重建
+  const chopped = total > TERM_CAP_CHARS;
+  if (chopped) {
+    const key = first.k === 'text' ? 's' : 'value';
+    first[key] = first[key].slice(-(Math.floor(TERM_CAP_CHARS / 2) - (first.k === 'text' ? 0 : 16)));
+  }
+  t.r = { i: 0, c: 0, atStart: true }; t.inited = false; // Rebuild DOM too, so discarded items release their rendered text.
 }
 function termAppend(c, delta) {
   const t = ensureTerm(c);
@@ -1038,6 +1209,7 @@ function termAppend(c, delta) {
 function termMark(c, kind, value) {
   const t = ensureTerm(c);
   t.items.push({ k: 'mark', kind, value });
+  trimTerm(t);
   const card = els.get(c.id);
   if (card && t.open) scheduleTermRender(c);
 }
@@ -1064,7 +1236,7 @@ function renderTermInc(t, box) {
   for (let i = t.r.i; i < t.items.length; i++) {
     const it = t.items[i];
     if (it.k === 'mark') {
-      const d = el('div', 'ln mark', (it.kind === 'flag' ? '🎯 ' : '⚑ 疑似 ') + esc(it.value));
+      const d = el('div', it.kind === 'sys' ? 'ln sys' : 'ln mark', (it.kind === 'flag' ? '🎯 ' : it.kind === 'sus' ? '⚑ 疑似 ' : '— ') + esc(it.value));
       box.append(d); t.r = { i: i + 1, c: 0, atStart: true };
       continue;
     }
@@ -1153,37 +1325,88 @@ $('#btn-sound').onclick = () => {
 
 /* ================= 设置抽屉 ================= */
 $('#btn-set').onclick = openDrawer;
-$('#drawer-x').onclick = () => $('#drawer').classList.remove('open');
+$('#drawer-x').onclick = closeDrawer;
+$('#drawer-backdrop').onclick = closeDrawer;
 document.querySelectorAll('.d-tabs button').forEach(b => b.onclick = () => {
-  document.querySelectorAll('.d-tabs button').forEach(x => x.classList.toggle('on', x === b));
   renderDrawer(b.dataset.tab);
+});
+document.querySelectorAll('.d-tabs button').forEach((button, index) => button.onkeydown = event => {
+  const tabs = [...document.querySelectorAll('.d-tabs button')];
+  const next = event.key === 'ArrowRight' ? (index + 1) % tabs.length : event.key === 'ArrowLeft' ? (index + tabs.length - 1) % tabs.length
+    : event.key === 'Home' ? 0 : event.key === 'End' ? tabs.length - 1 : -1;
+  if (next < 0) return;
+  event.preventDefault(); tabs[next].focus(); tabs[next].click();
+});
+let drawerReturnFocus = null, drawerVersion = 0;
+const drawerBackground = () => document.querySelectorAll('#top,#task-tools,#boards,#health');
+function closeDrawer() {
+  drawerVersion++;
+  $('#drawer').classList.remove('open'); $('#drawer-backdrop').hidden = true;
+  drawerBackground().forEach(element => element.inert = false);
+  (drawerReturnFocus?.isConnected ? drawerReturnFocus : $('#btn-set')).focus();
+}
+document.addEventListener('keydown', event => {
+  if (!$('#drawer').classList.contains('open')) return;
+  if (event.key === 'Escape') { event.preventDefault(); closeDrawer(); return; }
+  if (event.key !== 'Tab') return;
+  const controls = [...$('#drawer').querySelectorAll('button,input,textarea,select,a[href],[tabindex]')]
+    .filter(element => !element.disabled && element.tabIndex >= 0 && element.getBoundingClientRect().width);
+  const first = controls[0], last = controls[controls.length - 1];
+  if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
+  else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
 });
 let drawerTab = 'tpl', TPL = null;
 async function openDrawer() {
+  const version = ++drawerVersion;
+  if (!$('#drawer').classList.contains('open')) drawerReturnFocus = document.activeElement;
   $('#drawer').classList.add('open');
-  TPL = await api('GET', '/api/templates');
-  renderDrawer(drawerTab);
+  $('#drawer-backdrop').hidden = false; drawerBackground().forEach(element => element.inert = true);
+  $('#drawer-x').focus(); $('#d-body').replaceChildren(el('div', 'hint', '正在读取设置…'));
+  try {
+    const templates = await api('GET', '/api/templates');
+    if (version === drawerVersion && $('#drawer').classList.contains('open')) { TPL = templates; await renderDrawer(drawerTab); }
+    else if (!TPL) TPL = templates;
+  } catch (error) { if (version === drawerVersion) drawerError($('#d-body'), error, openDrawer); }
 }
-function renderDrawer(tab) {
+function drawerError(body, error, retry) {
+  const button = el('button', 'btn ghost', '重新读取'); button.onclick = retry;
+  body.replaceChildren(el('div', 'hint', esc('设置读取失败：' + error.message)), button);
+}
+async function renderDrawer(tab) {
   drawerTab = tab;
-  const body = $('#d-body'); body.innerHTML = '';
-  if (tab === 'tpl') renderTplTab(body);
-  else if (tab === 'board') renderBoardTab(body);
-  else if (tab === 'disp') renderDispTab(body);
-  else renderSysTab(body);
+  const version = ++drawerVersion;
+  document.querySelectorAll('.d-tabs button').forEach(button => {
+    const active = button.dataset.tab === tab;
+    button.classList.toggle('on', active); button.setAttribute('aria-selected', String(active)); button.tabIndex = active ? 0 : -1;
+  });
+  $('#d-body').setAttribute('aria-labelledby', 'tab-' + tab);
+  const body = el('div', 'd-content'); $('#d-body').replaceChildren(body);
+  try {
+    if (tab === 'tpl') {
+      const templates = TPL || await api('GET', '/api/templates');
+      if (version !== drawerVersion) return;
+      TPL = templates;
+      renderTplTab(body);
+    }
+    else if (tab === 'board') renderBoardTab(body);
+    else if (tab === 'disp') await renderDispTab(body);
+    else renderSysTab(body);
+    if (version === drawerVersion) labelFields(body);
+  } catch (error) { if (version === drawerVersion) drawerError(body, error, () => renderDrawer(tab)); }
 }
 
 /* ---- 模板 tab ---- */
 function renderTplTab(body) {
   const g = el('div', 'sec');
   g.innerHTML = `<div class="sec-t">全局约定 <span class="hint" style="margin-left:auto">所有题目共用 · {{占位符}} 见下</span></div>`;
-  const ga = el('textarea'); ga.rows = 11; ga.value = TPL.global; ga.className = 'mono';
+  const ga = el('textarea'); ga.rows = 11; ga.value = TPL.global; ga.className = 'mono'; ga.setAttribute('aria-label', '全局提示词');
   ga.oninput = () => { TPL.global = ga.value; };
   g.append(ga);
-  g.append(el('div', 'hint', '可用占位符：{{题名}} {{分类}} {{描述}} {{题目URL}} {{附件清单}} {{模式}} {{工作区}} + 板块自定义字段（如 {{target}}）。未知占位符渲染为空。'));
+  g.append(el('div', 'hint', '可用占位符：{{题名}} {{分类}} {{描述}} {{题目URL}} {{附件清单}} {{模式}} {{工作区}} {{题目录}} {{项目根目录}} {{根规则}} + 自定义字段（如 {{target}}）。题目录与附件清单使用实际绝对路径；未知占位符为空。'));
   body.append(g);
 
   const sel = el('select');
+  sel.setAttribute('aria-label', '编辑题型模板');
   for (const b of ST.boards) sel.append(new Option(b.name, b.id));
   const vs = el('div', 'sec');
   vs.innerHTML = `<div class="sec-t">题型变体 <span class="hint" style="margin-left:auto">第一个为默认 · FLAG 行协议不可删</span></div>`;
@@ -1195,12 +1418,12 @@ function renderTplTab(body) {
     arr.forEach((v, i) => {
       const it = el('div', 'varitem');
       const vh = el('div', 'vh');
-      const nm = el('input'); nm.value = v.name; nm.placeholder = '变体名';
+      const nm = el('input'); nm.value = v.name; nm.placeholder = '变体名'; nm.setAttribute('aria-label', '变体名称');
       nm.oninput = () => { v.name = nm.value; };
       const up = el('button', 'x', i === 0 ? '默认' : '↑'); if (i === 0) up.disabled = true; else up.onclick = () => { [arr[i - 1], arr[i]] = [arr[i], arr[i - 1]]; renderVariants(); };
-      const rm = el('button', 'x', '✕'); rm.onclick = () => { arr.splice(i, 1); renderVariants(); };
+      const rm = el('button', 'x', '✕'); rm.setAttribute('aria-label', '删除变体'); rm.onclick = () => { arr.splice(i, 1); renderVariants(); };
       vh.append(nm, up, rm);
-      const bd = el('textarea'); bd.value = v.body; bd.oninput = () => { v.body = bd.value; };
+      const bd = el('textarea'); bd.value = v.body; bd.setAttribute('aria-label', '变体提示词'); bd.oninput = () => { v.body = bd.value; };
       it.append(vh, bd);
       list.append(it);
     });
@@ -1213,10 +1436,10 @@ function renderTplTab(body) {
   selRow.innerHTML = `<div class="sec-t">编辑题型</div>`;
   selRow.append(sel);
   const save = el('button', 'btn acc', '保存模板');
-  save.onclick = async () => {
+  save.onclick = () => runAction(save, async () => {
     try { await api('PUT', '/api/templates', TPL); toast('模板已保存', 'ok'); }
     catch (e) { toast(e.message, 'err'); }
-  };
+  });
   const bt = el('div'); bt.style.display = 'flex'; bt.style.justifyContent = 'flex-end'; bt.append(save);
   vs.append(list);
   body.append(selRow, vs, bt);
@@ -1228,10 +1451,11 @@ function renderBoardTab(body) {
   for (const b of ST.boards) {
     const s = el('div', 'sec');
     const h = el('div', 'boardrow');
-    const nm = el('input'); nm.value = b.name; nm.style.maxWidth = '120px'; nm.style.fontWeight = '700';
+    const nm = el('input'); nm.value = b.name; nm.style.maxWidth = '120px'; nm.style.fontWeight = '700'; nm.setAttribute('aria-label', '板块名称');
     nm.onchange = async () => { try { await api('PUT', '/api/boards/' + b.id, { name: nm.value }); } catch (e) { toast(e.message, 'err'); } };
     const sl = el('input'); sl.type = 'number'; sl.min = '0'; sl.max = '8'; sl.value = b.slots || 0;
     sl.style.maxWidth = '58px'; sl.title = '首页快速录入框数量';
+    sl.setAttribute('aria-label', sl.title);
     sl.onchange = async () => {
       try { await api('PUT', '/api/boards/' + b.id, { slots: Number(sl.value) }); toast('录入框数已更新', 'ok'); }
       catch (e) { toast(e.message, 'err'); }
@@ -1250,7 +1474,7 @@ function renderBoardTab(body) {
     del.title = '删除板块';
     del.onclick = async () => {
       if (!confirm(`删除板块「${b.name}」？（板块内须无题目）`)) return;
-      try { await api('DELETE', '/api/boards/' + b.id); await fetchState(); renderDrawer('board'); } catch (e) { toast(e.message, 'err'); }
+      try { await api('DELETE', '/api/boards/' + b.id); await fetchState(true); renderDrawer('board'); } catch (e) { toast(e.message, 'err'); }
     };
     h.append(nm, sl, vis, del);
     const orderRow = el('div', 'boardrow');
@@ -1259,7 +1483,7 @@ function renderBoardTab(body) {
       button.disabled = b.order + offset < 1 || b.order + offset > ST.boards.length;
       button.onclick = async () => {
         button.disabled = true;
-        try { await api('PUT', '/api/boards/' + b.id, { order: b.order + offset }); await fetchState(); renderDrawer('board'); }
+        try { await api('PUT', '/api/boards/' + b.id, { order: b.order + offset }); await fetchState(true); renderDrawer('board'); }
         catch (e) { toast(e.message, 'err'); button.disabled = false; }
       };
       orderRow.append(button);
@@ -1271,14 +1495,14 @@ function renderBoardTab(body) {
       fl.innerHTML = '';
       fields.forEach((f, i) => {
         const r = el('div', 'fieldrow');
-        const k = el('input'); k.value = f.key; k.placeholder = 'key';
-        const lb = el('input'); lb.value = f.label; lb.placeholder = '标签';
+        const k = el('input'); k.value = f.key; k.placeholder = 'key'; k.setAttribute('aria-label', '字段标识');
+        const lb = el('input'); lb.value = f.label; lb.placeholder = '标签'; lb.setAttribute('aria-label', '字段标签');
         const rq = el('button', 'x', f.required ? '必填✓' : '选填');
-        const ph = el('input'); ph.value = f.placeholder || ''; ph.placeholder = '占位提示';
-        const rm = el('button', 'x', '✕');
+        const ph = el('input'); ph.value = f.placeholder || ''; ph.placeholder = '占位提示'; ph.setAttribute('aria-label', '字段占位提示');
+        const rm = el('button', 'x', '✕'); rm.setAttribute('aria-label', '删除字段');
         // 本地数组已被就地改动,失败时必须回拉服务端并重渲染,否则非法值残留到后续提交
         const commit = () => api('PUT', '/api/boards/' + b.id, { fields }).then(() => fetchStateSoon())
-          .catch(e => { toast(e.message, 'err'); fetchState().then(() => renderDrawer('board')).catch(() => {}); });
+          .catch(e => { toast(e.message, 'err'); fetchState(true).then(() => renderDrawer('board')).catch(() => {}); });
         rq.onclick = () => { fields[i].required = !fields[i].required; commit(); renderFields(fields); };
         k.onchange = () => { fields[i].key = k.value.trim(); commit(); };
         lb.onchange = () => { fields[i].label = lb.value; commit(); };
@@ -1300,7 +1524,7 @@ function renderBoardTab(body) {
   const addb = el('button', 'btn ghost', '+ 新建板块');
   addb.onclick = async () => {
     const name = prompt('新板块名称（如 Malbio）'); if (!name) return;
-    try { await api('POST', '/api/boards', { name }); await fetchState(); renderDrawer('board'); } catch (e) { toast(e.message, 'err'); }
+    try { await api('POST', '/api/boards', { name }); await fetchState(true); renderDrawer('board'); } catch (e) { toast(e.message, 'err'); }
   };
   body.append(addb);
 }
@@ -1311,8 +1535,8 @@ async function renderDispTab(body) {
   const cfg = ST.config;
   const s = el('div', 'sec');
   s.innerHTML = `<div class="sec-t">默认模型 <span class="hint" style="margin-left:auto">卡片可覆盖</span></div>
-    <div class="row3"><select name="dp"></select></div>
-    <div class="row3"><input name="dm" list="dl-dm" placeholder="模型ID"><select name="dr"><option>low</option><option>high</option><option>max</option></select></div>
+    <div class="row3"><select name="dp" aria-label="默认模型渠道"></select></div>
+    <div class="row3"><input name="dm" aria-label="默认模型名称" list="dl-dm" placeholder="模型ID"><select name="dr" aria-label="默认推理等级"><option>low</option><option>high</option><option>max</option></select></div>
     <datalist id="dl-dm"></datalist>`;
   const dp = s.querySelector('[name=dp]'), dm = s.querySelector('[name=dm]'), dr = s.querySelector('[name=dr]');
   dp.innerHTML = MODELS.map(p => `<option value="${esc(p.providerId)}">${esc(p.providerId)} (${p.models.length})</option>`).join('');
@@ -1327,20 +1551,24 @@ async function renderDispTab(body) {
   const s2 = el('div', 'sec');
   s2.innerHTML = `<div class="sec-t">并发与默认模式</div>
     <div class="row3"><div class="fld" style="flex:1"><label>最大并行 Agent 数</label><input name="mc" type="number" min="1" max="16" value="${cfg.maxConcurrent}"></div>
-    <div class="fld" style="flex:1"><label>新卡片默认模式</label><select name="md"><option value="yolo">yolo</option><option value="build">build</option><option value="plan">plan</option></select></div></div>`;
+    <div class="fld" style="flex:1"><label>新卡片默认模式</label><select name="md"><option value="yolo">yolo</option><option value="build">build</option><option value="plan">plan</option></select></div></div>
+    <label class="checkrow"><input name="aw" type="checkbox">验旗回合结束后自动写 WP</label>
+    <div class="hint">收尾使用同一会话，不重新扫描；关闭后可随时续喂要求生成。</div>`;
   s2.querySelector('[name=md]').value = cfg.defaultMode || 'yolo';
+  s2.querySelector('[name=aw]').checked = cfg.autoWriteup !== false;
 
   const save = el('button', 'btn acc', '保存派发设置');
-  save.onclick = async () => {
+  save.onclick = () => runAction(save, async () => {
     try {
       await api('PUT', '/api/config', {
         defaultModel: { providerId: dp.value, modelId: dm.value.trim(), reasoningLevel: dr.value },
         maxConcurrent: Number(s2.querySelector('[name=mc]').value),
         defaultMode: s2.querySelector('[name=md]').value,
+        autoWriteup: s2.querySelector('[name=aw]').checked,
       });
       toast('已保存', 'ok'); fetchStateSoon();
     } catch (e) { toast(e.message, 'err'); }
-  };
+  });
   const bt = el('div'); bt.style.display = 'flex'; bt.style.justifyContent = 'flex-end'; bt.append(save);
   body.append(s, s2, bt);
 }
@@ -1350,22 +1578,20 @@ function renderSysTab(body) {
   const cfg = ST.config;
   const s1 = el('div', 'sec');
   s1.innerHTML = `<div class="sec-t">访问令牌</div>
-    <div class="row3"><input class="mono" name="tk" readonly value="${esc(cfg.tokenMasked)}"><button class="btn ghost" name="show">显示</button><button class="btn ghost" name="copy">复制</button></div>
+    <div class="row3"><input class="mono" name="tk" aria-label="访问令牌" readonly value="${esc(cfg.tokenMasked)}"><button class="btn ghost" name="copy">复制当前令牌</button></div>
     <div class="row3"><button class="btn red" name="reset">重置令牌（所有已登录设备失效）</button></div>`;
-  s1.querySelector('[name=show]').onclick = () => {
-    toast('令牌不回显 · 如需更换请点「重置令牌」');
-  };
   s1.querySelector('[name=copy]').onclick = () => {
     // 从当前登录态复制
     navigator.clipboard.writeText(TOKEN).then(() => toast('当前令牌已复制', 'ok'), () => toast('复制失败', 'err'));
   };
-  s1.querySelector('[name=reset]').onclick = async () => {
+  const reset = s1.querySelector('[name=reset]');
+  reset.onclick = () => runAction(reset, async () => {
     if (!confirm('重置访问令牌？当前浏览器将自动换用新令牌，其他设备需重新输入。')) return;
     const r = await api('POST', '/api/config/reset-token');
     TOKEN = r.token; localStorage.setItem('ops-token', TOKEN);
     s1.querySelector('[name=tk]').value = TOKEN.slice(0, 4) + '…' + TOKEN.slice(-4);
     toast('令牌已重置', 'ok'); connectSSE();
-  };
+  });
 
   const s2 = el('div', 'sec');
   s2.innerHTML = `<div class="sec-t">检测与运行</div>
@@ -1375,7 +1601,7 @@ function renderSysTab(body) {
     <div class="fld"><label>工作区（重启生效）</label><input class="mono" name="ws" value="${esc(cfg.workspace)}"></div>
     <div class="fld"><label>端口（重启生效）</label><input name="pt" type="number" value="${cfg.port}"></div>`;
   const save = el('button', 'btn acc', '保存系统设置');
-  save.onclick = async () => {
+  save.onclick = () => runAction(save, async () => {
     try {
       await api('PUT', '/api/config', { flagRegex: s2.querySelector('[name=fr]').value,
         ringBufferKB: Number(s2.querySelector('[name=rb]').value),
@@ -1383,7 +1609,7 @@ function renderSysTab(body) {
         port: Number(s2.querySelector('[name=pt]').value) });
       toast('已保存（部分项重启后生效）', 'ok'); fetchStateSoon();
     } catch (e) { toast(e.message, 'err'); }
-  };
+  });
   const bt = el('div'); bt.style.display = 'flex'; bt.style.justifyContent = 'flex-end'; bt.append(save);
   body.append(s1, s2, bt);
   body.append(el('div', 'hint', '⚠ 不要将 7891 暴露到公网 —— 本服务无 HTTPS，令牌为唯一防线，仅供内网 CTF 场景使用。'));
@@ -1396,7 +1622,7 @@ function renderSysTab(body) {
   $('#btn-sound').classList.toggle('on', soundOn);
   if (!TOKEN) { showBoot(); return; }
   try {
-    try { MODELS = (await api('GET', '/api/models')).providers || []; } catch {}
+    api('GET', '/api/models').then(result => { MODELS = result.providers || []; if (ST) syncCards(); }).catch(() => {});
     await fetchState();
     connectSSE();
   } catch (e) { if (e.message !== '未授权') toast('初始化失败: ' + e.message, 'err'); }
