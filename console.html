@@ -922,7 +922,7 @@ function refreshCardShell(c) {
   const TL_TXT = { created: '创建', dispatched: '派发', redispatched: '重新派发', queued: '排队', flag: 'flag', suspect: '疑似',
     'manual-message': '续喂', stopped: '手动停止', interrupted: '中断', 'turn-completed': '回合结束', 'external-turn': '外部接手',
     'proc-dead': '进程退出', 'reconcile-dead': '会话消失', 'session-dead': '会话失效', unqueued: '取消排队', 'dispatch-failed': '派发失败', moved: '转移板块',
-    'intel-started': '🔍 情报检索开始', 'intel-ready': '🔍 情报就绪', 'intel-failed': '🔍 情报检索失败' };
+    'auto-wp': '📝 自动派发写 WP' };
   const tlb = tld.querySelector('.tl-b');
   const tlSig = JSON.stringify((c.timeline || []).slice(-8).map(e => [e.t, e.event, e.note]));
   if (tld.dataset.sig !== tlSig) {
@@ -1371,8 +1371,6 @@ function renderSysTab(body) {
   s2.innerHTML = `<div class="sec-t">检测与运行</div>
     <div class="fld"><label>Flag 正则（疑似命中高亮）</label><input class="mono" name="fr" value="${esc(cfg.flagRegex)}"></div>
     <div class="fld"><label>环形缓冲 KB（每会话内存上限）</label><input name="rb" type="number" min="16" max="4096" value="${cfg.ringBufferKB}"></div>
-    <div class="fld"><label>并行情报路 <span class="hint">派发时自动开一路检索会话，writeup 要点落 tasks/&lt;题名&gt;/intel.md，完成后自动注入空闲的解题会话；最多同时 2 路，不占解题并发槽</span></label>
-      <select name="intel"><option value="0">关（默认，省 token）</option><option value="1" ${cfg.intelEnabled ? 'selected' : ''}>开（比赛模式）</option></select></div>
     <div class="fld"><label>zcode CLI 路径（重启生效）</label><input class="mono" name="zc" value="${esc(cfg.zcodeCli)}"></div>
     <div class="fld"><label>工作区（重启生效）</label><input class="mono" name="ws" value="${esc(cfg.workspace)}"></div>
     <div class="fld"><label>端口（重启生效）</label><input name="pt" type="number" value="${cfg.port}"></div>`;
@@ -1381,7 +1379,6 @@ function renderSysTab(body) {
     try {
       await api('PUT', '/api/config', { flagRegex: s2.querySelector('[name=fr]').value,
         ringBufferKB: Number(s2.querySelector('[name=rb]').value),
-        intelEnabled: s2.querySelector('[name=intel]').value === '1',
         zcodeCli: s2.querySelector('[name=zc]').value, workspace: s2.querySelector('[name=ws]').value,
         port: Number(s2.querySelector('[name=pt]').value) });
       toast('已保存（部分项重启后生效）', 'ok'); fetchStateSoon();
