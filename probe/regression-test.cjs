@@ -21,7 +21,7 @@ function harness(t) {
     setTimeout: (fn, ms) => { const timer = setTimeout(fn, ms); timers.add(timer); return timer; },
     clearTimeout, setInterval: () => 0, clearInterval,
   });
-  const app = vm.runInContext(source.slice(0, boundary) + '\n({store, zc, sessions, queue, indexer, server, INDEX_REQUIRED_COLS, makeFlagWindow, newChallenge, mirrorMeta, dispatchChallenge, stopChallenge, feedChallenge, turnStarted, turnCompleted, appendDelta, reconcile, correctStaleRunning, sseClients, sseSend})', context);
+  const app = vm.runInContext(source.slice(0, boundary) + '\n({store, zc, sessions, queue, indexer, server, INDEX_REQUIRED_COLS, makeFlagWindow, newChallenge, mirrorMeta, dispatchChallenge, stopChallenge, feedChallenge, turnStarted, turnCompleted, appendDelta, reconcile, correctStaleRunning, sseClients, sseSend, maybeStartIntel, maybeInjectIntel, intelQueue})', context);
   app.store.load();
   app.indexer.ok = false;
   app.zc.down = false;
@@ -645,6 +645,64 @@ test('untracked log tails refresh when the file grows on disk', async t => {
   assert.equal(await read(), 'first\n');
   fs.appendFileSync(logPath, 'second\n');
   assert.equal(await read(), 'first\nsecond\n');
+});
+
+// --- 情报路(intel) ---
+
+test('intel session flag output never marks the challenge solved', async t => {
+  const app = harness(t), c = app.add('intel-flag');
+  await app.dispatchChallenge(c, true);
+  c.intelSessionId = 'sess_intel1';
+  app.sessions.set('sess_intel1', { challengeId: c.id, rb: { push() {} }, flagwin: app.makeFlagWindow(app.store.config.flagRegex), turnOpen: true, intel: true, intelDone: false });
+  // writeup 正文里的 FLAG 行绝不能触发 solved
+  app.zc.notifyHandler({ method: 'session/event', params: { sessionId: 'sess_intel1', type: 'model.streaming', payload: { kind: 'text_delta', delta: 'writeup says FLAG: flag{leaked}\n' } } });
+  assert.equal(c.flag, null);
+  // intel 回合结束不驱动主状态机(主回合仍 open),只落 intel-ready 时间线
+  app.zc.notifyHandler({ method: 'session/event', params: { sessionId: 'sess_intel1', type: 'turn.completed' } });
+  assert.equal(c.status, 'running');
+  assert.ok(c.timeline.some(e => e.event === 'intel-ready'));
+  // 主会话通道不受影响:仍能正常识别真 flag
+  app.zc.notifyHandler({ method: 'session/event', params: { sessionId: c.sessionId, type: 'model.streaming', payload: { kind: 'text_delta', delta: 'FLAG: flag{real}\n' } } });
+  assert.equal(c.flag, 'flag{real}');
+});
+
+test('intel findings are auto-fed once the main turn goes idle', async t => {
+  const app = harness(t), c = app.add('intel-inject');
+  await app.dispatchChallenge(c, true);
+  app.store.config.intelEnabled = true;
+  c.intelSessionId = 'sess_intel2';
+  app.sessions.set('sess_intel2', { challengeId: c.id, rb: { push() {} }, flagwin: app.makeFlagWindow('x'), turnOpen: false, intel: true, intelDone: true });
+  const sends = []; const original = app.zc.req;
+  app.zc.req = async (method, params) => { if (method === 'session/send') sends.push(params); return original(method, params); };
+  app.turnCompleted(c); // 主回合结束进 idle → intel 已就绪 → 自动注入
+  assert.equal(sends.length, 1);
+  assert.ok(sends[0].content.includes('intel.md'), 'injected feed must point at intel.md');
+  assert.equal(c.intelInjected, true);
+  assert.equal(c.status, 'running');
+  app.turnCompleted(c); // 注入回合结束,不得二次注入
+  assert.equal(sends.length, 1);
+});
+
+test('enabling intel starts a parallel retrieval session on dispatch', async t => {
+  const app = harness(t);
+  app.store.config.intelEnabled = true;
+  const sends = []; const original = app.zc.req;
+  app.zc.req = async (method, params) => { if (method === 'session/send') sends.push(params.content); return original(method, params); };
+  const c = app.add('intel-dispatch');
+  await app.dispatchChallenge(c, true);
+  await new Promise(r => setTimeout(r, 10)); // maybeStartIntel 是 fire-and-forget,等 create 微任务落地
+  assert.ok(c.intelSessionId && c.intelSessionId.startsWith('sess_'), 'intel session must be created');
+  assert.ok(sends.some(s => s.includes('原型题检索')), 'intel prompt must be sent');
+  assert.ok(c.timeline.some(e => e.event === 'intel-started'));
+  // 小闸(≤2):第三题的 intel 路排队等待
+  const second = app.add('intel-queued-a');
+  await app.dispatchChallenge(second, true);
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(app.intelQueue.length, 0, 'two intel sessions run concurrently');
+  const third = app.add('intel-queued-b');
+  await app.dispatchChallenge(third, true);
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(app.intelQueue.length, 1, 'third intel dispatch must queue while two are active');
 });
 
 

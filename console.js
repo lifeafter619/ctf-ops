@@ -107,6 +107,7 @@ function defaultConfig() {
     maxConcurrent: 4,
     flagRegex: 'flag\\{[^}\\s]{1,64}\\}',
     ringBufferKB: 128,
+    intelEnabled: false, // 并行情报路:派发时自动开一路检索会话,writeup 要点落 tasks/<题名>/intel.md
   };
 }
 
@@ -552,6 +553,93 @@ function trackSession(sessionId, challenge) {
   return s;
 }
 
+// --- 情报名路(可选,config.intelEnabled):与解题路并行的一路 writeup 检索会话 ---
+// 产物约定:tasks/<题名>/intel.md;完成后自动把要点续喂进空闲的主会话。
+// flag 隔离:intel 会话事件不喂 flagwin(writeup 正文满是 flag 样例,会误判 solved)、
+// 不驱动主卡片状态机(turn 事件在 notifyHandler 处分流);输出仍混入卡片终端与 session.log 供观察
+const INTEL_MAX = 2; // 独立小闸,不占解题并发槽
+const intelQueue = [];
+const intelActiveCount = () => { let n = 0; for (const s of sessions.values()) if (s.intel && !s.intelDone) n++; return n; };
+
+function intelPrompt(c) {
+  const board = boardById(c.boardId);
+  const att = (c.attachments && c.attachments.length) ? '附件：' + c.attachments.map(a => a.diskPath).join('、') : '无附件';
+  return `你是 CTF 情报检索员，为赛题「${c.title}」做原型题检索（判断是否为公开原题、已有 writeup/exp）。
+分类：${board ? board.name : c.boardId}。描述：${c.desc || '（无）'}。题目地址：${c.url || '（无）'}。${att}
+
+任务：
+1. 用「比赛名+题名」和「技术特征组合」两条路径检索；绝不检索 flag 原文或题目里的唯一敏感字符串。
+2. 命中原型题：把漏洞类型、关键步骤、exp 思路写入 tasks/${c.dir}/intel.md（UTF-8，附来源链接，不确定的标注置信度）。
+3. 未命中：同样写 tasks/${c.dir}/intel.md，明确"未检索到原型题"，列出已试检索词与覆盖面、最接近的相似题。
+约束：只允许写 tasks/${c.dir}/intel.md 这一个文件；不要解题、不要访问题目环境、不要改动工作区其他文件；10 分钟内给出结论。`;
+}
+
+async function startIntel(c) {
+  const WS = store.config.workspace;
+  const r = await zc.req('session/create', { workspace: { workspacePath: WS, workspaceKey: WS } }, 30000);
+  if (r.error) throw new Error('intel create: ' + (r.error.message || r.error.code));
+  const sid = r.result && r.result.session && r.result.session.sessionId;
+  if (!sid) throw new Error('intel create 未返回 sessionId');
+  try {
+    const s = trackSession(sid, c);
+    s.intel = true; s.intelDone = false;
+    c.intelSessionId = sid;
+    await Promise.all([
+      zc.subscribe(sid),
+      zc.req('session/setMode', { sessionId: sid, mode: 'build' }).then(sd => {
+        if (sd.error) throw new Error('intel setMode: ' + (sd.error.message || sd.error.code));
+      }),
+    ]);
+    addTimeline(c, 'intel-started', '');
+    saveChallenges();
+    const se = await zc.req('session/send', { sessionId: sid, content: intelPrompt(c) }, 15000);
+    if (se.error) throw new Error('intel send: ' + (se.error.message || se.error.code));
+    log(`[intel] ${c.title} → ${sid}`);
+  } catch (e) {
+    sessions.delete(sid);
+    zc.req('session/stop', { sessionId: sid }, 8000).catch(() => {});
+    c.intelSessionId = null;
+    throw e;
+  }
+}
+
+// 主会话派发成功后触发;小闸满员排队,intel 完成后由 pumpIntel 续跑
+function maybeStartIntel(c) {
+  if (!store.config.intelEnabled || c.intelSessionId) return;
+  if (intelActiveCount() >= INTEL_MAX) { intelQueue.push(c.id); return; }
+  const run = () => startIntel(c).catch(e => {
+    addTimeline(c, 'intel-failed', String(e.message || e).slice(0, 80));
+    saveChallenges();
+    pumpIntel();
+  });
+  run();
+}
+function pumpIntel() {
+  while (intelQueue.length && intelActiveCount() < INTEL_MAX) {
+    const c = challengeById(intelQueue.shift());
+    if (!c || c.intelSessionId || c.status === 'draft') continue;
+    startIntel(c).catch(e => {
+      addTimeline(c, 'intel-failed', String(e.message || e).slice(0, 80));
+      saveChallenges();
+      pumpIntel();
+    });
+  }
+}
+
+// 情报要点注入主会话:两个触发点(intel 完成 / 主回合进入 idle)都汇到这里;
+// 仅主会话空闲(idle)时注入;running 等下一回合结束,solved/failed/中断不打扰
+function maybeInjectIntel(c) {
+  if (!store.config.intelEnabled || c.intelInjected) return;
+  const is = sessions.get(c.intelSessionId);
+  if (!is || !is.intelDone) return;
+  const ms = sessions.get(c.sessionId);
+  if (ms && ms.turnOpen) return;
+  if (c.status !== 'idle') return;
+  c.intelInjected = true;
+  feedChallenge(c, `情报道检已完成，产物 tasks/${c.dir}/intel.md。先读该文件：命中原型题就按其思路校正当前方案；未命中则继续自主解题，不要因此停顿。`)
+    .catch(() => { c.intelInjected = false; });
+}
+
 class RingBuf {
   // flat + chunks 两段攒批:流式热路径 push 只做数组 append(均摊 O(1)),
   // 总长超 2*cap 才 join+裁剪一次;原实现每条 delta 都 buf+x,O(cap) 拷贝随会话变长线性放大
@@ -570,12 +658,13 @@ class RingBuf {
   }
 }
 
-function appendDelta(c, delta) {
+function appendDelta(c, delta, isIntel) {
   const s = sessions.get(c.sessionId); if (!s) return;
   s.seenEventAt = now();
   s.rb.push(delta);
   s.logBuf = (s.logBuf || '') + delta; // 落盘走 flushLogBuf 批量刷:text_delta 是流式热路径,逐条 appendFileSync 每条要 open/write/close 三个系统调用
   sseSend({ type: 'delta', challengeId: c.id, data: delta });
+  if (isIntel) return; // 情报会话:writeup 正文满是 flag 样例,绝不喂 flagwin,否则误判 solved
   for (const hit of s.flagwin.feed(delta)) {
     if (hit.kind === 'flag' && c.flag !== hit.value) {
       c.flag = hit.value; setStatus(c, 'solved', 'flag', hit.value);
@@ -586,6 +675,19 @@ function appendDelta(c, delta) {
       saveChallenges();
     }
   }
+}
+
+// 情报会话回合完成:标记产物就绪,双向注入检查 + 小闸续跑;不触碰主会话状态机
+function intelTurnCompleted(c) {
+  const s = sessions.get(c.intelSessionId); if (!s || s.intelDone) return;
+  s.intelDone = true; s.turnOpen = false;
+  appendDelta(c, '\n', true);
+  pushLine(c, `\n— 情报检索完成，产物 tasks/${c.dir}/intel.md —\n`);
+  addTimeline(c, 'intel-ready', '');
+  flushLogBuf(c);
+  saveChallenges();
+  maybeInjectIntel(c);
+  pumpIntel();
 }
 
 // 回合边界/续喂等 UI 横幅:进内存环 + SSE,同时走日志缓冲持久化(重启后 diskLogTail 恢复时仍在)
@@ -644,6 +746,7 @@ function turnCompleted(c, payload) {
   pushLine(c, line);
   flushLogBuf(c); // 回合边界立即落盘:崩溃恢复时日志完整到回合末尾
   if (c.status === 'running' || c.status === 'solved') setStatus(c, c.flag ? 'solved' : 'idle', 'turn-completed');
+  maybeInjectIntel(c); // 回合空闲后,若情报已就绪且未注入则自动续喂
   pump(); // 有槽位空出则出队下一个
 }
 
@@ -654,20 +757,22 @@ zc.notifyHandler = j => {
   if (j.method === 'session/event') {
     const c = challengeBySession(p.sessionId); if (!c) return;
     touchSession(p.sessionId); // 任何事件都算活跃:长工具执行期没有文本增量也不被误判停滞
+    const isIntel = p.sessionId === c.intelSessionId;
     if (p.type === 'model.streaming') {
       const pl = p.payload || {};
-      if (pl.kind === 'text_delta' && typeof pl.delta === 'string') appendDelta(c, pl.delta);
+      if (pl.kind === 'text_delta' && typeof pl.delta === 'string') appendDelta(c, pl.delta, isIntel);
       else if (typeof pl.delta === 'string') { // thought 等其他通道:只落盘(同样走缓冲批量刷)
         const s = sessions.get(c.sessionId);
         if (s) s.logBuf = (s.logBuf || '') + pl.delta;
       }
-    } else if (p.type === 'turn.started') turnStarted(c);
-    else if (p.type === 'turn.completed') turnCompleted(c, p.payload);
+    } else if (p.type === 'turn.started') { if (!isIntel) turnStarted(c); }
+    else if (p.type === 'turn.completed') { if (isIntel) intelTurnCompleted(c); else turnCompleted(c, p.payload); }
     return;
   }
   if (j.method === 'state.updated' && p.sessionId) {
     const c = challengeBySession(p.sessionId); if (!c) return;
     touchSession(p.sessionId);
+    if (p.sessionId === c.intelSessionId) return; // intel 会话不驱动主状态机
     if (p.reason === 'prompt_started') turnStarted(c);
     else if (p.reason === 'prompt_completed') turnCompleted(c, null);
     return;
@@ -675,19 +780,21 @@ zc.notifyHandler = j => {
   if (j.method === 'computer-use/operation-event' && p.sessionId) {
     const c = challengeBySession(p.sessionId); if (!c) return;
     touchSession(p.sessionId);
+    if (p.sessionId === c.intelSessionId) return;
     if (p.kind === 'turn-started') turnStarted(c);
     else if (p.kind === 'turn-completed') turnCompleted(c, null);
   }
 };
 
-// 事件热路径(每条文本增量都查一次)的 O(1) 索引;命中校验 sessionId 归属,漏删自愈
+// 事件热路径(每条文本增量都查一次)的 O(1) 索引;命中校验 sessionId 归属,漏删自愈。
+// 主会话(sid)与情报名会话(intelSessionId)都归属到同一张卡片
 const sidIndex = new Map();
 const challengeBySession = sid => {
   if (!sid) return undefined;
   const hit = sidIndex.get(sid);
-  if (hit && hit.sessionId === sid) return hit;
+  if (hit && (hit.sessionId === sid || hit.intelSessionId === sid)) return hit;
   if (hit) sidIndex.delete(sid);
-  const c = store.challenges.find(x => x.sessionId === sid);
+  const c = store.challenges.find(x => x.sessionId === sid || x.intelSessionId === sid);
   if (c) sidIndex.set(sid, c);
   return c;
 };
@@ -777,18 +884,23 @@ async function startSession(c) {
     sid = r.result && r.result.session && r.result.session.sessionId;
     const traceId = (r.result && r.result.session && r.result.session.traceId) || '';
     if (!sid) throw new Error('session/create 未返回 sessionId');
-    await zc.subscribe(sid);
-
     const m = c.model || store.config.defaultModel;
     const modelParam = { providerId: m.providerId, modelId: m.modelId, options: { reasoningLevel: m.reasoningLevel || 'high' } };
-    let sm = await zc.req('session/setModel', { sessionId: sid, model: modelParam });
-    if (sm.error) {
-      // 兼容不支持推理等级的渠道/模型(如第三方 deepseek/grok):去掉 options 重试一次
-      sm = await zc.req('session/setModel', { sessionId: sid, model: { providerId: m.providerId, modelId: m.modelId } });
-    }
-    if (sm.error) throw new Error('setModel: ' + (sm.error.message || sm.error.code));
-    const sd = await zc.req('session/setMode', { sessionId: sid, mode: c.mode || 'yolo' });
-    if (sd.error) throw new Error('setMode: ' + (sd.error.message || sd.error.code));
+    // 三路互不依赖(都只等 sessionId)并行发,省 2 个串行 RTT;任一失败走统一 catch(停会话+回滚)
+    await Promise.all([
+      zc.subscribe(sid),
+      (async () => {
+        let sm = await zc.req('session/setModel', { sessionId: sid, model: modelParam });
+        if (sm.error) {
+          // 兼容不支持推理等级的渠道/模型(如第三方 deepseek/grok):去掉 options 重试一次
+          sm = await zc.req('session/setModel', { sessionId: sid, model: { providerId: m.providerId, modelId: m.modelId } });
+        }
+        if (sm.error) throw new Error('setModel: ' + (sm.error.message || sm.error.code));
+      })(),
+      zc.req('session/setMode', { sessionId: sid, mode: c.mode || 'yolo' }).then(sd => {
+        if (sd.error) throw new Error('setMode: ' + (sd.error.message || sd.error.code));
+      }),
+    ]);
 
     const prompt = renderPrompt(c);
     c.sessionId = sid; c.flag = null;
@@ -808,6 +920,7 @@ async function startSession(c) {
     indexer.insertTask(c, sid, traceId, modelLabel);
     indexer.updateTask(c);
     mirrorMeta(c);
+    maybeStartIntel(c); // 情报路与解题路并行开跑(独立小闸,不占并发槽)
     sseSend({ type: 'refresh' });
     saveChallenges();
     log(`[dispatch] ${c.title} → ${sid} (${modelLabel})`);
@@ -905,6 +1018,11 @@ async function stopChallenge(c) {
       procDown = true; // app-server 不在:会话已随之死亡,本地落状态即可,不再 502 打断操作
     }
     if (r && r.error) throw httpError(502, '停止失败: ' + (r.error.message || r.error.code));
+  }
+  if (c.intelSessionId) { // 情报路一并停:手动停止意味着操作员不要这题继续跑
+    zc.req('session/stop', { sessionId: c.intelSessionId }, 8000).catch(() => {});
+    sessions.delete(c.intelSessionId);
+    c.intelSessionId = null;
   }
   const s = sessions.get(c.sessionId);
   if (s) s.turnOpen = false;
@@ -1120,6 +1238,7 @@ route('GET', /^\/api\/state$/, async (req, res) => {
     boards: store.boards, challenges, variants,
     config: { port: cfg.port, zcodeCli: cfg.zcodeCli, workspace: cfg.workspace, defaultModel: cfg.defaultModel,
       defaultMode: cfg.defaultMode, maxConcurrent: cfg.maxConcurrent, flagRegex: cfg.flagRegex, ringBufferKB: cfg.ringBufferKB,
+      intelEnabled: !!cfg.intelEnabled,
       tokenMasked: cfg.token.slice(0, 4) + '…' + cfg.token.slice(-4) },
     stats: {
       total: store.challenges.length,
@@ -1206,9 +1325,14 @@ route('DELETE', /^\/api\/challenges\/(c_[0-9a-f]+)$/, async (req, res, m) => {
   const c = challengeById(m[1]); if (!c) throw httpError(404, '题目不存在');
   if (turnActive(c) || dispatches.has(c.id) || uploads.has(c.id)) throw httpError(409, '派发、回合或上传进行中，请结束后删除');
   const qi = queue.indexOf(c.id); if (qi >= 0) queue.splice(qi, 1);
+  const iq = intelQueue.indexOf(c.id); if (iq >= 0) intelQueue.splice(iq, 1);
   indexer.deleteTask(c);
   flushLogBuf(c);
   sessions.delete(c.sessionId);
+  if (c.intelSessionId) { // 情报会话同停同清
+    zc.req('session/stop', { sessionId: c.intelSessionId }, 8000).catch(() => {});
+    sessions.delete(c.intelSessionId);
+  }
   logTailCache.delete(c.id);
   store.challenges = store.challenges.filter(x => x.id !== c.id);
   if (c.sessionId) sidIndex.delete(c.sessionId); // 唯一的数组删除点:sidIndex 不做存在性校验,幽灵条目必须在此清除
@@ -1365,6 +1489,7 @@ route('PUT', /^\/api\/config$/, async (req, res) => {
   if (body.maxConcurrent !== undefined) { const n = Number(body.maxConcurrent); if (!Number.isInteger(n) || n < 1 || n > 16) throw httpError(400, 'maxConcurrent 非法'); cfg.maxConcurrent = n; }
   if (body.flagRegex !== undefined) { try { new RegExp(body.flagRegex); } catch (e) { throw httpError(400, '正则非法: ' + e.message); } cfg.flagRegex = String(body.flagRegex); }
   if (body.ringBufferKB !== undefined) { const n = Number(body.ringBufferKB); if (!Number.isInteger(n) || n < 16 || n > 4096) throw httpError(400, 'ringBufferKB 非法'); cfg.ringBufferKB = n; }
+  if (body.intelEnabled !== undefined) cfg.intelEnabled = !!body.intelEnabled;
   if (body.defaultModel !== undefined && body.defaultModel) {
     const d = body.defaultModel;
     if (!d.providerId || !d.modelId) throw httpError(400, 'defaultModel 需 providerId/modelId');

@@ -181,6 +181,12 @@ POST /api/challenges/:id/dispatch
    probe/full-row-test.cjs 为可执行参考；provider 固定 'glm'，host_id/project_id/root_path
    抄同工作区 session_ 原生行）
 ⑧ status=running，广播 SSE
+⑨ 并行情报路（可选，config.intelEnabled，设置页开关）：主会话 send 成功后立即并行开一路
+   检索会话（create → subscribe+setMode 并行 → send 检索提示词），判断是否公开原题并把
+   writeup 要点写入 `tasks/<题名>/intel.md`。独立小闸最多同时 2 路（不占解题并发槽），满员
+   FIFO 排队。红线：intel 会话事件不喂 flagwin（writeup 正文满是 flag 样例，会误判 solved）、
+   不驱动主卡片状态机；产物就绪后若主会话空闲自动续喂注入（intel 完成 / 主回合结束双向检查）；
+   stop 与删除题目时同停 intel 会话。已实测：probe/intel-smoke.cjs（双会话同起、同停）。
 ```
 
 ### 5.3 实时指挥
