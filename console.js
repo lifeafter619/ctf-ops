@@ -589,7 +589,10 @@ function makeFlagWindow(regexStr) {
         const confirmed = m[1] === 'FLAG', seen = confirmed ? real : sus;
         if (!seen.has(m[2])) { seen.add(m[2]); out.push({ kind: confirmed ? 'flag' : 'suspect', value: m[2] }); }
       }
+      // 显式归零,让"每 feed 从头全量扫"不依赖 exec 匹配失败时 lastIndex 自动归零的隐式语义
+      // (未来若在循环内提前退出仍安全);跨 delta 的匹配靠 win 保留尾 1024 字符衔接,重复命中由 Set 去重。
       const r2 = re2for(regexStr);
+      r2.lastIndex = 0;
       while ((m = r2.exec(win))) {                                              // 通道② 疑似
         if (!m[0]) { r2.lastIndex++; continue; }
         if (!sus.has(m[0]) && !real.has(m[0])) { sus.add(m[0]); out.push({ kind: 'suspect', value: m[0] }); }
@@ -702,6 +705,7 @@ function flushLogBuf(c, atSid) {
       written += count;
     }
     s.logBuf = ''; s.logWrittenBytes = 0;
+    if (!atSid) markReleasable(c); // 落盘成功且终态(如 stopChallenge 路径):标记待释放
     if (s.logWriteError) { delete s.logWriteError; sseSend({ type: 'refresh' }); }
   } catch (e) {
     // Remove fully written UTF-8 characters; retain any partial character's byte offset for retry.
@@ -717,7 +721,20 @@ function flushLogBuf(c, atSid) {
 function flushAllLogs() {
   let challenges;
   for (const [sid, s] of sessions) {
-    if (!s.logBuf) continue;
+    if (!s.logBuf) {
+      // 终态卡片释放 ring buffer(单题最大 4MB,整场赛事几十题会累积上百 MB):
+      // setStatus/flushLogBuf 在终态且无待写日志时打 _releasable 标记,这里只查带标记的条目,
+      // 其余条目保持零扫描 fast-path(见 regression "idle log flush avoids reading challenge entries")
+      if (s._releasable) {
+        challenges ||= new Map(store.challenges.map(c => [c.id, c]));
+        const c0 = challenges.get(s.challengeId);
+        if (c0 && sid === c0.sessionId && !turnActive(c0)
+          && (c0.status === 'solved' || c0.status === 'failed' || c0.status === 'interrupted')) sessions.delete(sid);
+        else if (c0 && sid !== c0.sessionId) sessions.delete(sid);
+        else s._releasable = false; // 条件暂不满足(如已续喂复活):清标记,回到零扫描路径
+      }
+      continue;
+    }
     // Build one lookup only when logs are pending; idle sessions need no challenge scans.
     challenges ||= new Map(store.challenges.map(c => [c.id, c]));
     const c = challenges.get(s.challengeId);
@@ -727,11 +744,21 @@ function flushAllLogs() {
 }
 setInterval(flushAllLogs, 200);
 
+// 终态且无回合无待写日志的会话条目可安全释放(内存治理,见 flushAllLogs 的 _releasable 分支)。
+// 只打标记不直接删:stopChallenge 在 setStatus 之后还要 pushLine 停止横幅,当场删会丢输出。
+function markReleasable(c) {
+  const s = sessions.get(c.sessionId);
+  if (!s) return;
+  s._releasable = !s.turnOpen && !s.logBuf
+    && (c.status === 'solved' || c.status === 'failed' || c.status === 'interrupted');
+}
+
 function setStatus(c, status, event, note) {
   c.status = status;
   if (event) addTimeline(c, event, note);
   indexer.updateTask(c);
   sseSend({ type: 'status', challengeId: c.id, sessionId: c.sessionId, data: status, active: c.status === 'running' || !!sessions.get(c.sessionId)?.turnOpen });
+  markReleasable(c);
   mirrorMeta(c);
   saveChallenges();
 }

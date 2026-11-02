@@ -1264,17 +1264,21 @@ function renderTermInc(t, box) {
   if (t.follow) box.scrollTop = box.scrollHeight;
 }
 function makeLn(s) { const d = el('div', 'ln'); setLine(d, s); return d; }
+// flagRegex 只在保存配置时变化,缓存编译结果;否则流式渲染每行都 new RegExp 一次(终端渲染热路径)
+let _flagReSrc = null, _flagRe = null;
 function setLine(ln, text) {
   ln.dataset.raw = text;
   const plain = esc(text);
   let h = '', cursor = 0;
-  try {
-    for (const m of text.matchAll(new RegExp(ST.config.flagRegex, 'g'))) {
+  const src = ST?.config?.flagRegex;
+  if (src !== _flagReSrc) { _flagReSrc = src; try { _flagRe = src ? new RegExp(src, 'g') : null; } catch { _flagRe = null; } }
+  if (_flagRe) {
+    for (const m of text.matchAll(_flagRe)) {
       if (!m[0]) continue;
       h += esc(text.slice(cursor, m.index)) + '<mark>' + esc(m[0]) + '</mark>'; cursor = m.index + m[0].length;
     }
-    h += esc(text.slice(cursor));
-  } catch { h = plain; }
+  }
+  h += esc(text.slice(cursor));
   if (/^\s*FLAG:/i.test(text)) { ln.className = 'ln flagline'; ln.innerHTML = '<mark>' + h + '</mark>'; }
   else if (h !== plain) { ln.className = 'ln'; ln.innerHTML = h; }
   else { ln.className = 'ln'; ln.textContent = text; }

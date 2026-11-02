@@ -1504,3 +1504,40 @@ test('redispatch resets the flag and the auto-writeup latch', async t => {
 });
 
 
+
+test('terminal sessions release their ring buffer while idle ones are kept', async t => {
+  const app = harness(t), c = app.add('release-me'), idle = app.add('keep-idle');
+  assert.equal((await api(app, 'PUT', '/api/config', { autoWriteup: false })).status, 200);
+  c.sessionId = 'sess_release'; c.status = 'running';
+  app.sessions.set(c.sessionId, { challengeId: c.id, rb: { push() {} }, flagwin: app.makeFlagWindow('flag\{[^}]+\}'), turnOpen: true });
+  app.appendDelta(c, 'working\n');
+  c.flag = 'flag{x}';
+  app.turnCompleted(c, null); // solved + 回合结束 → setStatus 打 _releasable 标记
+  assert.equal(c.status, 'solved');
+  assert.ok(app.sessions.has('sess_release'), '标记后等 flush tick,不立即删除');
+  app.flushAllLogs();
+  assert.equal(app.sessions.has('sess_release'), false, '终态条目应在 flush tick 释放');
+  // idle 是待续喂活跃态,条目保留
+  idle.sessionId = 'sess_idle'; idle.status = 'running';
+  app.sessions.set('sess_idle', { challengeId: idle.id, rb: { push() {} }, flagwin: app.makeFlagWindow('flag\{[^}]+\}'), turnOpen: true, seenEventAt: Date.now() });
+  app.turnCompleted(idle, null); // 无 flag → idle
+  assert.equal(idle.status, 'idle');
+  app.flushAllLogs();
+  assert.ok(app.sessions.has('sess_idle'), 'idle 条目保留供快照与续喂');
+  // 释放后的终态卡仍可续喂:trackSession 从磁盘日志重建
+  await app.feedChallenge(c, '一句话续喂');
+  assert.equal(c.status, 'running');
+  assert.ok(app.sessions.has('sess_release'));
+});
+
+test('suspect channel catches flags split across streaming deltas', t => {
+  const app = harness(t);
+  const win = app.makeFlagWindow('flag\\{[^}]+\\}');
+  const flat = hits => [...hits].map(hit => hit.kind + ':' + hit.value);
+  // 完整匹配恰好结束于增量末尾,再跨界拼接出新的 flag:两个都必须检出且只报一次
+  // (vm 沙箱返回的对象原型与主 realm 不同,只能比较标量,不能对返回数组 deepEqual)
+  assert.deepEqual(flat(win.feed('x'.repeat(1500) + 'flag{done}')), ['suspect:flag{done}']);
+  assert.deepEqual(flat(win.feed('flag{cro')), []);
+  assert.deepEqual(flat(win.feed('ss}\n' + 'y'.repeat(600))), ['suspect:flag{cross}']);
+  assert.deepEqual(flat(win.feed('again flag{done} tail')), [], '重复命中由 Set 去重');
+});
