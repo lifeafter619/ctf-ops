@@ -1374,6 +1374,52 @@ test('stale running cards are corrected even when no local turn is open', t => {
   assert.equal(fresh.status, 'running');
 });
 
+test('restarted state cannot trigger stale correction before reconcile finishes', t => {
+  const app = harness(t);
+  const c = app.add('last-run');
+  c.sessionId = 'sess_last'; c.status = 'running';
+  c._reconciledAt = Date.now() - 3600000;
+  app.store._save('challenges.json', app.store.challenges);
+  assert.ok(JSON.parse(fs.readFileSync(path.join(app.root, 'data', 'challenges.json'), 'utf8'))[0]._reconciledAt !== undefined);
+
+  app.store.load(); // 模拟重启读盘
+  const reloaded = app.store.challenges[0];
+  assert.equal(reloaded._reconciledAt, undefined, 'runtime-only fields must not survive a restart');
+
+  // correctStaleRunning 的 30s 首轮可能先于 reconcile(死会话最坏 3x15s 重试)到达:
+  // 未见 reconcile 盖章的卡片不允许被降级
+  app.correctStaleRunning();
+  assert.equal(reloaded.status, 'running');
+});
+
+test('reconcile stamps its jobs before slow subscribe retries begin', async t => {
+  const app = harness(t);
+  const c = app.add('slow-reconcile');
+  c.sessionId = 'sess_slow'; c.status = 'running';
+  let gate;
+  const blocked = new Promise(r => gate = r);
+  const original = app.zc.req;
+  app.zc.req = async (...args) => { await blocked; return original(...args); };
+  const run = app.reconcile();
+  app.correctStaleRunning(); // 对账仍在 subscribe 重试中
+  assert.equal(c.status, 'running', 'stale correction must not fire mid-reconcile');
+  assert.ok(c._reconciledAt > 0);
+  gate();
+  await run;
+  assert.equal(c.status, 'running'); // stub 的 subscribe 成功:对账恢复跟踪,不降级
+  assert.ok(app.sessions.has('sess_slow'));
+});
+
+test('updating the flag regex rebuilds detection for tracked sessions', async t => {
+  const app = harness(t);
+  const c = app.add('regex-hot');
+  await app.dispatchChallenge(c, true);
+  assert.equal((await api(app, 'PUT', '/api/config', { flagRegex: 'CTF\\{[^}]+\\}' })).status, 200);
+  app.appendDelta(c, 'CTF{hot_switch}\n');
+  assert.ok(c.timeline.some(e => e.event === 'suspect' && e.note === 'CTF{hot_switch}'),
+    'the new regex must apply to already tracked sessions without a redispatch');
+});
+
 test('a full queue accepts tasks without a connectivity precheck', async t => {
   const app = harness(t);
   app.store.config.maxConcurrent = 1;

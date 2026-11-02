@@ -143,6 +143,9 @@ const store = {
     this.config = Object.assign(defaultConfig(), readJson('config.json', {}));
     this.boards = readJson('boards.json', null) || JSON.parse(JSON.stringify(DEFAULT_BOARDS));
     this.challenges = readJson('challenges.json', []);
+    // `_` 前缀是运行时内部字段(如 _reconciledAt):跨重启残留会让 correctStaleRunning
+    // 在 reconcile 完成前按上次运行的时间戳误判卡片停滞(重启后必须重新对账计时)
+    for (const c of this.challenges) for (const k of Object.keys(c)) if (k.startsWith('_')) delete c[k];
     this.templates = readJson('templates.json', null) || DEFAULT_TEMPLATES();
     if (!Array.isArray(this.boards) || !Array.isArray(this.challenges) || !this.templates.byBoard)
       throw new Error('data/ 中的板块、题目或模板格式非法，请修复后重启');
@@ -1070,6 +1073,9 @@ async function reconcile() {
   // 设计§5.4:只对账 running/idle。solved/failed/interrupted 是终态,重启后死会话不应把它们改写
   // (重启必杀孤儿 app-server,全会话皆死,若纳入对账会把已解出的题回退成「已中断」)
   const jobs = store.challenges.filter(c => (c.status === 'running' || c.status === 'idle') && c.sessionId);
+  // 对账开始即计时:死会话最坏 3×15s 重试,任务多时单卡对账开始可能晚于 correctStaleRunning
+  // 的 30s 首轮;不先盖章会被它按"对账后 120s 无事件"提前降级
+  for (const c of jobs) c._reconciledAt = now();
   // 队列恢复
   for (const c of store.challenges) if (c.status === 'queued' && !queue.includes(c.id)) { queue.push(c.id); sseSend({ type: 'status', challengeId: c.id, data: 'queued' }); }
   // 4 路并发对账:死会话最坏 3 次重试×15s 超时+间隔,串行时 N 张卡能把恢复拖到分钟级;
@@ -1571,7 +1577,9 @@ route('PUT', /^\/api\/config$/, async (req, res) => {
   }
   if (body.defaultMode !== undefined) { if (!['yolo', 'build', 'plan'].includes(body.defaultMode)) throw httpError(400, 'defaultMode 非法'); cfg.defaultMode = body.defaultMode; }
   if (body.autoWriteup !== undefined) { if (typeof body.autoWriteup !== 'boolean') throw httpError(400, 'autoWriteup 必须为布尔值'); cfg.autoWriteup = body.autoWriteup; }
+  const flagRegexChanged = cfg.flagRegex !== store.config.flagRegex;
   store.config = cfg;
+  if (flagRegexChanged) for (const s of sessions.values()) s.flagwin = makeFlagWindow(cfg.flagRegex); // 已跟踪会话立即换新正则,不必重派发
   saveConfig(); sseSend({ type: 'refresh' });
   pump();
   json(res, 200, { ok: true, note: 'port/zcodeCli/workspace 变更后需重启 console.js 生效' });
