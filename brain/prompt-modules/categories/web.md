@@ -17,7 +17,7 @@
 - 复杂 Web 默认优先拿实现细节；不要长期靠前端猜业务。
 - 不清楚鉴权、签名、模板、插件、文件处理、导入导出时，把“源码/备份/映射文件”设为主目标。
 - 低噪声后缀：`bak,old,orig,zip,tar.gz,7z,rar,jar,war,sql,db,sqlite,yml,yaml,env,conf,config,ini,log,txt,map`。
-- 优先 `brain/tools/web_source_hunt.sh --url <target> --output <题目录>/artifacts/web-source-hunt-<ts>`；其次 `dirsearch/ffuf` 定向扫高价值后缀和常见备份名。
+- 优先 `bash brain/tools/web_source_hunt.sh --url <target> --state-dir <实际题目录> --output <实际题目录>/artifacts/web-source-hunt-<ts>`；输出目录须在本题 artifacts/ 内且为空，脚本缺 native Python/curl/dirsearch 时先报错。其次 `dirsearch/ffuf` 定向扫高价值后缀和常见备份名。
 - 源码/备份优先不等于无界爆破：首轮只做 L1/L2 小集合；1~2 轮无核心实现证据再扩大。
 - 升级到 L3 扫描前必须写清：当前假设、为什么 L1/L2 不够、并发/速率限制、输出目录和停止条件。
 - 拿到源码、`.map`、部署配置或备份说明后，立即切到“实现分析 → 最短漏洞链”，系统过路由、鉴权/签名/session/JWT、模板/插件/文件处理、内部服务/SSRF、配置/启动脚本、数据库 schema/seed/注释。

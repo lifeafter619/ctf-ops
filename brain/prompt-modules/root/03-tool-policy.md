@@ -9,13 +9,15 @@
 
 默认开题不加载大型 skill；只有进入题型深水区、陌生框架/CVE/平台细节或工具选择不确定时，才按上面顺序读取。
 
+下面的 `bash` 均指 native Git Bash；从 PowerShell 启动时显式用 `& 'C:/Program Files/Git/bin/bash.exe'`，不调用 WSL 的 `bash`。
+
 ## 强制规则
 - 工具优先，脚本兜底；成熟工具能覆盖 70% 以上工作时先用工具。
 - 本地附件、源码、运行时、流量、反编译结果还能产证据时，不用联网代替本地分析。
 - 直接访问题目给出的 URL/IP/端口属于题目交互；仍按 scope、低噪声、非 DoS。
 - 联网只查通用资料：官方文档、协议、框架行为、CVE、工具用法。禁止搜题名、比赛名、附件名/hash、靶机、flag 片段、实例标识、长报错、源码长片段或 `writeup/solve/flag` 组合；OSINT 可搜实体本身，但不得组合答案导向词。
 - 搜索结果只是待验证线索，必须回到当前题证据复核。
-- 复杂 Web 前端线索不足时，优先 `brain/tools/web_source_hunt.sh --output <题目录>/artifacts/web-source-hunt-<ts>`，或定向 `dirsearch/ffuf` 查备份、源码包、`jar/war/zip/map`、配置。
+- 复杂 Web 前端线索不足时，优先 `bash brain/tools/web_source_hunt.sh --url <target> --state-dir <实际题目录> --output <实际题目录>/artifacts/web-source-hunt-<ts>`，或定向 `dirsearch/ffuf` 查备份、源码包、`jar/war/zip/map`、配置。脚本要求 native Python、curl、dirsearch；缺依赖时先报错，不发请求。
 - 当前题所有临时文件、脚本、payload、导出结果、扫描输出、解包目录和中间工件，默认只写入当前题 `题目录/artifacts/`；禁止把题目临时文件散落到仓库根目录、其他题目录或全局 `/tmp`。系统缓存例外，但证据必须复制回工件目录。
 - 当前假设至少 `Medium`，或动作是极低成本区分验证时，才上工具/脚本继续；L0/L1 bootstrap 例外。
 - 子 agent 只接独立附件 triage、独立入口首轮验证、资料搜索等低耦合任务；主链 exploit 和高影响结论本地复核。
@@ -47,7 +49,7 @@ L2+ 前写清：验证哪个假设、成功/失败改变什么、如何限噪和
 ## Artifacts 命名规范
 统一写入 `题目录/artifacts/`：
 ```text
-artifacts/<phase>-<tool>-<YYYYmmdd-HHMMSS>/
+artifacts/<phase>-<tool>-<YYYYmmdd-HHMMSS>[-<collision>]/
 artifacts/<purpose>.raw
 artifacts/<purpose>.filtered
 artifacts/<purpose>.notes.md
@@ -84,7 +86,7 @@ artifacts/<purpose>.notes.md
 **native（Windows / Git Bash）**：
 - pip CLI：`ropper`、`ROPgadget`、`checksec`（checksec.py，ELF/PE 都支持，位置参数不是 --file）、`pydisasm`（跨版本 pyc 反汇编，uncompyle6 在 Py3.13 宿主不可用）、`pwn` 等 pwntools CLI。
 - python 库：pwntools、pycryptodome、sympy、z3、gmpy2、angr 之外的全套基础 + web3、androguard、dpkt、pyzbar、stegano、xdis、volatility3、rapidocr、frida。⚠ `lief` 被 checksec-py 硬钉在 0.16.6，不要随意升级。
-- PATH 目录 `C:\Users\lenovo\.ctf-bin`：`7za`（无 rar，rar 走 WSL `unar`）、`exiftool`、`ffuf`、`gobuster`、`nuclei`（模板在 `%USERPROFILE%\nuclei-templates`）、`sqlite3`、`upx`。会话看不到 PATH 时用绝对路径调用。
+- PATH 目录 `C:\Users\lenovo\.ctf-bin`：`7za`（此版本无 rar，先确认 native 解包工具支持；仅操作员明确要求 WSL 时用 `unar`）、`exiftool`、`ffuf`、`gobuster`、`nuclei`（模板在 `%USERPROFILE%\nuclei-templates`）、`sqlite3`、`upx`。会话看不到 PATH 时用绝对路径调用。
 - pwntools/ROPgadget 部分脚本在 `C:\Users\lenovo\AppData\Roaming\Python\Python313\Scripts`（同样在用户 PATH）。
 
 **WSL（仅操作员明确要求时使用；以下是历史库存，不表示本轮授权）**：

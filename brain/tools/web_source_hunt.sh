@@ -4,7 +4,8 @@ set -euo pipefail
 usage() {
   cat <<'EOF'
 Usage:
-  brain/tools/web_source_hunt.sh --url <target> --output <题目录>/artifacts/web-source-hunt-<ts> [--cookie <cookie>] [--header 'K: V']...
+  brain/tools/web_source_hunt.sh --url <target> --state-dir <题目录> --output <题目录>/artifacts/web-source-hunt-<ts> [--cookie <cookie>] [--header 'K: V']...
+  CTF_STATE_DIR may replace --state-dir. The task directory must already exist. Requires native Python, curl and dirsearch on PATH.
 
 Purpose:
   Low-noise source/backup-oriented enumeration for complex Web challenges.
@@ -12,11 +13,11 @@ Purpose:
   and other "implementation first" artifacts before broad brute-force.
 
 Examples:
-  brain/tools/web_source_hunt.sh --url https://target/ --output tasks/<题名>/artifacts/web-source-hunt-<ts>
-  brain/tools/web_source_hunt.sh --url https://target/ --output tasks/<题名>/artifacts/web-source-hunt-<ts> --cookie 'token=abc' --header 'X-Token: 1'
+  brain/tools/web_source_hunt.sh --url https://target/ --state-dir <实际题目录> --output <实际题目录>/artifacts/web-source-hunt-<ts>
+  brain/tools/web_source_hunt.sh --url https://target/ --state-dir <实际题目录> --output <实际题目录>/artifacts/web-source-hunt-<ts> --cookie 'token=abc' --header 'X-Token: 1'
 
 Output:
-  Writes artifacts under the output directory. The output directory must be inside the current task's 题目录/artifacts/:
+  Writes artifacts under a new or empty output directory inside the current task's 题目录/artifacts/:
     - fingerprint/
     - wordlist.txt
     - dirsearch.{json,txt}
@@ -27,6 +28,7 @@ EOF
 
 URL=""
 OUTDIR=""
+STATE_DIR="${CTF_STATE_DIR:-}"
 COOKIE=""
 HEADERS=()
 
@@ -38,6 +40,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --output|-o)
       OUTDIR="${2:-}"
+      shift 2
+      ;;
+    --state-dir)
+      STATE_DIR="${2:-}"
       shift 2
       ;;
     --cookie)
@@ -66,20 +72,45 @@ if [[ -z "$URL" ]]; then
   exit 1
 fi
 
-timestamp="$(date +%Y%m%d-%H%M%S)"
 if [[ -z "$OUTDIR" ]]; then
   echo "[!] --output is required and must point inside 题目录/artifacts/" >&2
   usage
   exit 1
 fi
 
-case "$OUTDIR" in
-  */artifacts/*|*/artifacts) ;;
-  *)
-    echo "[!] --output must be inside the current task's 题目录/artifacts/" >&2
+if [[ -z "$STATE_DIR" ]]; then
+  echo "[!] --state-dir or CTF_STATE_DIR is required" >&2
+  exit 1
+fi
+
+for prerequisite in python curl dirsearch; do
+  if ! command -v "$prerequisite" >/dev/null 2>&1; then
+    echo "[!] Missing native $prerequisite on PATH; make it available before running. If dirsearch is unavailable, use installed ffuf directly." >&2
     exit 1
-    ;;
-esac
+  fi
+done
+
+if command -v cygpath >/dev/null 2>&1; then
+  STATE_DIR="$(cygpath -am "$STATE_DIR")"
+  OUTDIR="$(cygpath -am "$OUTDIR")"
+fi
+OUTDIR="$(python -X utf8 - "$STATE_DIR" "$OUTDIR" <<'PY'
+from pathlib import Path
+import sys
+
+state = Path(sys.argv[1]).resolve()
+if not state.is_dir():
+    sys.exit('[!] --state-dir must name an existing task directory')
+artifacts = (state / 'artifacts').resolve()
+output = Path(sys.argv[2]).resolve()
+if artifacts == state or not artifacts.is_relative_to(state) or output == artifacts or not output.is_relative_to(artifacts):
+    sys.exit("[!] --output must stay inside the current task's artifacts directory, without symlink escapes")
+if output.exists() and (not output.is_dir() or any(output.iterdir())):
+    sys.exit('[!] Output directory is not empty; choose a new directory to preserve existing evidence')
+print(output.as_posix())
+PY
+)"
+URL="${URL%/}"
 
 mkdir -p "$OUTDIR/fingerprint"
 
@@ -162,7 +193,7 @@ Next analysis checklist once source/backup is found:
 8. Runtime memory or structure assumptions (WASM/plugin/FFI/unsafe paths)
 EOF
 
-curl_args=(-ksS --max-time 15)
+curl_args=(-ksS --max-time 10)
 if [[ -n "$COOKIE" ]]; then
   curl_args+=(-b "$COOKIE")
 fi
@@ -200,7 +231,10 @@ dirsearch_cmd=(
   --url "$URL"
   --wordlists "$WORDLIST"
   --extensions "$EXTS"
-  --threads 20
+  --force-extensions
+  --threads 10
+  --timeout 10
+  --max-rate 30
   --max-time 600
   --include-status 200,204,301,302,307,308,401,403
   --full-url

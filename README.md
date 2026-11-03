@@ -21,6 +21,7 @@ node console.js
 启动日志会打印带 token 的访问地址（本机 + 局域网），浏览器打开即用。首次访问输入 token。
 
 - 前置要求：`D:/Zcode/resources/glm/zcode.cjs` 存在且桌面版已登录（路径可在设置页改）。
+- 某些桌面安装包没有 CLI 所需的 `provider/zcode-builtin.json`；控制台在缺少随包配置、缓存 endpoint 来源唯一且没有显式 provider/endpoint 环境覆盖时，对子进程使用已有桌面 provider 缓存。不会修改全局环境或配置；没有可用缓存时仍需修复安装环境。
 - 运行时状态在 `data/`（config/boards/challenges/templates 首启自动生成），题目现场在 `tasks/<题名>/`。
 
 ## 功能
@@ -100,6 +101,10 @@ node --test probe/regression-test.cjs probe/brain-check.cjs
 ```
 
 `regression-test.cjs` 在临时目录验证 REST、调度并发、RPC 断开/写管道错误、状态与日志重试、流式候选/确认协议、模板升级、附件身份与路径边界、自定义字段合并及 SQLite 写入范围。`brain-check.cjs` 检查模块引用、验旗工具契约和 native 环境巡检。`ui-check.js` 是 Playwright 浏览器回归函数；拦截所有 API，检查 320–1920px 布局、主题、焦点、保存防重、慢模型加载、断线补日志、异步状态竞态、编辑顺序、令牌更新和终端内存上限，截图写入 `output/playwright/`。
+
+2026-11-02 审计与补充回归见 [审计记录](docs/audit-2026-11-02.md)。快速录入上传失败会保留文件并重试同一题；录入中冻结表单，编辑失败保留输入，派题等待保存结果。终端支持回看旧输出；首屏失败可通过持续提示重试。未保存修改与待重试附件只保留在当前页面内，刷新或关闭页面前需自行保留。
+
+Git Bash 工件脚本现在要求已存在的实际题目录；源码扫描使用 `--state-dir <实际题目录>` 或 `CTF_STATE_DIR`，输出须为本题 `artifacts/` 内的新目录或空目录。脚本先检查依赖和路径，拒绝越界链接及覆盖原证据；缺少 `dirsearch` 时可直接使用已安装的 `ffuf`。从 PowerShell 调用 Bash 时显式使用 native Git Bash 路径，避免命中 WSL 的 `bash.exe`。
 
 本机工具巡检：`powershell -NoProfile -File brain/tools/env-check.ps1`（`-Json` 输出结构化结果）。不安装工具、不改 PATH、不启动 WSL；Git Bash 的 `env-check.sh` 也默认只检查 native，显式提供发行版参数才检查 WSL。
 

@@ -12,7 +12,7 @@
 
 最少回写：`state.md` 记录当前主路径、confidence、下一步；`evidence.md` 记录 verified / ruled out / exact values / artifact index。低摩擦追加用：
 ```bash
-brain/tools/state_note.py --state-dir <题目录> --fact ... --artifact ... --conclusion ...
+python brain/tools/state_note.py --state-dir <实际题目录> --fact ... --artifact ... --conclusion ...
 ```
 
 ## Writeup 策略
@@ -59,7 +59,7 @@ brain/tools/state_note.py --state-dir <题目录> --fact ... --artifact ... --co
 推荐格式：**触发**（什么特征命中） / **手法**（最短验证链或利用步骤） / **闭环**（成功判断标准）。写入时更新 `brain/memory/index.md`，必要时更新 `brain/memory/{category}.md` 或 `brain/memory/cross-category.md`。现场清理不得删除 `brain/memory/`、writeup、evidence、checkpoints、artifacts。
 
 ## 环境检查
-只有操作员明确要求时执行；不要阻塞 flag 返回。
+解题中工具可用性不确定时，可按根规则运行只读 native 巡检：`powershell -NoProfile -File brain/tools/env-check.ps1`。下面的完整解后环境报告只在操作员明确要求时生成；不要阻塞 flag 返回。
 ```markdown
 ## 环境工具检查
 | 工具 | 状态 | 用途 | 安装命令 |

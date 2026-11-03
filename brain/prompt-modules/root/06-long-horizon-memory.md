@@ -73,7 +73,7 @@ artifacts/ 保存“关键原始证据”
 ## 自动回写与大输出
 验证结束、新入口/凭证/primitive/利用链结论、大输出初筛、confidence 变化、准备暂停/压缩/结束时回写。大输出先落地 `artifacts/` 再筛选；对话和 state 只留路径、筛选命令、命中位置、结论。
 
-artifacts 命名采用 `artifacts/<phase>-<tool>-<YYYYmmdd-HHMMSS>/`（可用 `brain/tools/new_artifact_dir.sh <phase> <tool> --state-dir <实际题目录>` 创建）；原始输出 `.raw`，筛选 `.filtered`，人工结论 `.notes.md`；同一工具多轮运行不得覆盖旧工件。轻量追加用 `python brain/tools/state_note.py --state-dir <实际题目录> ...`；旁支只写自己的工件，由主 Agent 合并 state/evidence。
+artifacts 命名采用 `artifacts/<phase>-<tool>-<YYYYmmdd-HHMMSS>[-<collision>]/`（可用 `bash brain/tools/new_artifact_dir.sh <phase> <tool> --state-dir <实际题目录>` 创建，同秒碰撞会追加编号）；原始输出 `.raw`，筛选 `.filtered`，人工结论 `.notes.md`；同一工具多轮运行不得覆盖旧工件。轻量追加用 `python brain/tools/state_note.py --state-dir <实际题目录> ...`；旁支只写自己的工件，由主 Agent 合并 state/evidence。
 
 ## 上下文压力处理
 满足任两项触发：多轮大输出、多分支多 payload、最近总结明显压缩细节、接下来依赖大量旧证据、准备暂停/切题。触发后更新 `state.md`、`evidence.md`，写 checkpoint，并在输出里提示：

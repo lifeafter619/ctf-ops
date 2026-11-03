@@ -6,9 +6,10 @@ usage() {
 Usage:
   brain/tools/new_artifact_dir.sh <phase> <tool> [--state-dir <dir>]
   CTF_STATE_DIR=<题目录> brain/tools/new_artifact_dir.sh triage file
+  Requires an existing task directory and native Python on PATH.
 
 Creates and prints:
-  <题目录>/artifacts/<phase>-<tool>-<YYYYmmdd-HHMMSS>/
+  <题目录>/artifacts/<phase>-<tool>-<YYYYmmdd-HHMMSS>[-<collision>]/
 
 Phase suggestions: triage, enum, exploit, decode, solve, evidence
 EOF
@@ -55,6 +56,36 @@ sanitize() {
 phase="$(sanitize "$PHASE")"
 tool="$(sanitize "$TOOL")"
 ts="$(date +%Y%m%d-%H%M%S)"
-dir="${STATE_DIR%/}/artifacts/${phase}-${tool}-${ts}"
-mkdir -p "$dir"
+if ! command -v python >/dev/null 2>&1; then
+  echo "[!] Native Python is required on PATH to validate the task directory" >&2
+  exit 1
+fi
+if command -v cygpath >/dev/null 2>&1; then
+  STATE_DIR="$(cygpath -am "$STATE_DIR")"
+fi
+artifacts="$(python -X utf8 - "$STATE_DIR" <<'PY'
+from pathlib import Path
+import sys
+
+state = Path(sys.argv[1]).resolve()
+if not state.is_dir():
+    sys.exit('[!] --state-dir must name an existing task directory')
+artifacts = (state / 'artifacts').resolve()
+if artifacts == state or not artifacts.is_relative_to(state):
+    sys.exit('[!] Artifacts directory must stay inside the current task, without symlink escapes')
+print(artifacts.as_posix())
+PY
+)"
+mkdir -p "$artifacts"
+base="$artifacts/${phase}-${tool}-${ts}"
+dir="$base"
+suffix=0
+while ! mkdir "$dir" 2>/dev/null; do
+  if [[ ! -e "$dir" && ! -L "$dir" ]]; then
+    echo "[!] Cannot create artifact directory: $dir" >&2
+    exit 1
+  fi
+  suffix=$((suffix + 1))
+  dir="$base-$suffix"
+done
 printf '%s\n' "$dir"
