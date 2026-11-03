@@ -19,14 +19,15 @@ function harness(t, options = {}) {
   const boundary = source.lastIndexOf('\nstore.load();');
   assert.ok(boundary > 0);
   const context = vm.createContext({
-    __dirname: root, Buffer, URL, console: { log() {}, error() {} }, process,
+    __dirname: root, Buffer, URL, console: { log() {}, error() {} }, process: options.process || process,
     require: name => name === 'os' ? { ...os, homedir: () => root }
       : name === 'fs' && options.fs ? options.fs
-      : name === 'child_process' && options.spawn ? { spawn: options.spawn } : require(name),
+      : name === 'child_process' && (options.spawn || options.exec) ? { ...require(name),
+        ...(options.spawn ? { spawn: options.spawn } : {}), ...(options.exec ? { exec: options.exec } : {}) } : require(name),
     setTimeout: (fn, ms) => { const timer = setTimeout(fn, ms); timers.add(timer); return timer; },
     clearTimeout, setInterval: (fn, ms) => { intervals.set(ms, fn); return 0; }, clearInterval,
   });
-  const app = vm.runInContext(source.slice(0, boundary) + '\n({store, zc, ZcClient, RingBuf, sessions, queue, indexer, server, INDEX_REQUIRED_COLS, T_GLOBAL, DEFAULT_TEMPLATES, renderPrompt, precheckModel, makeFlagWindow, newChallenge, mirrorMeta, dispatchChallenge, stopChallenge, feedChallenge, turnStarted, turnCompleted, appendDelta, flushAllLogs, reconcile, correctStaleRunning, sseClients, sseSend, autoWriteup})', context);
+  const app = vm.runInContext(source.slice(0, boundary) + '\n({store, zc, ZcClient, RingBuf, sessions, queue, indexer, server, INDEX_REQUIRED_COLS, T_GLOBAL, DEFAULT_TEMPLATES, renderPrompt, precheckModel, makeFlagWindow, newChallenge, mirrorMeta, dispatchChallenge, stopChallenge, feedChallenge, turnStarted, turnCompleted, appendDelta, flushAllLogs, reconcile, correctStaleRunning, sseClients, sseSend, autoWriteup, killOrphanAppServer, sidIndex, challengeBySession})', context);
   app.store.load();
   app.indexer.ok = false;
   app.zc.down = false;
@@ -118,6 +119,54 @@ test('child process errors reject pending RPCs and restart only once', async t =
   assert.equal(app.zc.pending.size, 0); assert.equal(app.zc.down, true);
 });
 
+test('missing bundled provider config can reuse the existing desktop cache for only the child process', t => {
+  let options;
+  const child = childFixture(), app = harness(t, { spawn: (_command, _args, supplied) => { options = supplied; return child; } });
+  const cache = path.join(app.root, '.zcode/v2/runtime/provider/windows-x86_64/3.16.3/endpoint-fixture/zcode-builtin.json');
+  fs.mkdirSync(path.dirname(cache), { recursive: true });
+  fs.writeFileSync(cache, JSON.stringify({ schemaVersion: 1, config: {} }));
+  const before = process.env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE;
+  app.zc.wantUp = true; app.zc._spawnProc();
+  assert.equal(options.env?.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE, cache);
+  assert.equal(options.env?.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE, path.join(app.root, '.zcode/v2/provider_config.json'));
+  assert.equal(process.env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE, before);
+});
+
+test('provider fallback leaves a bundled config and ambiguous desktop endpoints untouched', t => {
+  for (const bundled of [true, false]) {
+    let options;
+    const child = childFixture(), app = harness(t, { spawn: (_command, _args, supplied) => { options = supplied; return child; } });
+    app.store.config.zcodeCli = path.join(app.root, 'runtime/zcode.cjs');
+    if (bundled) {
+      const file = path.join(app.root, 'runtime/provider/zcode-builtin.json');
+      fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, '{}');
+    }
+    for (const endpoint of ['endpoint-first', 'endpoint-second']) {
+      const file = path.join(app.root, '.zcode/v2/runtime/provider/windows-x86_64/3.16.3', endpoint, 'zcode-builtin.json');
+      fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, JSON.stringify({ schemaVersion: 1, config: {} }));
+    }
+    app.zc.wantUp = true; app.zc._spawnProc();
+    assert.equal(options.env?.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE, process.env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE);
+  }
+});
+
+test('provider fallback preserves explicitly supplied config paths and endpoint environments', t => {
+  for (const overrides of [
+    { ZCODE_BUILTIN_PROVIDER_CONFIG_FILE: 'explicit-builtin.json', ZCODE_PERSONAL_PROVIDER_CONFIG_FILE: 'explicit-personal.json' },
+    { ZCODE_PRODUCTION_BASE_URL: 'https://configured.example.invalid' },
+    { ZCODE_ENV: ' TEST ' },
+  ]) {
+    let options;
+    const child = childFixture(), env = { ...process.env, ...overrides };
+    const app = harness(t, { process: { ...process, env }, spawn: (_command, _args, supplied) => { options = supplied; return child; } });
+    const cache = path.join(app.root, '.zcode/v2/runtime/provider/windows-x86_64/3.16.3/endpoint-fixture/zcode-builtin.json');
+    fs.mkdirSync(path.dirname(cache), { recursive: true }); fs.writeFileSync(cache, JSON.stringify({ config: {} }));
+    app.zc.wantUp = true; app.zc._spawnProc();
+    assert.equal(options.env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE, env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE);
+    assert.equal(options.env.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE, env.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE);
+  }
+});
+
 test('stdin stream failures cannot escape the RPC client', async t => {
   const child = childFixture(), app = harness(t, { spawn: () => child });
   app.zc.req = app.ZcClient.prototype.req;
@@ -137,6 +186,46 @@ test('asynchronous stdin write errors fail the RPC immediately', async t => {
   app.zc.proc = { stdin: { write(_line, callback) { if (callback) queueMicrotask(() => callback(new Error('broken pipe'))); } } };
   await assert.rejects(app.zc.req('fixture/request', {}, 30), error => error.code === 'WRITE');
   assert.equal(app.zc.pending.size, 0);
+});
+
+test('orphan cleanup only kills the exact configured app-server process', async t => {
+  const cli = 'D:/fixture/zcode.cjs', executable = 'C:/fixture/node.exe';
+  for (const [commandLine, expected] of [
+    ['"C:/fixture/node.exe" "D:/other/zcode.cjs" app-server', false],
+    ['"C:/fixture/node.exe" "D:/fixture/zcode.cjs" provider list', false],
+    ['"C:/fixture/node.exe" "D:/fixture/zcode.cjs.old" app-server', false],
+    ['"C:/fixture/other.exe" "D:/fixture/zcode.cjs" app-server', false],
+    ['"C:/FIXTURE/NODE.EXE" "D:/fixture/other/../zcode.cjs" "app-server"', true],
+    ['C:/fixture/node.exe D:/fixture/zcode.cjs app-server', true],
+  ]) {
+    const killed = [], app = harness(t, { process: { pid: 999999, execPath: executable, kill(pid) { killed.push(pid); } },
+      exec(_command, _options, callback) { callback(null, commandLine); } });
+    app.store.config.zcodeCli = cli;
+    fs.writeFileSync(path.join(app.root, 'data', 'appserver.pid'), '4242');
+    await new Promise(resolve => app.killOrphanAppServer(resolve));
+    assert.deepEqual(killed, expected ? [4242] : [], commandLine);
+  }
+});
+
+test('orphan cleanup supports quoted configured paths containing spaces', async t => {
+  const killed = [], app = harness(t, { process: { pid: 999999, execPath: 'C:/Program Files/fixture/node.exe', kill(pid) { killed.push(pid); } },
+    exec(_command, _options, callback) { callback(null, '"C:/Program Files/fixture/node.exe" "D:/Fixture Tools/zcode.cjs" app-server'); } });
+  app.store.config.zcodeCli = 'D:/Fixture Tools/zcode.cjs';
+  fs.writeFileSync(path.join(app.root, 'data', 'appserver.pid'), '4242');
+  await new Promise(resolve => app.killOrphanAppServer(resolve));
+  assert.deepEqual(killed, [4242]);
+});
+
+test('orphan cleanup rejects invalid process identifiers before querying or killing', async t => {
+  for (const pid of ['0', '-42', '1.5', '9007199254740992', 'garbage', '999999']) {
+    const killed = []; let queried = 0;
+    const app = harness(t, { process: { pid: 999999, execPath: 'C:/fixture/node.exe', kill(value) { killed.push(value); } },
+      exec(_command, _options, callback) { queried++; callback(null, '"C:/fixture/node.exe" "D:/fixture/zcode.cjs" app-server'); } });
+    app.store.config.zcodeCli = 'D:/fixture/zcode.cjs';
+    fs.writeFileSync(path.join(app.root, 'data', 'appserver.pid'), pid);
+    await new Promise(resolve => app.killOrphanAppServer(resolve));
+    assert.equal(queried, 0, pid); assert.deepEqual(killed, [], pid);
+  }
 });
 
 test('oversized unterminated RPC input closes only the faulty child', async t => {
@@ -499,6 +588,216 @@ test('events preceding session/send response are retained', async t => {
   assert.equal(c.status, 'solved'); assert.equal(c.flag, 'flag{early}');
 });
 
+test('dispatch timeouts retain a session whose output already confirmed the turn', async t => {
+  for (const output of ['working\n', 'FLAG: result{dispatch_timeout}\n']) {
+    const app = harness(t), c = app.add('dispatch-timeout');
+    app.store.config.autoWriteup = false;
+    const original = app.zc.req;
+    let stopped = false;
+    app.zc.req = async (method, params) => {
+      if (method === 'session/send') {
+        app.appendDelta(c, output);
+        throw { code: 'TIMEOUT', message: 'fixture late send timeout' };
+      }
+      if (method === 'session/stop') stopped = true;
+      return original(method, params);
+    };
+    await app.dispatchChallenge(c, true);
+    assert.ok(c.sessionId);
+    assert.equal(c.status, output.startsWith('FLAG:') ? 'solved' : 'running');
+    assert.equal(stopped, false);
+    assert.equal(app.sessions.get(c.sessionId).turnOpen, true);
+    app.turnCompleted(c);
+    assert.equal(c.status, c.flag ? 'solved' : 'idle');
+  }
+});
+
+test('dispatch timeouts without session events still roll back', async t => {
+  const app = harness(t), c = app.add('dispatch-no-events'), original = app.zc.req;
+  app.zc.req = async (method, params) => {
+    if (method === 'session/send') throw { code: 'TIMEOUT', message: 'fixture no output timeout' };
+    return original(method, params);
+  };
+  await assert.rejects(app.dispatchChallenge(c, true));
+  assert.equal(c.status, 'draft'); assert.equal(c.sessionId, null);
+});
+
+test('process death before a dispatch acknowledgement cannot erase a verified flag', async t => {
+  const app = harness(t), c = app.add('dispatch-process-death'), original = app.zc.req;
+  app.store.config.autoWriteup = false;
+  const indexed = [];
+  app.indexer.insertTask = (_challenge, sid) => indexed.push(sid);
+  app.zc.req = async (method, params) => {
+    if (method === 'session/send') {
+      app.appendDelta(c, 'FLAG: result{dispatch_process_death}\n');
+      app.zc.down = true; app.zc.onDeath();
+      throw { code: 'PROC_DEAD', message: 'fixture process death' };
+    }
+    return original(method, params);
+  };
+  await assert.rejects(app.dispatchChallenge(c, true));
+  assert.equal(c.status, 'solved'); assert.equal(c.flag, 'result{dispatch_process_death}');
+  assert.ok(c.sessionId);
+  assert.ok(c.dispatchedAt > 0); assert.deepEqual(indexed, [c.sessionId]);
+  const state = (await api(app, 'GET', '/api/state')).body.challenges[0];
+  assert.equal(state.turnActive, false); assert.match(state.logTail, /dispatch_process_death/);
+});
+
+test('automatic writeup waits for initialization when a solving turn ends before send acknowledgement', async t => {
+  const app = harness(t), c = app.add('early-writeup'), original = app.zc.req;
+  const sends = [];
+  app.zc.req = async (method, params) => {
+    if (method === 'session/send') {
+      sends.push(params.content);
+      if (sends.length === 1) {
+        app.appendDelta(c, 'FLAG: result{early_writeup}\n');
+        app.turnCompleted(c);
+      }
+    }
+    return original(method, params);
+  };
+  await app.dispatchChallenge(c, true);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(sends.length, 2);
+  assert.match(sends[1], /控制台收尾指令/);
+  assert.equal(c.wpFed, true);
+});
+
+test('reconciliation retains output and completion arriving before subscribe response', async t => {
+  const app = harness(t), c = app.add('reconcile-early-events');
+  app.store.config.autoWriteup = false;
+  c.sessionId = 'sess_recovered'; c.status = 'running';
+  app.zc.subscribe = async sid => {
+    app.zc.notifyHandler({ method: 'session/event', params: { sessionId: sid, type: 'model.streaming', payload: { kind: 'text_delta', delta: 'recovered output\n' } } });
+    app.zc.notifyHandler({ method: 'session/event', params: { sessionId: sid, type: 'turn.completed' } });
+  };
+  await app.reconcile();
+  assert.equal(c.status, 'idle');
+  assert.equal(app.sessions.get(c.sessionId).turnOpen, false);
+  assert.match((await api(app, 'GET', '/api/state')).body.challenges[0].logTail, /recovered output/);
+});
+
+test('a desktop turn recreates a released terminal tracker and retains output', async t => {
+  const app = harness(t), c = app.add('desktop-after-release');
+  app.store.config.autoWriteup = false;
+  await app.dispatchChallenge(c, true);
+  app.appendDelta(c, 'FLAG: result{released_tracker}\n');
+  app.turnCompleted(c); app.flushAllLogs();
+  assert.equal(app.sessions.has(c.sessionId), false);
+  app.zc.notifyHandler({ method: 'session/event', params: { sessionId: c.sessionId, type: 'turn.started' } });
+  app.zc.notifyHandler({ method: 'session/event', params: { sessionId: c.sessionId, type: 'model.streaming', payload: { kind: 'text_delta', delta: 'desktop continuation\n' } } });
+  const state = (await api(app, 'GET', '/api/state')).body.challenges[0];
+  assert.equal(state.status, 'running'); assert.equal(state.turnActive, true);
+  assert.match(state.logTail, /desktop continuation/);
+  app.turnCompleted(c);
+  assert.equal(c.status, 'solved');
+});
+
+test('queue recovery validates task paths before creating any session', async t => {
+  const app = harness(t), c = app.add('queued-unsafe-directory'), original = app.zc.req;
+  c.status = 'queued'; c.dir = '../outside-task';
+  let created = 0;
+  app.zc.req = async (method, params) => { if (method === 'session/create') created++; return original(method, params); };
+  await app.reconcile(); await new Promise(resolve => setImmediate(resolve));
+  assert.equal(created, 0); assert.equal(c.sessionId, null);
+  assert.equal(c.status, 'draft');
+  assert.equal(fs.existsSync(path.join(app.root, 'outside-task')), false);
+});
+
+for (const phase of ['precheck', 'create', 'subscribe']) {
+  for (const completed of [false, true]) {
+    test(`redispatch preserves an external ${completed ? 'completed' : 'active'} turn during ${phase}`, async t => {
+      const app = harness(t), c = app.add('external-' + phase + '-' + completed);
+      app.store.config.autoWriteup = false;
+      await app.dispatchChallenge(c, true); app.turnCompleted(c);
+      const oldSid = c.sessionId, entered = deferred(), release = deferred(), original = app.zc.req;
+      const blockedMethod = { precheck: 'provider/testModelConnectivity', create: 'session/create', subscribe: 'session/subscribe' }[phase];
+      const created = [], stopped = [];
+      app.zc.req = async (method, params) => {
+        if (method === blockedMethod) { entered.resolve(); await release.promise; }
+        const response = method === 'provider/testModelConnectivity' ? { result: { success: true } } : await original(method, params);
+        if (method === 'session/create') created.push(response.result.session.sessionId);
+        if (method === 'session/stop') stopped.push(params.sessionId);
+        return response;
+      };
+      const pending = app.dispatchChallenge(c, phase !== 'precheck').catch(error => error);
+      await entered.promise;
+      app.zc.notifyHandler({ method: 'session/event', params: { sessionId: oldSid, type: 'turn.started' } });
+      app.zc.notifyHandler({ method: 'session/event', params: { sessionId: oldSid, type: 'model.streaming', payload: { kind: 'text_delta', delta: 'FLAG: result{external_during_wait}\n' } } });
+      if (completed) app.turnCompleted(c);
+      release.resolve(); const result = await pending;
+      assert.equal(result.status, 409);
+      assert.equal(c.sessionId, oldSid); assert.equal(c.flag, 'result{external_during_wait}');
+      assert.equal(c.status, 'solved'); assert.equal(app.sessions.get(oldSid).turnOpen, !completed);
+      assert.deepEqual(stopped, created, 'only the unused new session may be stopped');
+      app.zc.notifyHandler({ method: 'session/event', params: { sessionId: oldSid, type: 'model.streaming', payload: { kind: 'text_delta', delta: 'retained desktop output\n' } } });
+      assert.match((await api(app, 'GET', '/api/state')).body.challenges[0].logTail, /retained desktop output/);
+    });
+  }
+}
+
+for (const resumed of [false, true]) {
+  test(`redispatch ${resumed ? 'rejects a revived turn' : 'allows tracker release'} during precheck`, async t => {
+    const app = harness(t), c = app.add('released-precheck-' + resumed), original = app.zc.req;
+    app.store.config.autoWriteup = false;
+    await app.dispatchChallenge(c, true);
+    app.appendDelta(c, 'FLAG: result{before_release}\n'); app.turnCompleted(c);
+    const oldSid = c.sessionId, entered = deferred(), release = deferred();
+    app.zc.req = async (method, params) => {
+      if (method === 'provider/testModelConnectivity') { entered.resolve(); await release.promise; return { result: { success: true } }; }
+      return original(method, params);
+    };
+    const pending = app.dispatchChallenge(c, false).catch(error => error);
+    await entered.promise; app.flushAllLogs();
+    assert.equal(app.sessions.has(oldSid), false);
+    if (resumed) { app.turnStarted(c); app.turnCompleted(c); }
+    release.resolve(); const result = await pending;
+    if (resumed) {
+      assert.equal(result.status, 409); assert.equal(c.sessionId, oldSid);
+      assert.equal(c.flag, 'result{before_release}');
+    } else {
+      assert.equal(result.ok, true); assert.notEqual(c.sessionId, oldSid);
+    }
+  });
+}
+
+test('process death during redispatch initialization cannot revive the old idle session', async t => {
+  const app = harness(t), c = app.add('dead-old-session'), original = app.zc.req, entered = deferred(), release = deferred();
+  await app.dispatchChallenge(c, true); app.turnCompleted(c);
+  const oldSid = c.sessionId;
+  app.zc.req = async (method, params) => {
+    if (method === 'session/create') { entered.resolve(); await release.promise; throw { code: 'PROC_DEAD', message: 'fixture process death' }; }
+    return original(method, params);
+  };
+  const pending = app.dispatchChallenge(c, true).catch(error => error);
+  await entered.promise; app.zc.down = true; app.zc.onDeath(); release.resolve();
+  const result = await pending;
+  assert.equal(result.code, 'PROC_DEAD'); assert.equal(c.status, 'interrupted');
+  assert.equal(c.sessionId, oldSid); assert.equal(app.sessions.has(oldSid), false);
+});
+
+for (const phase of ['precheck', 'create']) {
+  test(`an external solve during cancelled ${phase} still starts automatic writeup`, async t => {
+    const app = harness(t), c = app.add('external-writeup-' + phase), original = app.zc.req, entered = deferred(), release = deferred();
+    await app.dispatchChallenge(c, true); app.turnCompleted(c);
+    const oldSid = c.sessionId, writeups = [];
+    app.zc.req = async (method, params) => {
+      if (method === (phase === 'precheck' ? 'provider/testModelConnectivity' : 'session/create')) { entered.resolve(); await release.promise; }
+      if (method === 'session/send') writeups.push(params);
+      return method === 'provider/testModelConnectivity' ? { result: { success: true } } : original(method, params);
+    };
+    const pending = app.dispatchChallenge(c, phase !== 'precheck').catch(error => error);
+    await entered.promise; app.turnStarted(c);
+    app.appendDelta(c, 'FLAG: result{external_writeup}\n'); app.turnCompleted(c);
+    assert.equal(writeups.length, 0);
+    release.resolve(); const result = await pending;
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(result.status, 409); assert.equal(c.sessionId, oldSid);
+    assert.equal(c.wpFed, true); assert.equal(writeups.length, 1);
+    assert.equal(writeups[0].sessionId, oldSid); assert.match(writeups[0].content, /控制台收尾指令/);
+  });
+}
+
 test('a solved task still running holds its concurrency slot', async t => {
   const app = harness(t);
   app.store.config.maxConcurrent = 1;
@@ -708,6 +1007,31 @@ test('an old reconciliation response cannot interrupt a newly dispatched session
   gate.resolve(); await recovery;
   assert.notEqual(newSid, oldSid); assert.equal(c.sessionId, newSid); assert.equal(c.status, 'running');
 });
+
+for (const source of ['continuation', 'desktop']) {
+  for (const failure of [false, true]) {
+    test(`old reconciliation ${failure ? 'failure' : 'success'} cannot change a newer ${source} turn on the same session`, async t => {
+      const app = harness(t), c = app.add('same-session-reconcile-' + source + '-' + failure), entered = deferred(), release = deferred();
+      app.store.config.autoWriteup = false;
+      await app.dispatchChallenge(c, true); app.turnCompleted(c);
+      const sid = c.sessionId;
+      app.zc.subscribe = async () => {
+        entered.resolve(); await release.promise;
+        if (failure) throw new Error('fixture old subscription failure');
+      };
+      const pending = app.reconcile();
+      await entered.promise; const reconciledAt = c._reconciledAt;
+      if (source === 'continuation') await app.feedChallenge(c, 'fresh continuation');
+      else app.turnStarted(c);
+      app.appendDelta(c, 'fresh turn output\n');
+      await new Promise(resolve => setTimeout(resolve, 5));
+      release.resolve(); await pending;
+      assert.equal(c.sessionId, sid); assert.equal(c.status, 'running');
+      assert.equal(app.sessions.get(sid).turnOpen, true);
+      assert.equal(c._reconciledAt, reconciledAt, 'an old subscription cannot restart the new turn recovery clock');
+    });
+  }
+}
 
 test('redispatch clears the flag belonging to the previous session', async t => {
   const app = harness(t);
@@ -1357,6 +1681,7 @@ test('feeding into an externally running turn adopts it instead of rolling back'
 
 test('stale running cards are corrected even when no local turn is open', t => {
   const app = harness(t);
+  app.store._reconciledAt = Date.now(); // 对账已完成,停滞校正才准入门
   const stale = (name, turnOpen) => {
     const c = app.add(name);
     c.sessionId = 'sess_stale_' + c.id; c.status = 'running';
@@ -1491,6 +1816,58 @@ test('automatic writeup can be disabled without changing verified flag handling'
   assert.equal(sends, 0); assert.equal(c.wpFed, false);
 });
 
+test('automatic writeup retains its latch after a timeout with delivered output', async t => {
+  const app = harness(t), c = app.add('delivered-writeup-timeout'), original = app.zc.req;
+  await app.dispatchChallenge(c, true);
+  let sends = 0;
+  app.zc.req = async (method, params) => {
+    if (method === 'session/send') {
+      sends++; app.appendDelta(c, 'writeup output before acknowledgement\n');
+      throw { code: 'TIMEOUT', message: 'fixture late acknowledgement timeout' };
+    }
+    return original(method, params);
+  };
+  app.appendDelta(c, 'FLAG: result{writeup_timeout}\n'); app.turnCompleted(c);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(c.wpFed, true); assert.equal(c.status, 'running');
+  app.turnCompleted(c); await new Promise(resolve => setImmediate(resolve));
+  assert.equal(sends, 1); assert.equal(c.status, 'solved');
+});
+
+test('automatic writeup without delivery resets its latch and can retry', async t => {
+  const app = harness(t), c = app.add('undelivered-writeup'), original = app.zc.req;
+  await app.dispatchChallenge(c, true);
+  let sends = 0;
+  app.zc.req = async (method, params) => {
+    if (method === 'session/send') {
+      if (++sends === 1) throw { code: 'TIMEOUT', message: 'fixture no delivery' };
+    }
+    return original(method, params);
+  };
+  app.appendDelta(c, 'FLAG: result{writeup_retry}\n'); app.turnCompleted(c);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(c.wpFed, false); assert.equal(c.status, 'solved');
+  app.autoWriteup(c); await new Promise(resolve => setImmediate(resolve));
+  assert.equal(sends, 2); assert.equal(c.wpFed, true);
+});
+
+test('late automatic writeup failures cannot reset a newer same-session turn latch', async t => {
+  const app = harness(t), c = app.add('same-session-writeup-latch'), original = app.zc.req, release = deferred();
+  await app.dispatchChallenge(c, true);
+  let writeups = 0;
+  app.zc.req = async (method, params) => {
+    if (method === 'session/send' && params.content.startsWith('控制台收尾指令')) { writeups++; return release.promise; }
+    return original(method, params);
+  };
+  app.appendDelta(c, 'FLAG: result{same_session_writeup}\n'); app.turnCompleted(c);
+  app.turnCompleted(c); await app.feedChallenge(c, 'manual continuation');
+  release.resolve({ error: { message: 'fixture old writeup failed' } });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(c.wpFed, true);
+  app.turnCompleted(c); await new Promise(resolve => setImmediate(resolve));
+  assert.equal(writeups, 1);
+});
+
 test('redispatch resets the flag and the auto-writeup latch', async t => {
   const app = harness(t), c = app.add('redispatch-wp');
   await app.dispatchChallenge(c, true);
@@ -1501,6 +1878,31 @@ test('redispatch resets the flag and the auto-writeup latch', async t => {
   await app.dispatchChallenge(c, true); // 重新派发 = 新会话新 flag
   assert.equal(c.flag, null);
   assert.equal(c.wpFed, false);
+});
+
+test('late automatic writeup responses cannot change a newly dispatched session', async t => {
+  for (const failed of [false, true]) {
+    const app = harness(t), c = app.add('late-writeup-' + failed), gate = deferred();
+    await app.dispatchChallenge(c, true);
+    const oldSid = c.sessionId, original = app.zc.req;
+    app.zc.req = async (method, params) => {
+      if (method === 'session/send' && params.sessionId === oldSid) {
+        await gate.promise;
+        if (failed) return { error: { message: 'fixture old writeup rejected' } };
+      }
+      return original(method, params);
+    };
+    app.appendDelta(c, 'FLAG: result{old_writeup}\n'); app.turnCompleted(c);
+    await app.stopChallenge(c); await app.dispatchChallenge(c, true);
+    app.appendDelta(c, 'FLAG: result{new_writeup}\n'); app.turnCompleted(c);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(c.wpFed, true);
+    const count = c.timeline.filter(entry => entry.event === 'auto-wp').length;
+    gate.resolve(); await new Promise(resolve => setImmediate(resolve));
+    assert.equal(c.wpFed, true, 'an old failure cannot reset the new writeup latch');
+    assert.equal(c.timeline.filter(entry => entry.event === 'auto-wp').length, count,
+      'an old success cannot add an event to the new session');
+  }
 });
 
 
@@ -1540,4 +1942,105 @@ test('suspect channel catches flags split across streaming deltas', t => {
   assert.deepEqual(flat(win.feed('flag{cro')), []);
   assert.deepEqual(flat(win.feed('ss}\n' + 'y'.repeat(600))), ['suspect:flag{cross}']);
   assert.deepEqual(flat(win.feed('again flag{done} tail')), [], '重复命中由 Set 去重');
+});
+
+test('a card that goes running after reconcile is reclaimed once its events stop', t => {
+  const app = harness(t);
+  app.store._reconciledAt = Date.now();
+  const late = app.add('late-running'), live = app.add('live-running');
+  const seed = (c, silenceMs) => {
+    c.sessionId = 'sess_' + c.dir; c.status = 'running';
+    app.sessions.set(c.sessionId, { rb: { push() {} }, flagwin: app.makeFlagWindow('nope'), turnOpen: false, seenEventAt: Date.now() - silenceMs });
+  };
+  seed(late, 200000); seed(live, 1000);
+  app.correctStaleRunning();
+  assert.equal(late.status, 'idle', 'a card dispatched after reconcile must not hold a slot forever');
+  assert.equal(live.status, 'running', 'recent events still prove liveness');
+});
+
+test('no stale correction happens before the first reconcile completes', t => {
+  const app = harness(t);
+  const c = app.add('pre-reconcile');
+  c.sessionId = 'sess_pre'; c.status = 'running';
+  app.sessions.set(c.sessionId, { rb: { push() {} }, flagwin: app.makeFlagWindow('nope'), turnOpen: false, seenEventAt: Date.now() - 3600000 });
+  app.correctStaleRunning();
+  assert.equal(c.status, 'running', 'reconcile has not stamped this process yet');
+  app.store._reconciledAt = Date.now();
+  app.correctStaleRunning();
+  assert.equal(c.status, 'idle');
+});
+
+test('redispatch drops the previous session from the hot index', async t => {
+  const app = harness(t), c = app.add('redispatch-index');
+  await app.dispatchChallenge(c, true);
+  const first = c.sessionId;
+  app.turnCompleted(c);
+  app.sidIndex.set(first, c);
+  await app.dispatchChallenge(c, true);
+  assert.notEqual(c.sessionId, first, 'redispatch must create a new session');
+  assert.equal(app.sidIndex.has(first), false, 'a dead session can never emit again, so its entry must go');
+  assert.equal(app.challengeBySession(first), undefined);
+});
+
+test('attachment uploads above the configured limit are rejected without leaving files', async t => {
+  const app = harness(t), c = app.add('upload-limit');
+  app.store.config.maxUploadMB = 1;
+  const oversize = Buffer.alloc(1024 * 1024 + 1, 0x61);
+  assert.equal((await api(app, 'PUT', '/api/challenges/' + c.id + '/attachments?name=big.bin', oversize)).status, 413);
+  assert.equal(fs.existsSync(path.join(app.root, 'tasks', c.dir, 'big.bin')), false);
+  assert.deepEqual(fs.readdirSync(path.join(app.root, 'tasks', c.dir)).filter(name => name.includes('.upload-')), []);
+  assert.equal(c.attachments.length, 0);
+  assert.equal((await api(app, 'PUT', '/api/challenges/' + c.id + '/attachments?name=ok.bin', 'payload')).status, 200);
+});
+
+test('deleting a task keeps its directory unless purgeDir is requested', async t => {
+  const app = harness(t);
+  const create = title => api(app, 'POST', '/api/challenges', { title, boardId: 'web', desc: '', url: '', extra: {} });
+
+  const kept = (await create('keep-dir')).body.challenge;
+  await api(app, 'PUT', '/api/challenges/' + kept.id + '/attachments?name=evidence.bin', 'payload');
+  assert.equal((await api(app, 'DELETE', '/api/challenges/' + kept.id)).status, 200);
+  assert.ok(fs.existsSync(path.join(app.root, 'tasks', 'keep-dir', 'evidence.bin')), 'default keeps the task scene');
+  const blocked = await create('keep-dir');
+  assert.equal(blocked.status, 409);
+  assert.match(blocked.body.error, /没有对应卡片/);
+
+  const purged = (await create('purge-dir')).body.challenge;
+  await api(app, 'PUT', '/api/challenges/' + purged.id + '/attachments?name=evidence.bin', 'payload');
+  assert.ok(fs.existsSync(path.join(app.root, 'tasks', 'purge-dir')));
+  assert.equal((await api(app, 'DELETE', '/api/challenges/' + purged.id + '?purgeDir=1')).status, 200);
+  assert.equal(fs.existsSync(path.join(app.root, 'tasks', 'purge-dir')), false);
+  assert.ok(fs.existsSync(path.join(app.root, 'tasks')), 'the tasks directory itself must survive');
+  assert.equal((await create('purge-dir')).status, 200, 'the same title can be entered again after a purge');
+});
+
+test('a task directory redirected to a sibling task is rejected and never purged', async t => {
+  const app = harness(t);
+  const a = app.add('junction-a'), b = app.add('junction-b');
+  fs.rmSync(path.join(app.root, 'tasks', a.dir), { recursive: true, force: true });
+  fs.symlinkSync(path.join(app.root, 'tasks', b.dir), path.join(app.root, 'tasks', a.dir), 'junction');
+  assert.equal((await api(app, 'PUT', '/api/challenges/' + a.id + '/attachments?name=evidence.bin', 'payload')).status, 403);
+  assert.equal(fs.existsSync(path.join(app.root, 'tasks', b.dir, 'evidence.bin')), false);
+  assert.equal((await api(app, 'DELETE', '/api/challenges/' + a.id + '?purgeDir=1')).status, 200);
+  assert.ok(fs.existsSync(path.join(app.root, 'tasks', b.dir)), 'purge must never follow a junction into a sibling task');
+});
+
+test('flag detection keeps its dedupe sets bounded', t => {
+  const app = harness(t), win = app.makeFlagWindow('flag\\{[^}]{1,64}\\}');
+  for (let i = 0; i < 300; i++) win.feed('\nFLAG: flag{cap_' + i + '}\n');
+  assert.equal(win.feed('\nFLAG: flag{cap_299}\n').length, 0, 'recent values stay deduped');
+  const evicted = win.feed('\nFLAG: flag{cap_0}\n');
+  assert.ok(evicted.some(hit => hit.kind === 'flag' && hit.value === 'flag{cap_0}'),
+    'oldest entries are evicted, so the set cannot grow without bound');
+});
+
+test('restart backoff keeps growing while the child dies immediately', t => {
+  const child = childFixture(), app = harness(t, { spawn: () => child });
+  app.zc.wantUp = true;
+  app.zc._spawnProc();
+  child.emit('exit', 1, null);
+  assert.equal(app.zc._backoff, 4000, 'first death doubles the 2s base');
+  app.zc._spawnProc();
+  child.emit('exit', 1, null);
+  assert.equal(app.zc._backoff, 8000, 'an immediate death must not reset the backoff to the base');
 });

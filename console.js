@@ -13,6 +13,7 @@ const crypto = require('crypto');
 const { spawn } = require('child_process');
 const { DatabaseSync } = require('node:sqlite');
 const { pipeline } = require('node:stream/promises');
+const { Transform } = require('node:stream');
 
 const ROOT = __dirname;
 const DATA_DIR = path.join(ROOT, 'data');
@@ -119,6 +120,7 @@ function defaultConfig() {
     maxConcurrent: 4,
     flagRegex: 'flag\\{[^}\\s]{1,64}\\}',
     ringBufferKB: 128,
+    maxUploadMB: 4096,   // 单个附件上限(MB);附件流式落盘,必须单独计量
     autoWriteup: true,
   };
 }
@@ -143,6 +145,7 @@ const store = {
     this.config = Object.assign(defaultConfig(), readJson('config.json', {}));
     this.boards = readJson('boards.json', null) || JSON.parse(JSON.stringify(DEFAULT_BOARDS));
     this.challenges = readJson('challenges.json', []);
+    this._reconciledAt = 0; // 对账闸:重启后必须重新计时,correctStaleRunning 据此准入
     // `_` 前缀是运行时内部字段(如 _reconciledAt):跨重启残留会让 correctStaleRunning
     // 在 reconcile 完成前按上次运行的时间戳误判卡片停滞(重启后必须重新对账计时)
     for (const c of this.challenges) for (const k of Object.keys(c)) if (k.startsWith('_')) delete c[k];
@@ -207,6 +210,10 @@ function checkedTaskDir(c, create = false) {
   const dir = fs.realpathSync(original), relative = path.relative(fs.realpathSync(TASKS_DIR), dir);
   if (!relative || relative === '..' || relative.startsWith('..' + path.sep) || path.isAbsolute(relative))
     throw httpError(403, '题目目录不在 tasks 内');
+  // 同层 junction(tasks/A 指向 tasks/B)realpath 仍落在 tasks/ 内,必须比对目录名才能拦住跨题重定向
+  const sameName = process.platform === 'win32'
+    ? relative.toLowerCase() === String(c.dir).toLowerCase() : relative === String(c.dir);
+  if (!sameName) throw httpError(403, '题目目录被重定向到其他目录');
   return dir;
 }
 
@@ -288,6 +295,31 @@ function mirrorMeta(c) {
 //    prompt_started/prompt_completed) 与 operation-event(kind=turn-started/turn-completed)
 // ---------------------------------------------------------------------------
 const RPC_MAX_LINE_CHARS = 8 * 1024 * 1024;
+function appServerEnv(cli) {
+  const env = { ...process.env };
+  if (env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE || env.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE
+    || env.ZCODE_BASE_URL || env.ZCODE_ENDPOINT_ORIGIN || env.ZCODE_PRODUCTION_BASE_URL || env.ZCODE_TEST_BASE_URL
+    || env.ZCODE_ENV?.trim().toLowerCase() === 'test') return env;
+  const entry = path.dirname(path.resolve(cli));
+  if ([path.join(entry, 'provider/zcode-builtin.json'), path.resolve(entry, '../../../../../config/provider/zcode-builtin.json')].some(file => fs.existsSync(file))) return env;
+  const home = env.ZCODE_DATA_BASE_DIR || os.homedir();
+  const cache = path.join(home, '.zcode/v2/runtime/provider/windows-x86_64');
+  try {
+    const files = fs.readdirSync(cache, { recursive: true }).filter(file => /(?:^|[\\/])endpoint-[^\\/]+[\\/]zcode-builtin\.json$/.test(file));
+    if (new Set(files.map(file => path.basename(path.dirname(file)))).size !== 1) return env;
+    const candidates = files.map(file => path.join(cache, file)).filter(file => {
+      try { const config = JSON.parse(fs.readFileSync(file, 'utf8')); return config?.config && typeof config.config === 'object' && !Array.isArray(config.config); }
+      catch { return false; }
+    }).sort((a, b) => fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs);
+    if (candidates.length) {
+      // Some desktop bundles omit provider/; reuse their cached config without changing global settings.
+      env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE = candidates[0];
+      env.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE = path.join(home, '.zcode/v2/provider_config.json');
+      log('[zc] 使用已有桌面 provider 缓存:', candidates[0]);
+    }
+  } catch (e) { if (e.code !== 'ENOENT') console.error('[zc] provider 缓存不可读:', e.message); }
+  return env;
+}
 class ZcClient {
   constructor() {
     this.proc = null; this.pending = new Map(); this.nextId = 1;
@@ -309,7 +341,7 @@ class ZcClient {
     log('[zc] 启动 app-server:', cli);
     let p;
     try {
-      p = spawn(process.execPath, [cli, 'app-server'], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, cwd: ROOT });
+      p = spawn(process.execPath, [cli, 'app-server'], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, cwd: ROOT, env: appServerEnv(cli) });
     } catch (e) {
       log('[zc] spawn 失败:', e.message); this._scheduleRestart(); return;
     }
@@ -319,7 +351,9 @@ class ZcClient {
       setTimeout(() => { reconcile().catch(e => console.error('[reconcile]', e)); }, 3000);
     }
     try { fs.writeFileSync(path.join(DATA_DIR, 'appserver.pid'), String(p.pid)); } catch {}
-    this.proc = p; this.down = false; this._backoff = 2000; this._buf = '';
+    this.proc = p; this.down = false; this._buf = '';
+    // 只有稳定存活 30s 才把退避重置回 2s:否则起来就死时每次都重置,指数退避永远不生效
+    setTimeout(() => { if (this.proc === p) this._backoff = 2000; }, 30000);
     const disconnect = (error, code, sig) => {
       if (this.proc !== p) return;
       log('[zc] app-server 断开:', error ? error.message : 'code=' + code, sig || '');
@@ -404,12 +438,15 @@ function killOrphanAppServer(done) {
   const finish = () => { try { fs.unlinkSync(pidFile); } catch {} if (done) done(); };
   let old;
   try { old = Number(fs.readFileSync(pidFile, 'utf8').trim()); } catch { if (done) done(); return; }
-  if (!old || old === process.pid) { finish(); return; }
+  if (!Number.isSafeInteger(old) || old <= 0 || old === process.pid) { finish(); return; }
   require('child_process').exec(
     `powershell -NoProfile -Command "(Get-CimInstance Win32_Process -Filter 'ProcessId=${old}').CommandLine"`,
     { encoding: 'utf8', timeout: 8000 }, (err, stdout) => {
       const out = String(stdout || '').trim();
-      if (!err && /zcode\.cjs/i.test(out)) {
+      const args = (out.match(/"[^"]*"|\S+/g) || []).map(value => value.replace(/^"([^"]*)"$/, '$1'));
+      const samePath = (a, b) => path.resolve(ROOT, a).toLowerCase() === path.resolve(ROOT, b).toLowerCase();
+      if (!err && args.length === 3 && samePath(args[0], process.execPath)
+        && samePath(args[1], store.config.zcodeCli) && args[2] === 'app-server') {
         try { process.kill(old); log('[zc] 已清理孤儿 app-server pid=' + old); } catch {}
       }
       finish();
@@ -566,11 +603,18 @@ const indexer = {
 // ---------------------------------------------------------------------------
 // 调度器:会话跟踪/环形缓冲/flag 双通道/队列/派发/续喂/对账
 // ---------------------------------------------------------------------------
+const FLAG_SEEN_CAP = 256; // flag 去重集合上限,防止长会话内存无界增长
 const sessions = new Map(); // sessionId → {challengeId, rb, flagwin, turnOpen, seenEventAt, _lastEnd}
 
 function makeFlagWindow(regexStr) {
   let win = '';
   const real = new Set(), sus = new Set();
+  // 去重集合上限:被模型输出撑爆会让会话内存无界增长;超限按插入序淘汰最旧值
+  // (代价:极久会话里很旧的 flag 可能被重复上报一次)
+  const remember = (set, value) => {
+    if (set.size >= FLAG_SEEN_CAP) for (const oldest of set) { set.delete(oldest); break; }
+    set.add(value);
+  };
   let re2src = null, re2 = /flag\{[^}\s]{1,64}\}/g; // 编译结果跨 delta 复用,不能每条增量都 new RegExp
   const re2for = src => {
     if (src !== re2src) {
@@ -587,7 +631,7 @@ function makeFlagWindow(regexStr) {
       const re1 = /(?:^|\n)[ \t]*(FLAG|CANDIDATE):[ \t]*(\S{1,512})[^\S\n]*(?=\r?\n)/g;
       while ((m = re1.exec(win))) {
         const confirmed = m[1] === 'FLAG', seen = confirmed ? real : sus;
-        if (!seen.has(m[2])) { seen.add(m[2]); out.push({ kind: confirmed ? 'flag' : 'suspect', value: m[2] }); }
+        if (!seen.has(m[2])) { remember(seen, m[2]); out.push({ kind: confirmed ? 'flag' : 'suspect', value: m[2] }); }
       }
       // 显式归零,让"每 feed 从头全量扫"不依赖 exec 匹配失败时 lastIndex 自动归零的隐式语义
       // (未来若在循环内提前退出仍安全);跨 delta 的匹配靠 win 保留尾 1024 字符衔接,重复命中由 Set 去重。
@@ -595,7 +639,7 @@ function makeFlagWindow(regexStr) {
       r2.lastIndex = 0;
       while ((m = r2.exec(win))) {                                              // 通道② 疑似
         if (!m[0]) { r2.lastIndex++; continue; }
-        if (!sus.has(m[0]) && !real.has(m[0])) { sus.add(m[0]); out.push({ kind: 'suspect', value: m[0] }); }
+        if (!sus.has(m[0]) && !real.has(m[0])) { remember(sus, m[0]); out.push({ kind: 'suspect', value: m[0] }); }
       }
       win = win.slice(-1024);
       return out;
@@ -615,10 +659,23 @@ function trackSession(sessionId, challenge) {
   return s;
 }
 
+function captureTurnGuard(c) {
+  const sid = c.sessionId, flag = c.flag, status = c.status, s = sessions.get(sid), generation = s?.turnGeneration;
+  return () => {
+    const current = sessions.get(sid);
+    return c.sessionId === sid && c.flag === flag && c.status === status && (!current
+      || (current.turnGeneration === generation && (current === s || !current.turnGeneration)));
+  };
+}
+
 // --- flag 后自动收尾:写 WP + 整理脚本 ---
 // Cleanup is an explicit separate follow-up; the solving turn always returns the verified flag first.
 function autoWriteup(c) {
-  if (c.wpFed || !c.flag || !store.config.autoWriteup) return;
+  if (c.wpFed || !c.flag || !store.config.autoWriteup || zc.down || turnActive(c) || dispatches.has(c.id)) return;
+  const sid = c.sessionId, s = trackSession(sid, c);
+  const generation = (s.turnGeneration || 0) + 1, eventCount = s.eventCount || 0;
+  const current = () => challengeById(c.id) === c && c.sessionId === sid
+    && sessions.get(sid) === s && s.turnGeneration === generation;
   c.wpFed = true;
   saveChallenges();
   feedChallenge(c, `控制台收尾指令：Verified flag 已记录，解题回合已结束。只整理现有证据，不重新扫描或验证。
@@ -626,8 +683,12 @@ function autoWriteup(c) {
 1. 按 brain/prompt-modules/root/05-memory-writeup-env.md，在本题目录写 writeup.md，引用原始证据路径、关键命令和最终验证；无法复现的部分明确标注。
 2. 新增 exp/payload/解题脚本仅放本题 artifacts/，不要搬动、删除或覆盖原始附件与已有工件。
 3. 不再输出 FLAG: 协议行，不派生子 Agent；最后返回 writeup 路径和一句技术总结。`)
-    .then(() => addTimeline(c, 'auto-wp', '已自动派发收尾指令'))
-    .catch(() => { c.wpFed = false; saveChallenges(); });
+    .then(() => { if (current()) { addTimeline(c, 'auto-wp', '已自动派发收尾指令'); saveChallenges(); } })
+    .catch(e => {
+      if (current() && !(e?.code === 'TIMEOUT' && (s.eventCount || 0) > eventCount)) {
+        c.wpFed = false; saveChallenges();
+      }
+    });
 }
 
 class RingBuf {
@@ -765,7 +826,8 @@ function setStatus(c, status, event, note) {
 
 // --- 回合边界(多信号合并去重) ---
 function turnStarted(c) {
-  const s = sessions.get(c.sessionId); if (!s) return;
+  if (!c.sessionId) return;
+  const s = sessions.get(c.sessionId) || trackSession(c.sessionId, c);
   s.seenEventAt = now();
   if (s.turnOpen) return;
   s.turnGeneration = (s.turnGeneration || 0) + 1;
@@ -924,17 +986,20 @@ function renderPrompt(c) {
 
 async function startSession(c) {
   const previous = { sessionId: c.sessionId, status: c.status, flag: c.flag, dispatchedAt: c.dispatchedAt, wpFed: c.wpFed };
+  const unchanged = captureTurnGuard(c);
   dispatches.add(c.id);
   starting.add(c.id); // Reserve a slot without overwriting the last durable session.
   sseSend({ type: 'refresh' });
   let sid;
   try {
+    checkedTaskDir(c, true);
     const WS = store.config.workspace;
     const r = await zc.req('session/create', { workspace: { workspacePath: WS, workspaceKey: WS } }, 30000);
     if (r.error) throw new Error('session/create: ' + (r.error.message || r.error.code));
     sid = r.result && r.result.session && r.result.session.sessionId;
     const traceId = (r.result && r.result.session && r.result.session.traceId) || '';
     if (!sid) throw new Error('session/create 未返回 sessionId');
+    if (!unchanged()) throw httpError(409, '原会话已出现新回合，取消重新派发');
     const m = c.model || store.config.defaultModel;
     const modelParam = { providerId: m.providerId, modelId: m.modelId, options: { reasoningLevel: m.reasoningLevel || 'high' } };
     // 三路互不依赖(都只等 sessionId)并行发,省 2 个串行 RTT;任一失败走统一 catch(停会话+回滚)
@@ -953,6 +1018,7 @@ async function startSession(c) {
       }),
     ]);
 
+    if (!unchanged()) throw httpError(409, '原会话已出现新回合，取消重新派发');
     const prompt = renderPrompt(c);
     c.sessionId = sid; c.flag = null; c.wpFed = false; // 重新派发:flag 与自动收尾随新会话重来
     const s = trackSession(sid, c);
@@ -961,10 +1027,21 @@ async function startSession(c) {
     setStatus(c, 'running');
     const line = previous.sessionId ? '\n↻ 重新派发，新会话已建立…\n' : '\n⏳ 会话已建立，模型连接中…\n';
     pushLine(c, line);
-    const se = await zc.req('session/send', { sessionId: sid, content: prompt });
-    if (se.error) throw new Error('session/send: ' + (se.error.message || se.error.code));
+    let se, sendError;
+    try { se = await zc.req('session/send', { sessionId: sid, content: prompt }); }
+    catch (e) {
+      // Output proves delivery even if the acknowledgement times out.
+      if (c.sessionId === sid && c.flag && zc.down) sendError = e;
+      else {
+        if (e.code !== 'TIMEOUT' || !s.eventCount || c.sessionId !== sid || zc.down) throw e;
+        addTimeline(c, 'dispatch-send-timeout', '发送确认超时，已收到本轮事件，保留会话');
+      }
+    }
+    if (se?.error) throw new Error('session/send: ' + (se.error.message || se.error.code));
 
     const old = previous.sessionId;
+    // 旧会话重派后不会再发事件,热路径索引必须即时清,否则每个会话泄漏一条
+    if (old && old !== sid) sidIndex.delete(old);
     c.dispatchedAt = now();
     if (old) { flushLogBuf(c, old); if (!sessions.get(old)?.logBuf) sessions.delete(old); }
     addTimeline(c, old ? 'redispatched' : 'dispatched', old ? `旧会话 ${old}` : '');
@@ -975,19 +1052,28 @@ async function startSession(c) {
     sseSend({ type: 'refresh' });
     saveChallenges();
     log(`[dispatch] ${c.title} → ${sid} (${modelLabel})`);
+    if (sendError) throw sendError;
   } catch (e) {
+    if (sid && c.sessionId === sid && c.flag && zc.down) {
+      const s = sessions.get(sid); if (s) s.turnOpen = false;
+      setStatus(c, 'solved', 'dispatch-failed', '服务断开，保留已验证 flag');
+      flushLogBuf(c, sid);
+      throw e;
+    }
     if (sid) {
       flushLogBuf(c, sid);
       if (!sessions.get(sid)?.logBuf) sessions.delete(sid);
       try { await zc.req('session/stop', { sessionId: sid }, 10000); } catch {}
     }
-    Object.assign(c, previous);
-    setStatus(c, previous.status === 'queued' ? 'draft' : previous.status, 'dispatch-failed', e.message || e.code);
+    const keepExternal = c.sessionId === previous.sessionId && !unchanged();
+    if (!keepExternal) Object.assign(c, previous);
+    setStatus(c, keepExternal ? c.status : previous.status === 'queued' ? 'draft' : previous.status, 'dispatch-failed', e.message || e.code);
     throw e;
   } finally {
     starting.delete(c.id);
     dispatches.delete(c.id);
     sseSend({ type: 'refresh' });
+    if (sid && c.sessionId === sid && c.status === 'solved') autoWriteup(c);
     pump();
   }
 }
@@ -996,6 +1082,7 @@ async function dispatchChallenge(c, force) {
   if (turnActive(c) || dispatches.has(c.id)) throw { status: 409, message: '正在派发或回合进行中，先停止再重新派发' };
   if (c.status === 'queued') throw { status: 409, message: '已在队列中' };
   if (uploads.has(c.id)) throw httpError(409, '附件仍在上传，请上传完成后派发');
+  const sid = c.sessionId, unchanged = captureTurnGuard(c);
   dispatches.add(c.id);
   try {
     checkedTaskDir(c, true);
@@ -1004,10 +1091,14 @@ async function dispatchChallenge(c, force) {
       const pre = await precheckModel(c);
       if (!pre.ok) throw { status: 400, precheck: true, message: pre.msg };
     }
+    if (!unchanged()) throw httpError(409, '原会话已出现新回合，取消重新派发');
     if (runningCount() >= store.config.maxConcurrent) { enqueue(c); return { queued: true }; }
     await startSession(c);
     return { ok: true };
-  } finally { dispatches.delete(c.id); }
+  } finally {
+    dispatches.delete(c.id);
+    if (c.sessionId === sid && !unchanged() && c.status === 'solved') autoWriteup(c);
+  }
 }
 
 async function feedChallenge(c, text) {
@@ -1112,7 +1203,12 @@ async function reconcile() {
     while (job < jobs.length) {
       const c = jobs[job++];
       const sid = c.sessionId;
+      if (challengeById(c.id) !== c || starting.has(c.id) || (c.status !== 'running' && c.status !== 'idle')) continue;
+      const s = trackSession(sid, c);
+      s.turnOpen = (c.status === 'running'); // Subscribe may deliver events before its response.
+      const generation = s.turnGeneration;
       const stillCurrent = () => challengeById(c.id) === c && c.sessionId === sid && !starting.has(c.id)
+        && sessions.get(sid) === s && s.turnGeneration === generation
         && (c.status === 'running' || c.status === 'idle');
       let alive = false;
       for (let i = 0; i < 3 && !alive && stillCurrent(); i++) {
@@ -1121,23 +1217,27 @@ async function reconcile() {
       }
       if (!stillCurrent()) continue;
       if (alive) {
-        const s = trackSession(sid, c);
-        s.turnOpen = (c.status === 'running'); // 乐观假设;120s 无事件则校正
         c._reconciledAt = now();
         log('[reconcile] 恢复跟踪:', c.title, c.sessionId);
       } else {
+        s.turnOpen = false;
         setStatus(c, 'interrupted', 'reconcile-dead', '会话已不存在');
+        flushLogBuf(c);
       }
     }
   }));
+  store._reconciledAt = now(); // 对账完成盖章
   pump();
 }
 // 对账后 running 但长期无事件的卡片校正(回合早已结束或状态误标)。
 // turnOpen=false 说明本地根本没有进行中的回合,turnCompleted 会提前返回,
 // 必须直接落 idle,否则这张卡会永远停在 running。
 function correctStaleRunning() {
+  // 启动对账完成前一律不校正;之后新派发的卡片没有 _reconciledAt,由这道闸放行,
+  // 否则丢失一次 turn.completed 的卡片会永久占住一个并发槽
+  if (!store._reconciledAt) return;
   for (const c of store.challenges) {
-    if (c.status !== 'running' || !c._reconciledAt) continue;
+    if (c.status !== 'running') continue;
     const s = sessions.get(c.sessionId);
     if (s && now() - s.seenEventAt <= 120000) continue;
     if (c._reconciledAt && now() - c._reconciledAt <= 120000) continue;
@@ -1203,6 +1303,7 @@ async function downloadTaskFile(req, res, c, file, name, type) {
   await pipeline(stream, res);
 }
 const httpError = (status, message, extra) => Object.assign(new Error(message), { status, ...(extra || {}) });
+const maxUploadBytes = () => Math.max(1, Number(store.config.maxUploadMB) || 4096) * 1024 * 1024;
 
 function readBody(req, limit = 2 * 1024 * 1024) {
   return new Promise((resolve, reject) => {
@@ -1345,7 +1446,9 @@ route('POST', /^\/api\/challenges$/, async (req, res) => {
   if (!title) throw httpError(400, '题名必填');
   const dir = sanitizeTitle(title);
   const dirPath = path.join(TASKS_DIR, dir);
-  if (fs.existsSync(dirPath)) throw httpError(409, `目录 tasks/${dir}/ 已存在（重名题目？）`);
+  if (fs.existsSync(dirPath)) throw httpError(409, store.challenges.some(x => x.dir === dir)
+    ? `目录 tasks/${dir}/ 已存在（重名题目？）`
+    : `目录 tasks/${dir}/ 已存在但没有对应卡片（删除题目时保留了现场），删除该目录后重试或换个题名`);
   const c = newChallenge(board.id, title);
   c.dir = dir;
   c.desc = String(body.desc || '');
@@ -1413,7 +1516,20 @@ route('GET', /^\/api\/challenges\/(c_[0-9a-f]+)\/attachments\/(\d+)$/, async (re
   await downloadTaskFile(req, res, c, path.resolve(ROOT, a.diskPath), a.origName, 'application/octet-stream');
 });
 
-route('DELETE', /^\/api\/challenges\/(c_[0-9a-f]+)$/, async (req, res, m) => {
+// 删除题目默认保留磁盘目录(解题现场);purgeDir=1 时连目录一起删。
+// 只删 tasks/ 下的真实同名目录:目录不存在、被重定向或本身是链接(junction)时一律不删。
+function purgeTaskDir(c) {
+  let dir;
+  try { dir = checkedTaskDir(c); } catch { return; }
+  const original = path.resolve(challengeDir(c));
+  const entry = fs.lstatSync(original, { throwIfNoEntry: false });
+  const sameOnDisk = process.platform === 'win32'
+    ? original.toLowerCase() === dir.toLowerCase() : original === dir;
+  if (!entry || entry.isSymbolicLink() || !sameOnDisk) { log('[delete] 跳过目录清理(目录被链接或重定向):', c.dir); return; }
+  try { fs.rmSync(dir, { recursive: true, force: true }); log('[delete] 已删除题目目录:', c.dir); }
+  catch (e) { console.error('[delete] 清理题目目录失败:', dir, e.message); }
+}
+route('DELETE', /^\/api\/challenges\/(c_[0-9a-f]+)$/, async (req, res, m, urlObj) => {
   const c = challengeById(m[1]); if (!c) throw httpError(404, '题目不存在');
   if (turnActive(c) || dispatches.has(c.id) || uploads.has(c.id)) throw httpError(409, '派发、回合或上传进行中，请结束后删除');
   for (const [sid, s] of sessions) if (s.challengeId === c.id) {
@@ -1425,7 +1541,8 @@ route('DELETE', /^\/api\/challenges\/(c_[0-9a-f]+)$/, async (req, res, m) => {
   for (const [sid, s] of sessions) if (s.challengeId === c.id) sessions.delete(sid);
   logTailCache.delete(c.id);
   store.challenges = store.challenges.filter(x => x.id !== c.id);
-  if (c.sessionId) sidIndex.delete(c.sessionId); // 唯一的数组删除点:sidIndex 不做存在性校验,幽灵条目必须在此清除
+  if (c.sessionId) sidIndex.delete(c.sessionId); // 数组删除点之一:重派发时也会清旧 sid(见 startSession),幽灵条目必须清干净
+  if (urlObj.searchParams.get('purgeDir') === '1') purgeTaskDir(c);
   saveChallenges();
   sseSend({ type: 'refresh' });
   json(res, 200, { ok: true });
@@ -1449,8 +1566,20 @@ route('PUT', /^\/api\/challenges\/(c_[0-9a-f]+)\/attachments$/, async (req, res,
   const disk = checkedTaskWrite(c, name);
   const temporary = path.join(dir, '.upload-' + rid(12) + '.tmp');
   uploads.set(c.id, (uploads.get(c.id) || 0) + 1);
+  // JSON 请求体有 2MB 上限,附件走流式落盘必须单独计量,否则持有 token 者能把磁盘写满。
+  // 超限后停止落盘但把请求体读干净:直接 destroy 会让 413 送不到客户端
+  const limit = maxUploadBytes();
+  let received = 0, over = false;
+  const meter = new Transform({
+    transform(chunk, encoding, callback) {
+      received += chunk.length;
+      if (received > limit) { over = true; callback(null, Buffer.alloc(0)); return; }
+      callback(null, chunk);
+    },
+  });
   try {
-    await pipeline(req, fs.createWriteStream(temporary, { flags: 'wx' }));
+    await pipeline(req, meter, fs.createWriteStream(temporary, { flags: 'wx' }));
+    if (over) throw httpError(413, `附件超过上限 ${Math.round(limit / 1048576)}MB`);
     fs.renameSync(temporary, disk);
   } finally {
     try { fs.unlinkSync(temporary); } catch {}
@@ -1596,6 +1725,7 @@ route('PUT', /^\/api\/config$/, async (req, res) => {
   if (body.maxConcurrent !== undefined) { const n = Number(body.maxConcurrent); if (!Number.isInteger(n) || n < 1 || n > 16) throw httpError(400, 'maxConcurrent 非法'); cfg.maxConcurrent = n; }
   if (body.flagRegex !== undefined) { try { new RegExp(body.flagRegex); } catch (e) { throw httpError(400, '正则非法: ' + e.message); } cfg.flagRegex = String(body.flagRegex); }
   if (body.ringBufferKB !== undefined) { const n = Number(body.ringBufferKB); if (!Number.isInteger(n) || n < 16 || n > 4096) throw httpError(400, 'ringBufferKB 非法'); cfg.ringBufferKB = n; }
+  if (body.maxUploadMB !== undefined) { const n = Number(body.maxUploadMB); if (!Number.isInteger(n) || n < 1 || n > 1048576) throw httpError(400, 'maxUploadMB 非法'); cfg.maxUploadMB = n; }
   if (body.defaultModel !== undefined && body.defaultModel) {
     const d = body.defaultModel;
     if (typeof d.providerId !== 'string' || !d.providerId.trim() || typeof d.modelId !== 'string' || !d.modelId.trim()
