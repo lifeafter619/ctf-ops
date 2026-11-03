@@ -15,12 +15,13 @@ DEFAULT_PATTERNS = [
 
 
 def iter_text(args: argparse.Namespace) -> str:
-    chunks: list[str] = []
-    for item in args.file:
-        chunks.append(Path(item).read_text(encoding="utf-8", errors="replace"))
-    if not sys.stdin.isatty():
-        chunks.append(sys.stdin.read())
-    return "\n".join(chunks)
+    # 只有未给定文件参数时才读 stdin；给了文件就忽略 stdin，
+    # 避免非交互调用方（agent/subprocess/nohup）继承管道时阻塞到 EOF。
+    if args.file:
+        return "\n".join(Path(item).read_text(encoding="utf-8", errors="replace") for item in args.file)
+    if sys.stdin.isatty():
+        return ""
+    return sys.stdin.read()
 
 
 def find_flags(text: str, patterns: list[str]) -> list[str]:
@@ -38,7 +39,7 @@ def find_flags(text: str, patterns: list[str]) -> list[str]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Extract candidate CTF flags from stdin or files.")
-    parser.add_argument("file", nargs="*", help="Optional files to scan; stdin is also read when piped")
+    parser.add_argument("file", nargs="*", help="Optional files to scan; stdin is read only when no files are given")
     parser.add_argument("--pattern", action="append", default=[], help="Extra regex pattern")
     parser.add_argument("--first", action="store_true", help="Print only the first candidate")
     parser.add_argument("--flag-line", action="store_true", help="Print the first externally verified value as a console protocol line; requires --verified")

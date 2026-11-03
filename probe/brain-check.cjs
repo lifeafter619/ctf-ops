@@ -2,9 +2,263 @@
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const root = path.join(__dirname, '..');
+const bash = 'C:/Program Files/Git/bin/bash.exe';
+const webStub = `
+curl() { printf 'URL:%s\\n' "\${@: -1}"; }
+dirsearch() { printf 'ARG:%s\\n' "$@"; }
+`;
+
+function temporary(t) {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'ctf-brain-check-'));
+  t.after(() => {
+    assert.equal(path.dirname(path.resolve(directory)), path.resolve(os.tmpdir()));
+    fs.rmSync(directory, { recursive: true, force: true });
+  });
+  return directory;
+}
+
+function shell(script, args, prefix = '', env = {}) {
+  return spawnSync(bash, ['-c', `${prefix}\nsource "$1" "\${@:2}"`, '--', path.join(root, 'brain/tools', script), ...args], {
+    encoding: 'utf8', windowsHide: true, timeout: 15000,
+    env: { ...process.env, CTF_STATE_DIR: '', ...env },
+  });
+}
+
+test('state notes append to the exact heading rather than a heading with the same prefix', t => {
+  const directory = temporary(t);
+  const evidence = path.join(directory, 'evidence.md');
+  fs.writeFileSync(evidence, '# Evidence\n## Verified Extras\n- unrelated\n## Verified\n- original\n## End\n');
+  const result = spawnSync('python', [path.join(root, 'brain/tools/state_note.py'), '--state-dir', directory, '--evidence', 'new evidence'], {
+    encoding: 'utf8', windowsHide: true,
+  });
+  assert.equal(result.status, 0, result.stderr);
+  const text = fs.readFileSync(evidence, 'utf8').replaceAll('\r\n', '\n');
+  assert.match(text, /## Verified Extras\n- unrelated\n+## Verified\n- original\n- [^\n]+ new evidence\n/);
+});
+
+test('state notes refuse a missing task directory without creating it', t => {
+  const directory = temporary(t);
+  const missing = path.join(directory, 'misspelled-task');
+  const result = spawnSync('python', [path.join(root, 'brain/tools/state_note.py'), '--state-dir', missing, '--fact', 'hello'], {
+    encoding: 'utf8', windowsHide: true,
+  });
+  assert.notEqual(result.status, 0, 'must refuse a non-existent state dir');
+  assert.match(result.stderr, /state-dir/i);
+  assert.equal(fs.existsSync(missing), false);
+});
+
+test('state notes refuse the repository root and leave it clean', t => {
+  const files = ['state.md', 'evidence.md'].map(name => path.join(root, name));
+  const before = files.filter(file => fs.existsSync(file));
+  t.after(() => {
+    for (const file of files) if (!before.includes(file) && fs.existsSync(file)) fs.rmSync(file, { force: true });
+  });
+  const result = spawnSync('python', [path.join(root, 'brain/tools/state_note.py'), '--state-dir', root, '--fact', 'escape attempt'], {
+    encoding: 'utf8', windowsHide: true,
+  });
+  assert.notEqual(result.status, 0, 'must refuse the repository root');
+  assert.deepEqual(files.filter(file => fs.existsSync(file)), before);
+});
+
+test('state notes write state.md only when state content was given', t => {
+  const directory = temporary(t);
+  const result = spawnSync('python', [path.join(root, 'brain/tools/state_note.py'), '--state-dir', directory, '--fact', 'hello'], {
+    encoding: 'utf8', windowsHide: true,
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.ok(fs.existsSync(path.join(directory, 'state.md')));
+  assert.equal(fs.existsSync(path.join(directory, 'evidence.md')), false);
+});
+
+test('state notes write evidence.md only when evidence content was given', t => {
+  const directory = temporary(t);
+  const result = spawnSync('python', [path.join(root, 'brain/tools/state_note.py'), '--state-dir', directory, '--evidence', 'hello'], {
+    encoding: 'utf8', windowsHide: true,
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.ok(fs.existsSync(path.join(directory, 'evidence.md')));
+  assert.equal(fs.existsSync(path.join(directory, 'state.md')), false);
+});
+
+test('state notes write both files with the existing section format when both received content', t => {
+  const directory = temporary(t);
+  const result = spawnSync('python', [path.join(root, 'brain/tools/state_note.py'), '--state-dir', directory, '--fact', 'a', '--evidence', 'b'], {
+    encoding: 'utf8', windowsHide: true,
+  });
+  assert.equal(result.status, 0, result.stderr);
+  const state = fs.readFileSync(path.join(directory, 'state.md'), 'utf8').replaceAll('\r\n', '\n');
+  const evidence = fs.readFileSync(path.join(directory, 'evidence.md'), 'utf8').replaceAll('\r\n', '\n');
+  assert.match(state, /## 已验证事实\n- \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2} a\n/);
+  assert.match(evidence, /## Verified\n- \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2} b\n/);
+});
+
+test('flag extraction reads only its file arguments and ignores piped stdin', t => {
+  const directory = temporary(t);
+  const file = path.join(directory, 'scan.txt');
+  fs.writeFileSync(file, 'file{from_file}\n');
+  const result = spawnSync('python', [path.join(root, 'brain/tools/flag_extract.py'), file], {
+    input: 'stdin{from_pipe}\n', encoding: 'utf8', windowsHide: true, timeout: 10000,
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /file\{from_file\}/);
+  assert.equal(result.stdout.includes('stdin{from_pipe}'), false);
+});
+
+test('artifact directories remain distinct when the same tool runs twice in one second', t => {
+  const directory = path.join(temporary(t), 'task with spaces 题目');
+  fs.mkdirSync(directory);
+  const prefix = `date() { printf '20261102-120000\\n'; }`;
+  const run = () => shell('new_artifact_dir.sh', ['triage', 'file', '--state-dir', directory], prefix);
+  const first = run();
+  assert.equal(first.status, 0, first.stderr);
+  const firstPath = first.stdout.trim();
+  fs.writeFileSync(path.join(firstPath, 'original.raw'), 'original evidence');
+  const second = run();
+  assert.equal(second.status, 0, second.stderr);
+  assert.notEqual(second.stdout.trim(), firstPath);
+  assert.ok(fs.statSync(second.stdout.trim()).isDirectory());
+  assert.equal(fs.readFileSync(path.join(firstPath, 'original.raw'), 'utf8'), 'original evidence');
+});
+
+test('artifact directory creation rejects a junction outside the current task', t => {
+  const directory = temporary(t);
+  const state = path.join(directory, 'task');
+  const outside = path.join(directory, 'outside');
+  fs.mkdirSync(state);
+  fs.mkdirSync(outside);
+  fs.writeFileSync(path.join(outside, 'original.raw'), 'original evidence');
+  fs.symlinkSync(outside, path.join(state, 'artifacts'), 'junction');
+  const result = shell('new_artifact_dir.sh', ['triage', 'file', '--state-dir', state]);
+  assert.notEqual(result.status, 0);
+  assert.deepEqual(fs.readdirSync(outside), ['original.raw']);
+});
+
+test('source hunting accepts native Windows task and output paths', t => {
+  const directory = path.join(temporary(t), 'task with spaces 题目');
+  fs.mkdirSync(directory);
+  const output = path.join(directory, 'artifacts', 'web');
+  const result = shell('web_source_hunt.sh', ['--url', 'https://example.invalid/', '--output', output], webStub, { CTF_STATE_DIR: directory });
+  assert.equal(result.status, 0, result.stderr);
+  assert.ok(fs.existsSync(path.join(output, 'exact-probes.txt')));
+});
+
+test('source hunting accepts an explicit task directory and normalizes URLs and scanner limits', t => {
+  const directory = path.join(temporary(t), 'task');
+  fs.mkdirSync(directory);
+  const output = path.join(directory, 'artifacts', 'web');
+  const result = shell('web_source_hunt.sh', ['--url', 'https://example.invalid/', '--state-dir', directory, '--output', output], webStub);
+  assert.equal(result.status, 0, result.stderr);
+  const probes = fs.readFileSync(path.join(output, 'exact-probes.txt'), 'utf8');
+  assert.ok(probes.includes('URL:https://example.invalid/robots.txt'));
+  assert.equal(probes.includes('https://example.invalid//'), false);
+  const args = result.stdout.split(/\r?\n/).filter(line => line.startsWith('ARG:')).map(line => line.slice(4));
+  for (const [option, value] of [['--threads', '10'], ['--timeout', '10'], ['--max-rate', '30']]) {
+    assert.equal(args[args.indexOf(option) + 1], value, `${option} limit`);
+  }
+  assert.ok(args.includes('--force-extensions'));
+});
+
+test('source hunting requires a current task directory before writing or probing', t => {
+  const output = path.join(temporary(t), 'task', 'artifacts', 'web').replaceAll('\\', '/');
+  const result = shell('web_source_hunt.sh', ['--url', 'https://example.invalid', '--output', output], webStub);
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /state-dir|CTF_STATE_DIR/);
+  assert.equal(fs.existsSync(output), false);
+});
+
+test('source hunting rejects a missing or non-directory task path without creating ghost artifacts', t => {
+  const directory = temporary(t);
+  const missing = path.join(directory, 'misspelled-task');
+  const file = path.join(directory, 'task-file');
+  fs.writeFileSync(file, 'original task file');
+  for (const state of [missing, file]) {
+    const result = shell('web_source_hunt.sh', ['--url', 'https://example.invalid', '--output', `${state.replaceAll('\\', '/')}/artifacts/web`], webStub, { CTF_STATE_DIR: state });
+    assert.notEqual(result.status, 0);
+  }
+  assert.equal(fs.existsSync(missing), false);
+  assert.equal(fs.readFileSync(file, 'utf8'), 'original task file');
+});
+
+test('source hunting bounds scanner threads, timeout, and request rate', t => {
+  const state = temporary(t).replaceAll('\\', '/');
+  const result = shell('web_source_hunt.sh', ['--url', 'https://example.invalid', '--output', `${state}/artifacts/web`], webStub, { CTF_STATE_DIR: state });
+  assert.equal(result.status, 0, result.stderr);
+  const args = result.stdout.split(/\r?\n/).filter(line => line.startsWith('ARG:')).map(line => line.slice(4));
+  for (const [option, value] of [['--threads', '10'], ['--timeout', '10'], ['--max-rate', '30']]) {
+    assert.equal(args[args.indexOf(option) + 1], value, `${option} limit`);
+  }
+});
+
+test('source hunting actually applies its backup extension list to plain wordlist entries', t => {
+  const state = temporary(t).replaceAll('\\', '/');
+  const result = shell('web_source_hunt.sh', ['--url', 'https://example.invalid', '--output', `${state}/artifacts/web`], webStub, { CTF_STATE_DIR: state });
+  assert.equal(result.status, 0, result.stderr);
+  assert.ok(result.stdout.split(/\r?\n/).includes('ARG:--force-extensions'));
+});
+
+test('source hunting rejects traversal and other task paths before writing', t => {
+  const directory = temporary(t).replaceAll('\\', '/');
+  const state = `${directory}/task`;
+  fs.mkdirSync(state);
+  for (const output of [`${state}/artifacts/../../escaped`, `${directory}/other/artifacts/web`]) {
+    const result = shell('web_source_hunt.sh', ['--url', 'https://example.invalid', '--output', output], webStub, { CTF_STATE_DIR: state });
+    assert.notEqual(result.status, 0, output);
+  }
+  assert.equal(fs.existsSync(`${directory}/escaped`), false);
+  assert.equal(fs.existsSync(`${directory}/other`), false);
+});
+
+test('source hunting rejects junctions that point outside task artifacts', t => {
+  const directory = temporary(t);
+  const outside = path.join(directory, 'outside');
+  fs.mkdirSync(outside);
+  for (const artifactRoot of [true, false]) {
+    const state = path.join(directory, artifactRoot ? 'task-root-link' : 'task-child-link');
+    fs.mkdirSync(state);
+    const artifacts = path.join(state, 'artifacts');
+    const link = artifactRoot ? artifacts : path.join(artifacts, 'link');
+    if (!artifactRoot) fs.mkdirSync(artifacts);
+    fs.symlinkSync(outside, link, 'junction');
+    const output = path.join(link, 'web').replaceAll('\\', '/');
+    const result = shell('web_source_hunt.sh', ['--url', 'https://example.invalid', '--output', output], webStub, { CTF_STATE_DIR: state });
+    assert.notEqual(result.status, 0, output);
+    assert.equal(fs.existsSync(path.join(outside, 'web')), false);
+  }
+});
+
+test('source hunting preserves existing evidence in a nonempty output directory', t => {
+  const state = temporary(t);
+  const output = path.join(state, 'artifacts', 'web');
+  fs.mkdirSync(output, { recursive: true });
+  const evidence = path.join(output, 'exact-probes.txt');
+  fs.writeFileSync(evidence, 'original important evidence');
+  const result = shell('web_source_hunt.sh', ['--url', 'https://example.invalid', '--output', output.replaceAll('\\', '/')], webStub, { CTF_STATE_DIR: state });
+  assert.notEqual(result.status, 0);
+  assert.equal(fs.readFileSync(evidence, 'utf8'), 'original important evidence');
+});
+
+test('source hunting reports a missing scanner before any network call or output write', t => {
+  const state = temporary(t);
+  const output = path.join(state, 'artifacts', 'web').replaceAll('\\', '/');
+  const requests = path.join(state, 'requests.txt');
+  const prefix = `
+command() {
+  if [[ "$1" == "-v" && "$2" == "dirsearch" ]]; then return 1; fi
+  builtin command "$@"
+}
+curl() { printf 'request\\n' >> "$REQUEST_LOG"; }
+dirsearch() { printf 'scanner\\n' >> "$REQUEST_LOG"; }
+`;
+  const result = shell('web_source_hunt.sh', ['--url', 'https://example.invalid', '--output', output], prefix, { CTF_STATE_DIR: state, REQUEST_LOG: requests });
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /dirsearch/);
+  assert.equal(fs.existsSync(requests), false);
+  assert.equal(fs.existsSync(output), false);
+});
 
 test('flag extraction cannot announce an unverified candidate as solved', () => {
   const command = (...args) => spawnSync('python', [path.join(root, 'brain/tools/flag_extract.py'), ...args], {

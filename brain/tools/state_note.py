@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 from datetime import datetime
 from pathlib import Path
 
@@ -21,7 +22,8 @@ def insert_section(text: str, heading: str, lines: list[str]) -> str:
         return text
     marker = f"## {heading}"
     chunk = "\n".join(lines) + "\n"
-    pos = text.find(marker)
+    match = re.search(r"(?m)^" + re.escape(marker) + r"[ \t]*$", text)
+    pos = match.start() if match else -1
     if pos == -1:
         return text.rstrip() + f"\n\n{marker}\n{chunk}"
     start = text.find("\n", pos)
@@ -57,6 +59,18 @@ def main() -> int:
         parser.error("--state-dir or CTF_STATE_DIR is required")
 
     state_dir = Path(args.state_dir)
+    # 工件隔离：--state-dir 必须是已存在的目录，不接受符号链接/联接；
+    # 落在仓库内时只允许 <repo>/tasks/ 下的题目录，禁止污染仓库根、data/、brain/ 等。
+    if not state_dir.is_dir():
+        parser.error(f"--state-dir must name an existing directory: {state_dir}")
+    if state_dir.is_symlink():
+        parser.error(f"--state-dir must not be a symlink or junction: {state_dir}")
+    resolved = Path(os.path.realpath(state_dir))
+    if resolved != state_dir.resolve():
+        parser.error(f"--state-dir must not traverse a symlink or junction: {state_dir}")
+    repo_root = Path(__file__).resolve().parents[2]
+    if resolved.is_relative_to(repo_root) and not resolved.is_relative_to(repo_root / "tasks"):
+        parser.error(f"--state-dir inside the repo must live under {repo_root / 'tasks'}: {state_dir}")
     state_path = state_dir / "state.md"
     evidence_path = state_dir / "evidence.md"
     ts = datetime.now().isoformat(timespec="seconds")
@@ -87,10 +101,13 @@ def main() -> int:
         artifact_lines.append(f"- {ts} `{artifact}`{suffix}")
     evidence = insert_section(evidence, "Artifact Index", artifact_lines)
 
-    write(state_path, state.rstrip() + "\n")
-    write(evidence_path, evidence.rstrip() + "\n")
-    print(f"[+] updated {state_path}")
-    print(f"[+] updated {evidence_path}")
+    # 只写真正收到内容的文件，避免生成空文件。
+    if args.fact or args.next or args.command:
+        write(state_path, state.rstrip() + "\n")
+        print(f"[+] updated {state_path}")
+    if args.evidence or args.ruled_out or args.confidence_change or args.artifact:
+        write(evidence_path, evidence.rstrip() + "\n")
+        print(f"[+] updated {evidence_path}")
     return 0
 
 
