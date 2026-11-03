@@ -204,12 +204,11 @@ INSERT INTO tasks (
 | `flagmon` | flag 提取 + CTFd 提交 | 事件流过滤;提交失败回喂会话 |
 | `web` | 上传 UI + 实时看板 | SSE 推事件流到页面;题目卡片状态机 |
 
-### 5.3 复用现成脚本
+### 5.3 当前实现与验证入口
 
-`probe/` 目录下两个已验证脚本可直接改造成 `zcclient` 的原型:
+`console.js` 的 `ZcClient` 与 `indexer.insertTask` 是协议与索引写入的当前实现；`probe/regression-test.cjs` 在临时 SQLite 数据库验证完整字段、精确前缀和重试边界。
 
-- `probe/full-row-test.cjs` —— app-server 建会话 + 完整字段写索引的完整流程(§3.2 的可执行版);
-- `probe/deeplink-test.cjs` —— 含深链唤起(本项目已不需要,留存备查:`zcode://workspace/open?path=<目录>`)。
+早期完整行写入与深链实验脚本已清理。深链 `zcode://workspace/open?path=<目录>` 仅作为历史协议线索保留，当前控制台不使用。
 
 ## 6. 已知限制(设计时绕开)
 

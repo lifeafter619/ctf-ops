@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import os
 import re
+import stat
 from datetime import datetime
 from pathlib import Path
 
@@ -58,26 +59,36 @@ def main() -> int:
     if not args.state_dir:
         parser.error("--state-dir or CTF_STATE_DIR is required")
 
-    state_dir = Path(args.state_dir)
+    state_dir = Path(os.path.abspath(args.state_dir))
     # 工件隔离：--state-dir 必须是已存在的目录，不接受符号链接/联接；
     # 落在仓库内时只允许 <repo>/tasks/ 下的题目录，禁止污染仓库根、data/、brain/ 等。
     if not state_dir.is_dir():
         parser.error(f"--state-dir must name an existing directory: {state_dir}")
-    if state_dir.is_symlink():
-        parser.error(f"--state-dir must not be a symlink or junction: {state_dir}")
-    resolved = Path(os.path.realpath(state_dir))
-    if resolved != state_dir.resolve():
+    resolved = state_dir.resolve()
+    if resolved != state_dir:
         parser.error(f"--state-dir must not traverse a symlink or junction: {state_dir}")
     repo_root = Path(__file__).resolve().parents[2]
-    if resolved.is_relative_to(repo_root) and not resolved.is_relative_to(repo_root / "tasks"):
-        parser.error(f"--state-dir inside the repo must live under {repo_root / 'tasks'}: {state_dir}")
+    if resolved.is_relative_to(repo_root) and resolved.parent != repo_root / "tasks":
+        parser.error(f"--state-dir inside the repo must name one task under {repo_root / 'tasks'}: {state_dir}")
     state_path = state_dir / "state.md"
     evidence_path = state_dir / "evidence.md"
+    write_state = bool(args.fact or args.next or args.command)
+    write_evidence = bool(args.evidence or args.ruled_out or args.confidence_change or args.artifact)
+    # Validate both targets before writing either, so a linked evidence file cannot leave a partial update.
+    for target, requested in [(state_path, write_state), (evidence_path, write_evidence)]:
+        if not requested:
+            continue
+        try:
+            entry = target.lstat()
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISREG(entry.st_mode) or entry.st_nlink > 1:
+            parser.error(f"note target must be an unlinked regular file: {target}")
     ts = datetime.now().isoformat(timespec="seconds")
     confidence = f" [{args.confidence}]" if args.confidence else ""
 
-    state = read(state_path)
-    evidence = read(evidence_path)
+    state = read(state_path) if write_state else ""
+    evidence = read(evidence_path) if write_evidence else ""
 
     state = insert_section(state, "已验证事实", [f"- {ts}{confidence} {item}" for item in args.fact])
     state = insert_section(state, "下一步（最多 3 条）", [f"- {ts} {item}" for item in args.next])
@@ -102,10 +113,10 @@ def main() -> int:
     evidence = insert_section(evidence, "Artifact Index", artifact_lines)
 
     # 只写真正收到内容的文件，避免生成空文件。
-    if args.fact or args.next or args.command:
+    if write_state:
         write(state_path, state.rstrip() + "\n")
         print(f"[+] updated {state_path}")
-    if args.evidence or args.ruled_out or args.confidence_change or args.artifact:
+    if write_evidence:
         write(evidence_path, evidence.rstrip() + "\n")
         print(f"[+] updated {evidence_path}")
     return 0

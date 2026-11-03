@@ -346,7 +346,7 @@ function setFormBusy(form, busy) {
 }
 
 let TOKEN = new URLSearchParams(location.search).get('token');
-if (TOKEN) { localStorage.setItem('ops-token', TOKEN); history.replaceState(null, '', location.pathname); }
+if (TOKEN) history.replaceState(null, '', location.pathname);
 TOKEN = TOKEN || localStorage.getItem('ops-token') || '';
 
 let ST = null;                 // /api/state 结果
@@ -358,6 +358,9 @@ let liveRevision = 0, stateRequest = null, refreshAgain = false, refreshTimer = 
 const terms = new Map();       // cid → 终端状态 {items, rendered, follow, open, inited, seedDone}
 const els = new Map();         // cid → 卡片 DOM
 let MODELS = [];
+function loadModels() {
+  return api('GET', '/api/models').then(result => { MODELS = result.providers || []; if (ST) syncCards(); }).catch(() => {});
+}
 let soundOn = localStorage.getItem('ops-sound') === '1';
 
 function toast(msg, kind) {
@@ -367,14 +370,15 @@ function toast(msg, kind) {
 }
 
 async function api(method, path, body, raw) {
-  const opt = { method, headers: { 'Authorization': 'Bearer ' + TOKEN } };
+  const token = TOKEN;
+  const opt = { method, headers: { 'Authorization': 'Bearer ' + token } };
   if (body !== undefined && !raw) { opt.headers['Content-Type'] = 'application/json'; opt.body = JSON.stringify(body); }
   else if (raw) {
     opt.body = raw;
     if (raw instanceof File) opt.headers['X-File-Name'] = encodeURIComponent(raw.name);
   }
   const r = await fetch(path, opt);
-  if (r.status === 401) { showBoot(); throw new Error('未授权'); }
+  if (r.status === 401) { if (TOKEN === token) showBoot(); throw new Error('未授权'); }
   let j = null; try { j = await r.json(); } catch {}
   if (!r.ok) throw Object.assign(new Error((j && j.error) || r.statusText), { status: r.status, precheck: j && j.precheck });
   return j;
@@ -386,13 +390,19 @@ function showBoot() {
   if ($('#drawer').classList.contains('open')) closeDrawer();
   $('#boot').classList.add('show'); $('#boot-token').focus();
 }
-$('#boot-go').onclick = $('#boot-token').onkeydown = async e => {
+$('#boot-go').onclick = $('#boot-token').onkeydown = e => {
   if (e.type === 'keydown' && e.key !== 'Enter') return;
-  TOKEN = $('#boot-token').value.trim();
-  if (!TOKEN) return;
-  // 仅在 fetchState 成功后持久化，避免错误令牌被缓存后在后续加载中反复触发 401
-  try { await fetchState(); localStorage.setItem('ops-token', TOKEN); $('#boot').classList.remove('show'); connectSSE(); }
-  catch { toast('令牌无效', 'err'); }
+  const token = $('#boot-token').value.trim(), button = $('#boot-go');
+  if (!token || button.disabled) return;
+  return runAction(button, async () => {
+    TOKEN = token;
+    // An older request belongs to its original token; settle it before validating this submission.
+    if (stateRequest) await stateRequest.catch(() => {});
+    try {
+      await fetchState(true); localStorage.setItem('ops-token', token);
+      $('#boot').classList.remove('show'); connectSSE(); loadModels();
+    } catch { toast('令牌无效', 'err'); }
+  });
 };
 
 /* ================= SSE ================= */
@@ -413,7 +423,8 @@ function updateHealth() {
   $('#health-retry').textContent = streamFailed ? '重新连接' : '重新检查';
 }
 $('#health-retry').onclick = () => runAction($('#health-retry'), async () => {
-  try { await fetchState(true); if (!streamConnected) connectSSE(); }
+  const token = TOKEN;
+  try { await fetchState(true); if (TOKEN === token && !streamConnected) connectSSE(); }
   catch (error) { startupError = error.message; updateHealth(); throw error; }
 });
 function connectSSE() {
@@ -511,11 +522,11 @@ function applyTaskFilters() {
   let shown = 0;
   for (const c of ST.challenges) {
     const card = els.get(c.id); if (!card) continue;
-    let matches = true;
-    if (filtering) {
+    let matches = visibleBoards.has(c.boardId);
+    if (filtering && matches) {
       const content = [c.title, c.desc, c.url, c.flag, ...Object.values(c.extra || {}), ...(c.attachments || []).map(a => a.origName)].join('\n').toLowerCase();
       matches = content.includes(query) && (!status || (status === 'running' ? c.turnActive || c.status === 'running' : c.status === status));
-    } else if (!visibleBoards.has(c.boardId)) matches = false;
+    }
     card.hidden = !matches;
     if (matches) shown++;
   }
@@ -722,7 +733,7 @@ function renderSingleForm(f, bid, b) {
     <div class="fbtns"><button class="linkish" name="bulk">批量粘贴导入</button><span style="flex:1"></span><button class="btn ghost" name="c">收起</button><button class="btn acc" name="ok">录入</button></div>`;
   const readAndPost = async () => {
     const extra = {};
-    for (const fd of b.fields) extra[fd.key] = f.querySelector(`[name="x_${fd.key}"]`).value;
+    for (const input of f.querySelectorAll('input[name^="x_"]')) extra[input.name.slice(2)] = input.value;
     await api('POST', '/api/challenges', { boardId: bid, title: f.querySelector('[name=title]').value,
       desc: f.querySelector('[name=desc]').value, url: f.querySelector('[name=url]').value, extra });
   };
@@ -1523,6 +1534,8 @@ function renderTplTab(body) {
 
 /* ---- 板块 tab ---- */
 function renderBoardTab(body) {
+  const version = drawerVersion;
+  const renderCurrent = () => { if (version === drawerVersion && body.isConnected) renderDrawer('board'); };
   for (const b of ST.boards) {
     const s = el('div', 'sec');
     const h = el('div', 'boardrow');
@@ -1549,7 +1562,7 @@ function renderBoardTab(body) {
     del.title = '删除板块';
     del.onclick = async () => {
       if (!confirm(`删除板块「${b.name}」？（板块内须无题目）`)) return;
-      try { await api('DELETE', '/api/boards/' + b.id); await fetchState(true); renderDrawer('board'); } catch (e) { toast(e.message, 'err'); }
+      try { await api('DELETE', '/api/boards/' + b.id); await fetchState(true); renderCurrent(); } catch (e) { toast(e.message, 'err'); }
     };
     h.append(nm, sl, vis, del);
     const orderRow = el('div', 'boardrow');
@@ -1558,7 +1571,7 @@ function renderBoardTab(body) {
       button.disabled = b.order + offset < 1 || b.order + offset > ST.boards.length;
       button.onclick = async () => {
         button.disabled = true;
-        try { await api('PUT', '/api/boards/' + b.id, { order: b.order + offset }); await fetchState(true); renderDrawer('board'); }
+        try { await api('PUT', '/api/boards/' + b.id, { order: b.order + offset }); await fetchState(true); renderCurrent(); }
         catch (e) { toast(e.message, 'err'); button.disabled = false; }
       };
       orderRow.append(button);
@@ -1577,7 +1590,7 @@ function renderBoardTab(body) {
         const rm = el('button', 'x', '✕'); rm.setAttribute('aria-label', '删除字段');
         // 本地数组已被就地改动,失败时必须回拉服务端并重渲染,否则非法值残留到后续提交
         const commit = () => api('PUT', '/api/boards/' + b.id, { fields }).then(() => fetchStateSoon())
-          .catch(e => { toast(e.message, 'err'); fetchState(true).then(() => renderDrawer('board')).catch(() => {}); });
+          .catch(e => { toast(e.message, 'err'); fetchState(true).then(renderCurrent).catch(() => {}); });
         rq.onclick = () => { fields[i].required = !fields[i].required; commit(); renderFields(fields); };
         k.onchange = () => { fields[i].key = k.value.trim(); commit(); };
         lb.onchange = () => { fields[i].label = lb.value; commit(); };
@@ -1599,14 +1612,14 @@ function renderBoardTab(body) {
   const addb = el('button', 'btn ghost', '+ 新建板块');
   addb.onclick = async () => {
     const name = prompt('新板块名称（如 Malbio）'); if (!name) return;
-    try { await api('POST', '/api/boards', { name }); await fetchState(true); renderDrawer('board'); } catch (e) { toast(e.message, 'err'); }
+    try { await api('POST', '/api/boards', { name }); await fetchState(true); renderCurrent(); } catch (e) { toast(e.message, 'err'); }
   };
   body.append(addb);
 }
 
 /* ---- 派发 tab ---- */
 async function renderDispTab(body) {
-  if (!MODELS.length) { try { MODELS = (await api('GET', '/api/models')).providers; } catch {} }
+  if (!MODELS.length) await loadModels();
   const cfg = ST.config;
   const s = el('div', 'sec');
   s.innerHTML = `<div class="sec-t">默认模型 <span class="hint" style="margin-left:auto">卡片可覆盖</span></div>
@@ -1696,9 +1709,12 @@ function renderSysTab(body) {
   $('#btn-sound').textContent = soundOn ? '🔊 提示音' : '🔈 静音';
   $('#btn-sound').classList.toggle('on', soundOn);
   if (!TOKEN) { showBoot(); return; }
+  const token = TOKEN;
   try {
-    api('GET', '/api/models').then(result => { MODELS = result.providers || []; if (ST) syncCards(); }).catch(() => {});
+    loadModels();
     await fetchState();
+    if (TOKEN !== token) return;
+    localStorage.setItem('ops-token', token);
     connectSSE();
   } catch (e) { if (e.message !== '未授权') { startupError = e.message; updateHealth(); toast('初始化失败: ' + e.message, 'err'); } }
 })();

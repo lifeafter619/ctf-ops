@@ -481,16 +481,21 @@ const INDEX_STATUS_MAP = {
 const indexer = {
   ok: null, // null=未校验 true=可用 false=禁用
   _lastBackupAt: 0,
+  _updates: new Map(),
   _validateOnce() {
     if (this.ok !== null) return this.ok;
     try {
       const db = new DatabaseSync(INDEX_DB, { readOnly: true });
-      const cols = db.prepare('PRAGMA table_info(tasks)').all().map(c => c.name);
-      db.close();
+      let cols;
+      try { cols = db.prepare('PRAGMA table_info(tasks)').all().map(c => c.name); }
+      finally { db.close(); }
       const missing = INDEX_REQUIRED_COLS.filter(c => !cols.includes(c));
       if (missing.length) { console.error('[idx] schema 校验失败,缺字段:', missing.join(',')); this.ok = false; }
       else { this.ok = true; log('[idx] tasks-index schema 校验通过'); }
-    } catch (e) { console.error('[idx] 索引库不可读:', e.message); this.ok = false; }
+    } catch (e) {
+      if (e.errcode === 5 || e.errcode === 6) throw e;
+      console.error('[idx] 索引库不可读:', e.message); this.ok = false;
+    }
     return this.ok;
   },
   _backup() {
@@ -537,15 +542,16 @@ const indexer = {
   },
   insertTask(c, sessionId, traceId, modelLabel) {
     if (!sessionId || !sessionId.startsWith('sess_')) return;
-    if (!this._validateOnce()) return;
     const wsKey = store.config.workspace;
     this._retry(() => {
+      if (challengeById(c.id) !== c || c.sessionId !== sessionId || !this._validateOnce()) return;
       const env = this._envRow(wsKey) || { workspace_key: wsKey, workspace_path: wsKey, project_id: null, host_id: 'local', root_path: wsKey };
       this._backupIfNeeded();
       const db = new DatabaseSync(INDEX_DB);
       try {
         const t = now();
         const title = this._title(c);
+        const [status, outcome] = INDEX_STATUS_MAP[c.status] || ['completed', 'completed'];
         // title_overridden=1 + cli_title_source='custom' 双保险:桌面端同步时只认 'custom' 为
         // "用户自定义标题"并永不覆盖(实测 SQL:WHEN cli_title_source='custom' ... THEN cli_title),
         // 填 'default' 会被视为无正式标题,用户一打开会话就被模型输出重新生成(2026-10-31 demo6 实测)
@@ -554,42 +560,47 @@ const indexer = {
         const meta = JSON.stringify({ taskId: sessionId, traceId: traceId || sessionId, title: c.title,
           workspacePath: env.workspace_path, createdAt: t, updatedAt: t, mode: c.mode || 'yolo',
           model: modelLabel, thoughtLevel: (c.model && c.model.reasoningLevel) || store.config.defaultModel.reasoningLevel,
-          provider: 'glm', status: 'running', target: (c.extra && c.extra.target) || null, titleOverridden: true });
+          provider: 'glm', status, target: (c.extra && c.extra.target) || null, titleOverridden: true });
         db.prepare(`INSERT INTO tasks (workspace_key, workspace_path, task_id, title, task_status,
           provider, mode, model, created_at, updated_at, last_unread_at, pinned, archived, deleted,
           title_overridden, searchable_text, meta_json, host_id, root_path, project_id, cli_title, cli_title_source,
           cli_created_at, cli_updated_at, cli_last_outcome, cli_deleted, handoff_pending)
           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
-          .run(env.workspace_key, env.workspace_path, sessionId, title, 'running',
+          .run(env.workspace_key, env.workspace_path, sessionId, title, status,
             'glm', c.mode || 'yolo', modelLabel, t, t, 0, 0, 0, 0, 1,
             `${c.title}\n${c.desc || ''}`.slice(0, 4000), meta,
-            env.host_id, env.root_path, env.project_id, title, 'custom', t, t, 'running', 0, 0);
+            env.host_id, env.root_path, env.project_id, title, 'custom', t, t, outcome, 0, 0);
       } finally { db.close(); }
       log('[idx] 行已写入:', sessionId);
     }, 'INSERT');
   },
   updateTask(c) {
-    if (!this._validateOnce()) return;
-    if (!c.sessionId || !c.sessionId.startsWith('sess_')) return;
+    const sid = c.sessionId;
+    if (!sid || !sid.startsWith('sess_')) return;
+    const update = { title: this._title(c), state: INDEX_STATUS_MAP[c.status] || ['completed', 'completed'] };
+    this._updates.set(sid, update);
     this._retry(() => {
+      if (this._updates.get(sid) !== update || !this._validateOnce()) return;
       this._backupIfNeeded();
       const db = new DatabaseSync(INDEX_DB);
       try {
         const t = now();
-        const [status, outcome] = INDEX_STATUS_MAP[c.status] || ['completed', 'completed'];
+        const [status, outcome] = update.state;
         db.prepare(`UPDATE tasks SET title=?, task_status=?, cli_last_outcome=?, updated_at=?, cli_updated_at=?
           WHERE task_id = ? AND substr(task_id,1,5)='sess_'`)
-          .run(this._title(c), status, outcome, t, t, c.sessionId);
+          .run(update.title, status, outcome, t, t, sid);
       } finally { db.close(); }
-    }, 'UPDATE');
+    }, 'UPDATE').finally(() => { if (this._updates.get(sid) === update) this._updates.delete(sid); });
   },
   deleteTask(c) {
-    if (!this._validateOnce()) return;
-    if (!c.sessionId || !c.sessionId.startsWith('sess_')) return;
+    const sid = c.sessionId;
+    if (!sid || !sid.startsWith('sess_')) return;
+    this._updates.delete(sid);
     this._retry(() => {
+      if (!this._validateOnce()) return;
       this._backupIfNeeded();
       const db = new DatabaseSync(INDEX_DB);
-      try { db.prepare(`DELETE FROM tasks WHERE task_id = ? AND substr(task_id,1,5)='sess_'`).run(c.sessionId); }
+      try { db.prepare(`DELETE FROM tasks WHERE task_id = ? AND substr(task_id,1,5)='sess_'`).run(sid); }
       finally { db.close(); }
     }, 'DELETE');
   },
@@ -674,6 +685,8 @@ function autoWriteup(c) {
   if (c.wpFed || !c.flag || !store.config.autoWriteup || zc.down || turnActive(c) || dispatches.has(c.id)) return;
   const sid = c.sessionId, s = trackSession(sid, c);
   const generation = (s.turnGeneration || 0) + 1, eventCount = s.eventCount || 0;
+  // Completion signals have no turn ID; require new-turn evidence before accepting another end.
+  s.awaitingWriteupStart = generation;
   const current = () => challengeById(c.id) === c && c.sessionId === sid
     && sessions.get(sid) === s && s.turnGeneration === generation;
   c.wpFed = true;
@@ -725,6 +738,7 @@ function bufferLog(c, s, text) {
 }
 function appendDelta(c, delta) {
   const s = sessions.get(c.sessionId); if (!s) return;
+  delete s.awaitingWriteupStart;
   s.seenEventAt = now();
   s.eventCount = (s.eventCount || 0) + 1;
   s.rb.push(delta);
@@ -828,6 +842,7 @@ function setStatus(c, status, event, note) {
 function turnStarted(c) {
   if (!c.sessionId) return;
   const s = sessions.get(c.sessionId) || trackSession(c.sessionId, c);
+  delete s.awaitingWriteupStart;
   s.seenEventAt = now();
   if (s.turnOpen) return;
   s.turnGeneration = (s.turnGeneration || 0) + 1;
@@ -839,7 +854,7 @@ function turnStarted(c) {
 function turnCompleted(c, payload) {
   const s = sessions.get(c.sessionId); if (!s) return;
   s.seenEventAt = now();
-  if (!s.turnOpen) return;
+  if (!s.turnOpen || (s.awaitingWriteupStart && s.awaitingWriteupStart === s.turnGeneration)) return;
   s.turnOpen = false;
   appendDelta(c, '\n');
   const dur = payload && payload.duration ? ` (${Math.round(payload.duration / 1000)}s)` : '';
@@ -858,6 +873,13 @@ const touchSession = sid => {
 
 zc.notifyHandler = j => {
   const p = j.params || {};
+  const s = sessions.get(p.sessionId);
+  const ending = (j.method === 'session/event' && p.type === 'turn.completed')
+    || (j.method === 'state.updated' && p.reason === 'prompt_completed')
+    || (j.method === 'computer-use/operation-event' && p.kind === 'turn-completed');
+  if (ending && s?.awaitingWriteupStart && s.awaitingWriteupStart === s.turnGeneration) return;
+  if (s && !ending && ((j.method === 'session/event' && /tool/i.test(p.type || ''))
+    || (j.method === 'computer-use/operation-event' && p.kind))) delete s.awaitingWriteupStart;
   if (j.method === 'session/event') {
     const c = challengeBySession(p.sessionId); if (!c) return;
     touchSession(p.sessionId); // 任何事件都算活跃:长工具执行期没有文本增量也不被误判停滞
@@ -866,7 +888,7 @@ zc.notifyHandler = j => {
       if (pl.kind === 'text_delta' && typeof pl.delta === 'string') appendDelta(c, pl.delta);
       else if (typeof pl.delta === 'string') { // thought 等其他通道:只落盘(同样走缓冲批量刷)
         const s = sessions.get(c.sessionId);
-        if (s) bufferLog(c, s, pl.delta);
+        if (s) { delete s.awaitingWriteupStart; bufferLog(c, s, pl.delta); }
       }
     } else if (p.type === 'turn.started') turnStarted(c);
     else if (p.type === 'turn.completed') turnCompleted(c, p.payload);
@@ -1067,7 +1089,8 @@ async function startSession(c) {
     }
     const keepExternal = c.sessionId === previous.sessionId && !unchanged();
     if (!keepExternal) Object.assign(c, previous);
-    setStatus(c, keepExternal ? c.status : previous.status === 'queued' ? 'draft' : previous.status, 'dispatch-failed', e.message || e.code);
+    if (zc.down && (c.status === 'running' || c.status === 'idle')) c.status = 'interrupted';
+    setStatus(c, c.status === 'queued' ? 'draft' : c.status, 'dispatch-failed', e.message || e.code);
     throw e;
   } finally {
     starting.delete(c.id);
@@ -1242,7 +1265,7 @@ function correctStaleRunning() {
     if (s && now() - s.seenEventAt <= 120000) continue;
     if (c._reconciledAt && now() - c._reconciledAt <= 120000) continue;
     c._reconciledAt = 0;
-    if (s && s.turnOpen) turnCompleted(c, null);
+    if (s && s.turnOpen) { delete s.awaitingWriteupStart; turnCompleted(c, null); }
     else setStatus(c, 'idle', 'turn-completed');
   }
 }
@@ -1321,6 +1344,7 @@ function readBody(req, limit = 2 * 1024 * 1024) {
 }
 async function readJsonBody(req) {
   const buf = await readBody(req);
+  if (!checkToken(req, new URL(req.url, 'http://x'))) throw httpError(401, '未授权：token 已失效');
   if (!buf.length) return {};
   let body;
   try { body = JSON.parse(buf.toString('utf8')); } catch { throw httpError(400, 'JSON 解析失败'); }
@@ -1479,7 +1503,7 @@ route('PUT', /^\/api\/challenges\/(c_[0-9a-f]+)$/, async (req, res, m) => {
     const title = String(body.title).trim();
     if (!title) throw httpError(400, '题名不能为空');
     const newDir = sanitizeTitle(title);
-    if (newDir !== c.dir) {
+    if (newDir !== c.dir && !(process.platform === 'win32' && newDir.toLowerCase() === c.dir.toLowerCase())) {
       if (turnActive(c) || uploads.has(c.id)) throw httpError(409, '回合或上传进行中，请结束后改名');
       const newPath = path.join(TASKS_DIR, newDir);
       if (fs.existsSync(newPath)) throw httpError(409, `目录 tasks/${newDir}/ 已存在`);
@@ -1580,6 +1604,7 @@ route('PUT', /^\/api\/challenges\/(c_[0-9a-f]+)\/attachments$/, async (req, res,
   try {
     await pipeline(req, meter, fs.createWriteStream(temporary, { flags: 'wx' }));
     if (over) throw httpError(413, `附件超过上限 ${Math.round(limit / 1048576)}MB`);
+    if (!checkToken(req, urlObj)) throw httpError(401, '未授权：token 已失效');
     fs.renameSync(temporary, disk);
   } finally {
     try { fs.unlinkSync(temporary); } catch {}

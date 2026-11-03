@@ -102,25 +102,27 @@ node --check console.js
 node --test probe/regression-test.cjs probe/brain-check.cjs
 ```
 
-`regression-test.cjs` 在临时目录验证 REST、调度并发、RPC 断开/写管道错误、状态与日志重试、流式候选/确认协议、模板升级、附件身份与路径边界、自定义字段合并及 SQLite 写入范围。`brain-check.cjs` 检查模块引用、验旗工具契约和 native 环境巡检。浏览器回归入口：`node probe/ui-check-run.cjs`（零依赖驱动，自起 `127.0.0.1:7891` 只服务 `console.html`，再调用 `probe/ui-check.js` 的函数体；Playwright 依次从 `PLAYWRIGHT_MODULE` 环境变量、本机安装、已知本地路径解析，缺失时退出码 2 并给出提示）。`ui-check.js` 是 Playwright 浏览器回归函数；拦截所有 API，检查 320–1920px 布局、主题、焦点、保存防重、慢模型加载、断线补日志、异步状态竞态、编辑顺序、令牌更新和终端内存上限，截图写入 `output/playwright/`。
+`regression-test.cjs` 在临时目录验证 REST、调度并发、RPC 断开/写管道错误、状态与日志重试、流式候选/确认协议、模板升级、附件身份与路径边界、自定义字段合并及 SQLite 写入范围。`brain-check.cjs` 检查模块引用、验旗工具契约和 native 环境巡检。浏览器回归入口：`node probe/ui-check-run.cjs`（零依赖驱动，自起 `127.0.0.1:7891` 只服务 `console.html`，依次执行 `ui-check.js` 与 `ui-audit-check.cjs`；Playwright 依次从 `PLAYWRIGHT_MODULE` 环境变量、本机安装、已知本地路径解析，缺失时退出码 2 并给出提示）。`ui-check.js` 拦截所有 API，检查 320–1920px 布局、主题、焦点、保存防重、慢模型加载、断线补日志、异步状态竞态、编辑顺序、令牌更新和终端内存上限，截图写入 `output/playwright/`。`ui-audit-check.cjs` 使用独立浏览器上下文并拦截全部请求，检查首次登录、错误 URL 令牌、并发登录、字段变化和迟到的设置响应。
 
 2026-11-02 审计与补充回归见 [审计记录](docs/audit-2026-11-02.md)；2026-11-03 第四轮独立复核与修复见 [第四轮审计记录](docs/audit-2026-11-03.md)。快速录入上传失败会保留文件并重试同一题；录入中冻结表单，编辑失败保留输入，派题等待保存结果。终端支持回看旧输出；首屏失败可通过持续提示重试。未保存修改与待重试附件只保留在当前页面内，刷新或关闭页面前需自行保留。
 
-`brain/tools/state_note.py` 要求 `--state-dir` 已存在且不是链接，位于仓库内时必须是本题目录 `tasks/<题名>/`，并且只写实际用到内容的文件（`state.md` / `evidence.md`）。`brain/tools/flag_extract.py` 给了文件参数时不再读取 stdin。
+`brain/tools/state_note.py` 要求 `--state-dir` 已存在，不经过符号链接或 Windows 联接；位于仓库内时必须是 `tasks/` 的直接子题目录，不能使用 `tasks/` 总目录。只读写实际用到的笔记文件，写入前统一拒绝链接、硬链接和非普通文件。`brain/tools/flag_extract.py` 给了文件参数时不再读取 stdin。
 
 Git Bash 工件脚本现在要求已存在的实际题目录；源码扫描使用 `--state-dir <实际题目录>` 或 `CTF_STATE_DIR`，输出须为本题 `artifacts/` 内的新目录或空目录。脚本先检查依赖和路径，拒绝越界链接及覆盖原证据；缺少 `dirsearch` 时可直接使用已安装的 `ffuf`。从 PowerShell 调用 Bash 时显式使用 native Git Bash 路径，避免命中 WSL 的 `bash.exe`。
 
 本机工具巡检：`powershell -NoProfile -File brain/tools/env-check.ps1`（`-Json` 输出结构化结果）。不安装工具、不改 PATH、不启动 WSL；Git Bash 的 `env-check.sh` 也默认只检查 native，显式提供发行版参数才检查 WSL。
 
-下列原有探针涉及真实会话或桌面端索引，按需单独运行：
+下列协议诊断仍需真实 app-server，按需单独运行；不属于自动回归：
 
 | 脚本 | 用途 |
 |---|---|
-| `sqlite-write-test.cjs` | node:sqlite 直写索引库验证（备份保护下插删） |
-| `capture-events.cjs` / `capture-sub2.cjs` | app-server 事件形状捕获（文本增量/回合边界/订阅机制） |
-| `api-smoke.cjs` | REST API 冒烟（CRUD/上传/改名跟随） |
-| `e2e-test.cjs` | 端到端：派发→SSE→flag→solved→续喂→索引标题 |
-| `restart-test.cjs` | 运行中重启 console.js 的对账恢复 |
+| `capture-sub2.cjs` | 带 deliveryKind 的事件订阅与文本增量捕获 |
+| `brain-load-test.cjs` | 验证会话自动加载根规则，调用一次真实模型回合 |
+| `model-probe.cjs` | 捕获运行时模型及推理等级清单 |
+| `resume-desktop-surface.cjs` | 用指定 sessionId 检查桌面方式恢复会话 |
+| `stop-idle-probe.cjs` | 检查空闲会话停止接口的响应 |
+
+2026-11-03 清理了重复、过时的真实索引写入与固定题目探针，以及已完成的旧计划。替代入口和删除理由见审计记录；运行数据、现场与原始证据不在清理范围内。
 
 ## 实测协议要点（细节见 docs/zcode-integration.md）
 

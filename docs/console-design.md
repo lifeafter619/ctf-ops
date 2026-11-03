@@ -1,7 +1,7 @@
 # CTF 控制台（console）雏形 —— 设计文档
 
 > 状态：已实现并实测通过（2026-10-29）。实现物：`console.js`（服务端）+ `console.html`（前端，按 §2 允许拆为两文件）。
-> 2026-11-01 更新：本文件保留最初设计背景；当前行为以 README 与 `docs/agent-brain.md` 为准。Agent 按需委派且先回源验旗，`CANDIDATE:` 不改 solved；WP 为可关闭的独立续喂。通信增加流标识/偏移恢复、错误合并与写入重试；前端增加异步快照保护、键盘设置导航和持续错误提示。验证计划见 `docs/superpowers/plans/2026-11-01-comprehensive-optimization.md`。
+> 2026-11-01 更新：本文件保留最初设计背景；当前行为以 README 与 `docs/agent-brain.md` 为准。Agent 按需委派且先回源验旗，`CANDIDATE:` 不改 solved；WP 为可关闭的独立续喂。通信增加流标识/偏移恢复、错误合并与写入重试；前端增加异步快照保护、键盘设置导航和持续错误提示。验证结果见 `docs/audit-2026-11-03.md`。
 > 实测补充（实现时确认的协议细节，已并入代码）：① 文本增量必须先 `session/subscribe {sessionId, deliveryKind:"desktop-continuous"}`，
 > 随后经 `session/event` 通知携带 `model.streaming {kind:"text_delta", delta}`，不订阅收不到文本；
 > ② 回合边界三信号：`turn.completed` / `operation-event kind=turn-completed` / `state.updated reason=prompt_completed`（需去重）；
@@ -179,7 +179,7 @@ POST /api/challenges/:id/dispatch
    预检失败 → 报错阻断，但 UI 提供「仍要派发」强派按钮（预检是提示不是硬闸）
 ⑥ 合成提示词（全局约定 + 卡片所选模板变体 + 自定义字段）→ session/send
 ⑦ indexer 按原生格式 INSERT tasks 行（照抄 zcode-integration.md §3.2 配方，
-   probe/full-row-test.cjs 为可执行参考；provider 固定 'glm'，host_id/project_id/root_path
+   当前可执行参考为 console.js 的 indexer.insertTask 与 probe/regression-test.cjs；provider 固定 'glm'，host_id/project_id/root_path
    抄同工作区 session_ 原生行）
 ⑧ status=running，广播 SSE
 ⑨ 单题单会话原则：每道题同一时刻只有一个活跃会话,并行检索不解控制台开多会话（桌面版
@@ -305,7 +305,7 @@ POST /api/challenges/:id/dispatch
 2. store（boards/challenges/config JSON 读写）+ 题目 CRUD + 附件 PUT 上传落盘
 3. 模板系统：合成函数（全局 + 变体 + 自定义字段占位符）+ 板块字段管理 + 变体管理（设置页读写）
 4. zcclient：spawn app-server + 行分割 JSON + id 多路分发 + requestRuntimePreferences 自动应答
-   （参考 probe/full-row-test.cjs）+ 权限自动批准。⚠ probe 只演示了 requestRuntimePreferences
+   （参考 console.js 的 ZcClient）+ 权限自动批准。⚠ 早期探针只演示了 requestRuntimePreferences
    的应答；yolo 模式下 interaction/requestPermission 是否会触发、应答载荷形状，实现时实抓，
    通用兜底：对未知反向请求回 `{id, result:{}}` 并打日志
 5. 派发链路：create→setModel→setMode→预检→send + indexer INSERT（跑通一题，桌面端可见）

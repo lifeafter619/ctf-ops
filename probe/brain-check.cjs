@@ -96,6 +96,46 @@ test('state notes write both files with the existing section format when both re
   assert.match(evidence, /## Verified\n- \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2} b\n/);
 });
 
+test('state notes reject task junctions and paths through linked parents', t => {
+  for (const throughParent of [false, true]) {
+    const directory = temporary(t), outside = path.join(directory, 'outside'), link = path.join(directory, 'link');
+    fs.mkdirSync(outside);
+    const target = throughParent ? path.join(outside, 'task') : outside;
+    if (throughParent) fs.mkdirSync(target);
+    fs.symlinkSync(outside, link, 'junction');
+    const result = spawnSync('python', [path.join(root, 'brain/tools/state_note.py'), '--state-dir', throughParent ? path.join(link, 'task') : link, '--fact', 'escape'], {
+      encoding: 'utf8', windowsHide: true,
+    });
+    assert.notEqual(result.status, 0, 'linked task paths must be refused');
+    assert.deepEqual(fs.readdirSync(target), []);
+  }
+});
+
+test('state notes validate all output files before changing any note', t => {
+  for (const kind of ['file', 'hardlink']) {
+    const directory = temporary(t), outside = path.join(directory, 'original.md'), task = path.join(directory, 'task');
+    fs.mkdirSync(task); fs.writeFileSync(outside, 'original evidence');
+    const state = path.join(task, 'state.md'), evidence = path.join(task, 'evidence.md');
+    fs.writeFileSync(state, 'original state');
+    if (kind === 'hardlink') fs.linkSync(outside, evidence); else fs.symlinkSync(outside, evidence, 'file');
+    const result = spawnSync('python', [path.join(root, 'brain/tools/state_note.py'), '--state-dir', task, '--fact', 'new fact', '--evidence', 'new evidence'], {
+      encoding: 'utf8', windowsHide: true,
+    });
+    assert.notEqual(result.status, 0, 'linked output files must be refused');
+    assert.equal(fs.readFileSync(outside, 'utf8'), 'original evidence');
+    assert.equal(fs.readFileSync(state, 'utf8'), 'original state');
+  }
+});
+
+test('state notes reject the repository task container without touching real tasks', t => {
+  const repository = temporary(t), tool = path.join(repository, 'brain/tools/state_note.py'), tasks = path.join(repository, 'tasks');
+  fs.mkdirSync(path.dirname(tool), { recursive: true }); fs.mkdirSync(tasks);
+  fs.copyFileSync(path.join(root, 'brain/tools/state_note.py'), tool);
+  const result = spawnSync('python', [tool, '--state-dir', tasks, '--fact', 'escape'], { encoding: 'utf8', windowsHide: true });
+  assert.notEqual(result.status, 0, 'tasks/ is not a task directory');
+  assert.deepEqual(fs.readdirSync(tasks), []);
+});
+
 test('flag extraction reads only its file arguments and ignores piped stdin', t => {
   const directory = temporary(t);
   const file = path.join(directory, 'scan.txt');

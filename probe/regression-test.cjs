@@ -97,6 +97,15 @@ function childFixture() {
   return proc;
 }
 
+function indexFixture(app) {
+  const file = path.join(app.root, '.zcode/v2/tasks-index.sqlite');
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const db = new DatabaseSync(file);
+  db.exec('CREATE TABLE tasks (' + app.INDEX_REQUIRED_COLS.map(name => name + ' TEXT' + (name === 'task_id' ? ' PRIMARY KEY' : '')).join(',') + ')');
+  app.indexer.ok = null;
+  return db;
+}
+
 async function api(app, method, pathname, body, token = app.store.config.token) {
   if (!app.server.listening) await new Promise(resolve => app.server.listen(0, '127.0.0.1', resolve));
   const port = app.server.address().port;
@@ -791,12 +800,12 @@ for (const resumed of [false, true]) {
   });
 }
 
-test('process death during redispatch initialization cannot revive the old idle session', async t => {
+for (const phase of ['session/create', 'session/send']) test(`process death during redispatch ${phase} cannot revive the old idle session`, async t => {
   const app = harness(t), c = app.add('dead-old-session'), original = app.zc.req, entered = deferred(), release = deferred();
   await app.dispatchChallenge(c, true); app.turnCompleted(c);
   const oldSid = c.sessionId;
   app.zc.req = async (method, params) => {
-    if (method === 'session/create') { entered.resolve(); await release.promise; throw { code: 'PROC_DEAD', message: 'fixture process death' }; }
+    if (method === phase) { entered.resolve(); await release.promise; throw { code: 'PROC_DEAD', message: 'fixture process death' }; }
     return original(method, params);
   };
   const pending = app.dispatchChallenge(c, true).catch(error => error);
@@ -804,6 +813,63 @@ test('process death during redispatch initialization cannot revive the old idle 
   const result = await pending;
   assert.equal(result.code, 'PROC_DEAD'); assert.equal(c.status, 'interrupted');
   assert.equal(c.sessionId, oldSid); assert.equal(app.sessions.has(oldSid), false);
+});
+
+test('token rotation rejects JSON mutations whose old-token body is still pending', async t => {
+  const app = harness(t);
+  await api(app, 'GET', '/api/state');
+  const entered = new Promise(resolve => app.server.once('request', resolve));
+  const pending = delayedBody(app, 'PUT', '/api/config', '{"maxConcurrent":');
+  await entered;
+  assert.equal((await api(app, 'POST', '/api/config/reset-token')).status, 200);
+  pending.request.end('9}');
+  assert.equal(await pending.response, 401);
+  assert.equal(app.store.config.maxConcurrent, 4);
+});
+
+test('token rotation rejects a pending upload without replacing its original file', async t => {
+  const app = harness(t), c = app.add('revoked-upload');
+  await api(app, 'PUT', `/api/challenges/${c.id}/attachments?name=source.txt`, 'original evidence');
+  const entered = new Promise(resolve => app.server.once('request', resolve));
+  const pending = delayedBody(app, 'PUT', `/api/challenges/${c.id}/attachments?name=source.txt`, 'new');
+  await entered;
+  assert.equal((await api(app, 'POST', '/api/config/reset-token')).status, 200);
+  pending.request.end(' content');
+  assert.equal(await pending.response, 401);
+  assert.equal(fs.readFileSync(path.join(app.root, 'tasks', c.dir, 'source.txt'), 'utf8'), 'original evidence');
+  assert.deepEqual(fs.readdirSync(path.join(app.root, 'tasks', c.dir)).sort(), ['meta.json', 'source.txt']);
+});
+
+test('case-only title edits preserve the existing Windows task directory', async t => {
+  const app = harness(t), c = app.add('CaseOnly');
+  const result = await api(app, 'PUT', '/api/challenges/' + c.id, { title: 'caseonly' });
+  assert.equal(result.status, 200);
+  assert.equal(c.title, 'caseonly');
+  assert.equal(c.dir, 'CaseOnly');
+  assert.ok(fs.existsSync(path.join(app.root, 'tasks', c.dir, 'meta.json')));
+});
+
+for (const evidence of ['turn.started', 'model.streaming']) test(`duplicate solving ends do not finish writeup before ${evidence}`, async t => {
+  const app = harness(t), c = app.add('writeup-end-race'), waiting = app.add('queued-after-writeup');
+  app.store.config.maxConcurrent = 1;
+  await app.dispatchChallenge(c, true);
+  const original = app.zc.req, release = deferred();
+  app.zc.req = async (method, params) => method === 'session/send' && params.sessionId === c.sessionId ? release.promise : original(method, params);
+  app.appendDelta(c, 'FLAG: result{writeup_end_race}\n');
+  app.zc.notifyHandler({ method: 'session/event', params: { sessionId: c.sessionId, type: 'turn.completed' } });
+  const tracker = app.sessions.get(c.sessionId), events = tracker.eventCount;
+  assert.equal(tracker.turnOpen, true);
+  await new Promise(resolve => setImmediate(resolve));
+  app.zc.notifyHandler({ method: 'state.updated', params: { sessionId: c.sessionId, reason: 'prompt_completed' } });
+  assert.equal(tracker.turnOpen, true);
+  assert.equal(tracker.eventCount, events, 'duplicate ends cannot prove delivery of the writeup');
+  assert.equal((await app.dispatchChallenge(waiting, true)).queued, true);
+  app.zc.notifyHandler({ method: 'session/event', params: { sessionId: c.sessionId, type: evidence, payload: { kind: 'text_delta', delta: 'writeup output' } } });
+  app.zc.notifyHandler({ method: 'session/event', params: { sessionId: c.sessionId, type: 'turn.completed' } });
+  release.resolve({ result: {} });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(tracker.turnOpen, false);
+  assert.equal(waiting.status, 'running');
 });
 
 for (const phase of ['precheck', 'create']) {
@@ -1295,6 +1361,54 @@ test('index mutations preserve native rows and update only exact sess_ IDs', t =
     assert.equal(db.prepare('SELECT cli_last_outcome FROM tasks WHERE task_id=?').get(c.sessionId).cli_last_outcome, 'completed');
     app.indexer.deleteTask(c);
     assert.equal(db.prepare('SELECT count(*) AS count FROM tasks').get().count, 2);
+  } finally { db.close(); }
+});
+
+for (const deleted of [false, true]) test(`delayed index insertion ${deleted ? 'does not recreate a deleted task' : 'uses the latest completed status'}`, async t => {
+  const app = harness(t), db = indexFixture(app), c = app.add('delayed-index');
+  try {
+    const backup = app.indexer._backupIfNeeded.bind(app.indexer);
+    let locked = true;
+    app.indexer._backupIfNeeded = () => { if (locked) { locked = false; throw new Error('fixture lock'); } backup(); };
+    c.sessionId = 'sess_delayed'; c.status = 'running';
+    app.indexer.insertTask(c, c.sessionId, '', 'fixture/model');
+    c.status = 'idle'; app.indexer.updateTask(c);
+    if (deleted) assert.equal((await api(app, 'DELETE', '/api/challenges/' + c.id)).status, 200);
+    await new Promise(resolve => setTimeout(resolve, 250));
+    const row = db.prepare('SELECT task_status, cli_last_outcome FROM tasks WHERE task_id=?').get('sess_delayed');
+    if (deleted) assert.equal(row, undefined);
+    else { assert.equal(row.task_status, 'completed'); assert.equal(row.cli_last_outcome, 'completed'); }
+  } finally { db.close(); }
+});
+
+test('an old index update retry keeps the original session and does not overwrite newer state', async t => {
+  const app = harness(t), db = indexFixture(app), c = app.add('index-redispatch');
+  try {
+    await app.dispatchChallenge(c, true);
+    const sid = c.sessionId, backup = app.indexer._backupIfNeeded.bind(app.indexer);
+    let locked = true;
+    app.indexer._backupIfNeeded = () => { if (locked) { locked = false; throw new Error('fixture lock'); } backup(); };
+    app.turnCompleted(c);
+    await app.dispatchChallenge(c, true);
+    await new Promise(resolve => setTimeout(resolve, 250));
+    assert.equal(db.prepare('SELECT task_status FROM tasks WHERE task_id=?').get(sid).task_status, 'completed');
+    assert.equal(db.prepare('SELECT task_status FROM tasks WHERE task_id=?').get(c.sessionId).task_status, 'running');
+    locked = true; app.turnCompleted(c);
+    c.status = 'solved'; app.indexer.updateTask(c);
+    await new Promise(resolve => setTimeout(resolve, 250));
+    assert.equal(db.prepare('SELECT title FROM tasks WHERE task_id=?').get(c.sessionId).title, 're-index-redispatch-已解出');
+  } finally { db.close(); }
+});
+
+test('a temporary schema lock retries validation and closes the failed database handle', async t => {
+  const app = harness(t), db = indexFixture(app), c = app.add('schema-lock');
+  try {
+    c.sessionId = 'sess_locked'; c.status = 'running';
+    db.exec('BEGIN EXCLUSIVE');
+    app.indexer.insertTask(c, c.sessionId, '', 'fixture/model');
+    db.exec('ROLLBACK');
+    await new Promise(resolve => setTimeout(resolve, 250));
+    assert.equal(db.prepare('SELECT task_id FROM tasks').get()?.task_id, 'sess_locked');
   } finally { db.close(); }
 });
 
@@ -1890,7 +2004,7 @@ test('late automatic writeup failures cannot reset a newer same-session turn lat
     return original(method, params);
   };
   app.appendDelta(c, 'FLAG: result{same_session_writeup}\n'); app.turnCompleted(c);
-  app.turnCompleted(c); await app.feedChallenge(c, 'manual continuation');
+  app.turnStarted(c); app.turnCompleted(c); await app.feedChallenge(c, 'manual continuation');
   release.resolve({ error: { message: 'fixture old writeup failed' } });
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(c.wpFed, true);

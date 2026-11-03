@@ -27,7 +27,7 @@
 | `prompt-modules/categories/*.md`（11 分类 + _common） | `brain/prompt-modules/categories/` | 路径改写；_common 收口段适配 `FLAG: ` 协议。分类含控制台板块之外的 ai/blockchain/mobile/osint/hardware——misc 题露出相应特征时读 |
 | `memory/*.md`（分类类比库 + index） | `brain/memory/` | 路径改写；删 workspace-maintenance.md（旧仓库复位日志，无移植价值） |
 | `scripts/flag_extract.py` | `brain/tools/flag_extract.py` | 默认提取候选；`--flag-line` 必须附 `--verified`，由调用者保证已回源验旗 |
-| `scripts/state_note.py` | `brain/tools/state_note.py` | 原样（state-dir 通用） |
+| `scripts/state_note.py` | `brain/tools/state_note.py` | 校验实际题目录与笔记文件，拒绝目录联接、符号链接及硬链接写入 |
 | `scripts/new_artifact_dir.sh` | `brain/tools/new_artifact_dir.sh` | 原样 |
 | `scripts/web_source_hunt.sh` | `brain/tools/web_source_hunt.sh` | 用法文案路径改题目录 |
 | （新增）`brain/tools/env-check.ps1` / `env-check.sh` | — | native Windows 只读巡检；PowerShell 支持 `-Json`，Git Bash 仅显式给发行版才检查 WSL |
