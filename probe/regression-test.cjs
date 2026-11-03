@@ -15,11 +15,27 @@ function harness(t, options = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ctf-console-test-'));
   const timers = new Set();
   const intervals = new Map();
+  const output = [];     // console.log/error 输出,按调用顺序记录
+  const handlers = new Map(); // 生命周期代码注册的 process 事件处理器
+  const proc = Object.create(process);
+  // options.process 通常是 {...process, env}:直接 Object.assign 会撞上 process 的只读/访问器属性
+  // (TypeError: Cannot assign to read only property 'version'),用 defineProperty 建自有属性绕过继承
+  for (const [key, value] of Object.entries(options.process || {})) {
+    Object.defineProperty(proc, key, { value, writable: true, enumerable: true, configurable: true });
+  }
+  proc.on = (name, fn) => { handlers.set(name, fn); return proc; };
+  // 不能直接写 proc.exitCode:process.exitCode 是原型上的访问器,赋值会经 setter 改掉本进程的真实退出码,
+  // node:test 的子进程随即以 1 退出,表现为文件级 'test failed'(exitCode: 1)。改为自有 getter。
+  let exitCode = null;
+  proc.exit = code => { exitCode = code; };
+  Object.defineProperty(proc, 'exitCode', { get: () => exitCode, configurable: true });
   const source = fs.readFileSync(path.join(__dirname, '..', 'console.js'), 'utf8');
   const boundary = source.lastIndexOf('\nstore.load();');
   assert.ok(boundary > 0);
   const context = vm.createContext({
-    __dirname: root, Buffer, URL, console: { log() {}, error() {} }, process: options.process || process,
+    __dirname: root, Buffer, URL,
+    console: { log: (...args) => output.push(['log', ...args]), error: (...args) => output.push(['error', ...args]) },
+    process: proc,
     require: name => name === 'os' ? { ...os, homedir: () => root }
       : name === 'fs' && options.fs ? options.fs
       : name === 'child_process' && (options.spawn || options.exec) ? { ...require(name),
@@ -31,6 +47,20 @@ function harness(t, options = {}) {
   app.store.load();
   app.indexer.ok = false;
   app.zc.down = false;
+  // store.load() 之后是监听失败处理、就绪回调、flushState、SIGINT/SIGTERM 与崩溃兜底:
+  // 此前完全不被加载,崩溃落盘、端口占用这些行为零覆盖。这里在同一 context 里补加载,
+  // 只把 server.listen 换成记录回调的桩(测试里不真占端口),process 事件注册到上面的 proc。
+  // 必须在 store.load() 之后求值:尾部会读 store.config.port。
+  const tail = source.slice(boundary).replace(/^\nstore\.load\(\);\n/, '\n');
+  const lifecycle = vm.runInContext(
+    'let __listen = null;\nconst __listenStub = (port, host, cb) => { __listen = { port, host, cb }; };\n'
+    + tail.replace('server.listen(', '__listenStub(')
+    + '\n;({ flushState, listen: () => __listen })', context);
+  app.flushState = lifecycle.flushState;
+  app.listen = lifecycle.listen;
+  app.output = output;
+  app.handlers = handlers;
+  app.process = proc;
   let next = 0;
   app.zc.req = async method => ({ result: method === 'session/create' ? { session: { sessionId: 'sess_test_' + (++next) } } : {} });
   app.add = title => {
@@ -2043,4 +2073,75 @@ test('restart backoff keeps growing while the child dies immediately', t => {
   app.zc._spawnProc();
   child.emit('exit', 1, null);
   assert.equal(app.zc._backoff, 8000, 'an immediate death must not reset the backoff to the base');
+});
+
+function rawGet(app, path) {
+  return new Promise((resolve, reject) => {
+    const request = http.get({ host: '127.0.0.1', port: app.server.address().port, path }, res => {
+      res.resume();
+      resolve(res.statusCode);
+    });
+    request.on('error', reject);
+  });
+}
+
+test('the query token authenticates exactly like the bearer header', async t => {
+  const app = harness(t);
+  await new Promise(resolve => app.server.listen(0, '127.0.0.1', resolve));
+  const token = app.store.config.token;
+  assert.equal(await rawGet(app, '/api/state?token=' + encodeURIComponent(token)), 200, 'the browser sends its token as a query parameter');
+  assert.equal(await rawGet(app, '/api/state'), 401, 'no token at all is rejected');
+  assert.equal(await rawGet(app, '/api/state?token=deadbeef'), 401, 'a wrong query token is rejected');
+});
+
+test('a live SSE stream delivers events and forgets a closed client', async t => {
+  const app = harness(t);
+  await new Promise(resolve => app.server.listen(0, '127.0.0.1', resolve));
+  const chunks = [];
+  const request = http.get({ host: '127.0.0.1', port: app.server.address().port,
+    path: '/api/stream?token=' + encodeURIComponent(app.store.config.token) }, res => {
+    assert.equal(res.statusCode, 200);
+    assert.match(res.headers['content-type'], /text\/event-stream/);
+    res.on('data', data => chunks.push(data.toString('utf8')));
+  });
+  await new Promise(resolve => setTimeout(resolve, 200));
+  assert.equal(app.sseClients.size, 1, 'the stream registers a client');
+  app.sseSend({ type: 'probe', value: 1 });
+  await new Promise(resolve => setTimeout(resolve, 200));
+  assert.ok(chunks.join('').includes('data: {"type":"probe","value":1}'), 'events reach the browser');
+  request.destroy();
+  await new Promise(resolve => setTimeout(resolve, 300));
+  assert.equal(app.sseClients.size, 0, 'a closed client is dropped');
+});
+
+test('an uncaught exception flushes state before exiting', t => {
+  const app = harness(t);
+  app.store.challenges.push(app.add('crash-flush'));
+  const crash = app.handlers.get('uncaughtException');
+  assert.ok(crash, 'the crash handler is registered at startup');
+  crash(new Error('boom'));
+  assert.equal(app.process.exitCode, 1, 'a crash exits non-zero');
+  const saved = JSON.parse(fs.readFileSync(path.join(app.root, 'data', 'challenges.json'), 'utf8'));
+  assert.ok(saved.some(c => c.dir === 'crash-flush'), 'the debounce window is flushed to disk before exiting');
+});
+
+test('a listen failure reports the occupied port and exits', t => {
+  const app = harness(t);
+  app.server.emit('error', Object.assign(new Error('listen EADDRINUSE: address already in use'), { code: 'EADDRINUSE' }));
+  const text = app.output.map(parts => parts.join(' ')).join('\n');
+  assert.match(text, /已被占用/, 'the operator gets an actionable message');
+  assert.match(text, new RegExp(String(app.store.config.port)));
+  assert.equal(app.process.exitCode, 1);
+});
+
+test('the ready callback starts the agent process and logs the access url', t => {
+  const child = childFixture(), app = harness(t, { spawn: () => child });
+  const listen = app.listen();
+  assert.ok(listen && listen.cb, 'the lifecycle tail registers a listen callback');
+  assert.equal(listen.port, app.store.config.port);
+  listen.cb();
+  assert.equal(app.zc.wantUp, true, 'the agent client is started once the port is bound');
+  const text = app.output.map(parts => parts.join(' ')).join('\n');
+  assert.match(text, /CTF 控制台已启动/);
+  assert.match(text, /\?token=/);
 });
