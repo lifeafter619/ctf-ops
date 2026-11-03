@@ -25,6 +25,7 @@ async (page) => {
   state.challenges[0].model = { providerId: 'saved-provider', modelId: 'saved-model', reasoningLevel: 'high' };
   await page.unrouteAll({ behavior: 'wait' });
   let releaseModels;
+  let failInitialState = true;
   const modelGate = new Promise(resolve => releaseModels = resolve);
   await page.route('**/api/**', async route => {
     const request = route.request();
@@ -33,7 +34,10 @@ async (page) => {
       return route.fulfill({ contentType: 'application/octet-stream', headers: { 'Content-Disposition': 'attachment; filename="fixture.log"' }, body: 'file content' });
     }
     let result = { ok: true };
-    if (url.pathname === '/api/state') result = state;
+    if (url.pathname === '/api/state') {
+      if (failInitialState) { failInitialState = false; return route.abort('failed'); }
+      result = state;
+    }
     else if (url.pathname === '/api/models') { await modelGate; result = { providers: [{ providerId: 'fixture', models: ['fixture-model'] }] }; }
     else if (url.pathname === '/api/templates') result = { global: 'Analyze {{title}}', byBoard: Object.fromEntries(boards.map(b => [b.id, [{ id: 'default', name: 'Default', body: '{{target}}' }]])) };
     else if (url.pathname.startsWith('/api/boards/') && request.method() === 'PUT') {
@@ -56,6 +60,9 @@ async (page) => {
   });
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.goto('http://127.0.0.1:7891/');
+  await page.locator('#toasts .toast').first().waitFor();
+  check(await page.locator('#health').isVisible(), 'initial state failure must leave a persistent, actionable recovery message');
+  await page.evaluate(() => document.querySelector('#health-retry').click());
   const paintedBeforeModels = await page.locator('.card').first().waitFor({ state: 'visible', timeout: 1000 }).then(() => true, () => false);
   check(paintedBeforeModels, 'initial task rendering must not wait for model discovery');
   if (paintedBeforeModels) {
@@ -173,9 +180,17 @@ async (page) => {
     check(await page.locator('.card[data-cid="c_000002"] [name=board]').isDisabled(), 'active tasks must disable the board selector');
     const logLink = card.locator('[name=download-log]');
     check(await logLink.count() === 1 && await logLink.getAttribute('href').then(x => x.includes('token=fixture-token')), 'log download must carry current authorization');
-    if (await logLink.count()) { const download = page.waitForEvent('download'); await logLink.click(); await download; check(true, 'log link must start a browser download'); }
+    if (await logLink.count()) {
+      const download = page.waitForEvent('download').then(() => true, () => false);
+      await logLink.click();
+      check(await download, 'log link must start a browser download');
+    }
     const attachmentLink = card.locator('.att a');
-    if (await attachmentLink.count()) { const download = page.waitForEvent('download'); await attachmentLink.click(); await download; check(true, 'attachment link must start a browser download'); }
+    if (await attachmentLink.count()) {
+      const download = page.waitForEvent('download').then(() => true, () => false);
+      await attachmentLink.click();
+      check(await download, 'attachment link must start a browser download');
+    }
     else check(false, 'attachment names must provide download links');
     await card.getByRole('button', { name: '展开或收起题目详情' }).click();
   }
@@ -554,6 +569,224 @@ async (page) => {
   });
   check(refreshedToken, 'attachment links must refresh after token rotation even when the attachment list is unchanged');
   await detailToggle.click();
+  const quickUploads = await page.evaluate(async () => {
+    const original = window.fetch, form = document.querySelector('.qcard'), board = ST.boards.find(b => b.id === 'web');
+    const json = (value, status = 200) => new Response(JSON.stringify(value), { status, headers: { 'Content-Type': 'application/json' } });
+    let releaseCreate, creates = 0, failUpload = true;
+    const uploaded = [];
+    window.fetch = (url, options) => url === '/api/challenges'
+      ? new Promise(resolve => { creates++; releaseCreate = resolve; })
+      : url === '/api/challenges/c_abcdef' ? Promise.resolve(json({ challenge: { id: 'c_abcdef', ...JSON.parse(options.body) } }))
+      : url === '/api/challenges/c_abcdef/attachments'
+        ? (uploaded.push(decodeURIComponent(options.headers['X-File-Name'])), Promise.resolve(json(
+          failUpload && uploaded.at(-1) === 'failed.zip' ? { error: 'fixture upload failure' } : { ok: true },
+          failUpload && uploaded.at(-1) === 'failed.zip' ? 503 : 200))) : original(url, options);
+    try {
+      form.querySelector('[name=title]').value = 'fixture upload';
+      form.querySelector('[name=desc]').value = 'keep this description';
+      qAddFiles(form, [new File(['a'], 'good.zip'), new File(['b'], 'failed.zip')]);
+      const submit = qSubmit(form, board);
+      const frozen = [...form.querySelectorAll('input,textarea,button')].every(control => control.disabled);
+      qAddFiles(form, [new File(['late'], 'late.zip')]);
+      const rejectedLateFile = qfiles.get(form).length === 2;
+      releaseCreate(json({ challenge: { id: 'c_abcdef' } })); await submit;
+      const retained = qfiles.get(form).map(file => file.name).join() === 'failed.zip'
+        && form.querySelector('[name=desc]').value === 'keep this description';
+      failUpload = false;
+      const retry = qSubmit(form, board);
+      await Promise.resolve();
+      if (creates > 1) releaseCreate(json({ challenge: { id: 'c_abcdef' } }));
+      await retry;
+      return { frozen, rejectedLateFile, retained, retriedSameTask: creates === 1 && uploaded.join() === 'good.zip,failed.zip,failed.zip',
+        recovered: !form.querySelector('[name=go]').disabled && !qfiles.get(form).length,
+        focused: document.activeElement === form.querySelector('[name=title]') };
+    } finally { window.fetch = original; qfiles.set(form, []); renderQAtts(form); form.querySelector('[name=title]').value = ''; }
+  });
+  check(quickUploads.frozen && quickUploads.rejectedLateFile, 'quick entry must freeze fields and reject new files while submission is pending');
+  check(quickUploads.retained, 'failed quick uploads must retain their files and description for retry');
+  check(quickUploads.retriedSameTask && quickUploads.recovered, 'retrying failed quick uploads must reuse the created challenge without resending successful files');
+  check(quickUploads.focused, 'quick entry must return keyboard focus to the title after its controls are enabled');
+  const singleEntryFrozen = await page.evaluate(async () => {
+    const original = window.fetch; showNewForm('web');
+    const form = document.querySelector('.col[data-bid="web"] .newform'); let release;
+    window.fetch = (url, options) => url === '/api/challenges' ? new Promise(resolve => release = resolve) : original(url, options);
+    try {
+      form.querySelector('[name=title]').value = 'fixture single entry';
+      const submit = form.querySelector('[name=ok]').onclick();
+      const frozen = [...form.querySelectorAll('input,textarea,button')].every(control => control.disabled);
+      release(new Response('{"challenge":{"id":"c_abcdef"}}', { headers: { 'Content-Type': 'application/json' } }));
+      await submit;
+      return frozen && [...form.querySelectorAll('input,textarea,button')].every(control => !control.disabled);
+    } finally { window.fetch = original; form.remove(); }
+  });
+  check(singleEntryFrozen, 'single entry must freeze fields and navigation while submitting, then restore them');
+  const bulkEntryFrozen = await page.evaluate(async () => {
+    const original = window.fetch; showNewForm('web');
+    const form = document.querySelector('.col[data-bid="web"] .newform');
+    renderBulkForm(form, 'web', ST.boards.find(b => b.id === 'web')); let release;
+    window.fetch = (url, options) => url === '/api/challenges' ? new Promise(resolve => release = resolve) : original(url, options);
+    try {
+      const textarea = form.querySelector('[name=bulk]'); textarea.value = 'fixture bulk entry';
+      const submit = form.querySelector('[name=go]').onclick();
+      const frozen = [...form.querySelectorAll('textarea,button')].every(control => control.disabled);
+      release(new Response('{"error":"fixture bulk failure"}', { status: 503, headers: { 'Content-Type': 'application/json' } }));
+      await submit;
+      return frozen && textarea.value === 'fixture bulk entry' && [...form.querySelectorAll('textarea,button')].every(control => !control.disabled)
+        && document.activeElement === textarea;
+    } finally { window.fetch = original; form.remove(); }
+  });
+  check(bulkEntryFrozen, 'bulk import must freeze text and navigation while submitting, then preserve failed rows and restore focus');
+  const draftEdits = await page.evaluate(async () => {
+    await fetchState();
+    const original = window.fetch, c = ST.challenges[1], card = els.get(c.id), input = card.querySelector('[name=desc]');
+    const json = (value, status = 200) => new Response(JSON.stringify(value), { status, headers: { 'Content-Type': 'application/json' } });
+    const snapshot = JSON.parse(JSON.stringify(ST)); snapshot.challenges.find(task => task.id === c.id).url = 'http://updated-server/';
+    let release;
+    window.fetch = (url, options) => url === '/api/state' ? Promise.resolve(json(snapshot))
+      : url === '/api/challenges/' + c.id && options.method === 'PUT' ? new Promise(resolve => release = resolve) : original(url, options);
+    try {
+      input.value = 'unsaved description'; document.activeElement.blur();
+      const save = saveField(c, { desc: input.value });
+      await fetchState();
+      const pendingPreserved = input.value === 'unsaved description';
+      const unrelatedUpdated = card.querySelector('[name=url]').value === 'http://updated-server/';
+      release(json({ error: 'fixture save failed' }, 503)); await save; await fetchState();
+      const failurePreserved = input.value === 'unsaved description';
+      window.fetch = original; await saveField(c, { desc: 'recovered description' });
+      return { pendingPreserved, unrelatedUpdated, failurePreserved };
+    } finally { window.fetch = original; }
+  });
+  check(draftEdits.pendingPreserved && draftEdits.unrelatedUpdated, 'pending edits must survive snapshots without blocking unrelated field updates');
+  check(draftEdits.failurePreserved, 'failed task edits must remain visible and retryable after refresh');
+  const dispatchSaves = await page.evaluate(async () => {
+    await fetchState();
+    const original = window.fetch, c = ST.challenges[0], card = els.get(c.id);
+    const json = (value, status = 200) => new Response(JSON.stringify(value), { status, headers: { 'Content-Type': 'application/json' } });
+    let release, sends = 0, variant;
+    window.fetch = (url, options) => url === '/api/challenges/' + c.id && options.method === 'PUT'
+      ? (JSON.parse(options.body).variantId !== undefined ? (variant = JSON.parse(options.body).variantId, Promise.resolve(json({ challenge: { ...c, variantId: variant } })))
+        : new Promise(resolve => release = resolve))
+      : url.endsWith('/dispatch') ? (sends++, Promise.resolve(json({ ok: true }))) : original(url, options);
+    try {
+      const edit = saveField(c, { desc: 'pending dispatch clue' }), dispatch = doDispatch(c);
+      await new Promise(resolve => setTimeout(resolve, 30)); const waited = sends === 0;
+      release(json({ error: 'fixture save failed' }, 503)); await edit; await dispatch;
+      const abortedFailed = sends === 0;
+      const bulk = document.querySelector('.col[data-bid="web"] .col-h .tbtn');
+      await bulk.onclick({ stopPropagation() {} }); const bulkAbortedFailed = sends === 0;
+      const retry = saveField(c, { desc: 'saved dispatch clue' }), successfulDispatch = doDispatch(c);
+      await new Promise(resolve => setTimeout(resolve, 30));
+      release(json({ challenge: { ...c, desc: 'saved dispatch clue' } })); await retry; await successfulDispatch;
+      return { waited, abortedFailed, bulkAbortedFailed, sentAfterSave: sends === 1 };
+    } finally { window.fetch = original; }
+  });
+  check(dispatchSaves.waited && dispatchSaves.sentAfterSave, 'dispatch must await task saves before sending the prompt');
+  check(dispatchSaves.abortedFailed && dispatchSaves.bulkAbortedFailed, 'single and bulk dispatch must abort tasks whose edits failed to save');
+  await page.evaluate(() => fetchState());
+  const terminalScroll = await page.evaluate(async () => {
+    const c = ST.challenges[1], t = ensureTerm(c), card = els.get(c.id), box = card.querySelector('.term-body');
+    if (!t.open) toggleTerm(c); t.items = []; t.inited = false; t.follow = true;
+    termAppend(c, ('old output\n').repeat(150)); await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    box.scrollTop = 0; box.dispatchEvent(new Event('scroll')); const before = box.scrollTop;
+    termAppend(c, 'new output\n'); await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    const preserved = box.scrollTop === before;
+    box.scrollTop = box.scrollHeight; box.dispatchEvent(new Event('scroll'));
+    termAppend(c, 'follow output\n'); await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    return { preserved, resumed: box.scrollHeight - box.clientHeight - box.scrollTop < 2 };
+  });
+  check(terminalScroll.preserved && terminalScroll.resumed, 'terminal scrolling must preserve reading position and resume following when returned to the bottom');
+  await page.evaluate(() => { const c = ST.challenges[1]; if (ensureTerm(c).open) toggleTerm(c); });
+  const headerButton = await page.evaluate(() => {
+    const header = document.querySelector('.col-h'), column = header.parentElement, button = header.querySelector('button');
+    const before = column.classList.contains('closed'), event = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true });
+    button.dispatchEvent(event);
+    const preserved = column.classList.contains('closed') === before;
+    if (!preserved) header.click();
+    return preserved && !event.defaultPrevented;
+  });
+  check(headerButton, 'keyboard events on nested board buttons must preserve their default activation and not fold the board');
+  const retryBoundaries = await page.evaluate(async () => {
+    const original = window.fetch, form = document.querySelector('.qcard'), board = ST.boards.find(b => b.id === 'web');
+    const json = (value, status = 200) => new Response(JSON.stringify(value), { status, headers: { 'Content-Type': 'application/json' } });
+    let server, creates = 0, deleted = false, failUploads = true;
+    window.fetch = (url, options) => {
+      if (url === '/api/challenges') {
+        creates++; deleted = false; server = { id: 'c_abc' + creates, ...JSON.parse(options.body) };
+        return Promise.resolve(json({ challenge: server }));
+      }
+      if (url.startsWith('/api/challenges/c_abc')) {
+        if (deleted) return Promise.resolve(json({ error: 'fixture task deleted' }, 404));
+        if (url.endsWith('/attachments')) return Promise.resolve(json(failUploads ? { error: 'fixture upload failed' } : { ok: true }, failUploads ? 503 : 200));
+        const patch = JSON.parse(options.body); if (patch.extra) patch.extra = { ...server.extra, ...patch.extra };
+        Object.assign(server, patch); return Promise.resolve(json({ challenge: server }));
+      }
+      return original(url, options);
+    };
+    try {
+      form.querySelector('[name=title]').value = 'Original quick title'; form.querySelector('[name=desc]').value = 'Original quick facts';
+      form.querySelector('[name=qf_target]').value = 'original target'; form.querySelector('[name=qf_hint]').value = 'original hint';
+      qAddFiles(form, [new File(['retry'], 'boundary.zip')]); await qSubmit(form, board);
+      server.title = 'Renamed card'; server.desc = 'Fresh card facts'; server.extra.hint = 'fresh card hint';
+      form.querySelector('[name=qf_target]').value = 'changed quick target'; await qSubmit(form, board);
+      const metadataPreserved = server.title === 'Renamed card' && server.desc === 'Fresh card facts'
+        && server.extra.hint === 'fresh card hint' && server.extra.target === 'changed quick target';
+      deleted = true; form.querySelector('[name=title]').value = 'Intentional new title'; await qSubmit(form, board);
+      const deletedRecoverable = !form._createdChallenge && qfiles.get(form).length === 1 && creates === 1;
+      failUploads = false; await qSubmit(form, board);
+      return { metadataPreserved, deletedRecoverable: deletedRecoverable && creates === 2 && !qfiles.get(form).length };
+    } finally {
+      window.fetch = original; delete form._createdChallenge; delete form._submittedFields; qfiles.set(form, []); renderQAtts(form);
+      form.querySelectorAll('input,textarea').forEach(input => input.value = '');
+    }
+  });
+  check(retryBoundaries.metadataPreserved, 'quick upload retries must preserve newer card edits and update only custom fields edited in the quick form');
+  check(retryBoundaries.deletedRecoverable, 'a deleted quick-created task must retain files, clear stale retry identity, and wait for an intentional new submission');
+  const orphanDrafts = await page.evaluate(async () => {
+    await fetchState();
+    const original = window.fetch, c = ST.challenges[0], json = value => new Response(JSON.stringify(value), { headers: { 'Content-Type': 'application/json' } });
+    let dispatches = 0;
+    window.fetch = (url, options) => {
+      if (url === '/api/state') return Promise.resolve(json(ST));
+      if (url.endsWith('/dispatch')) { dispatches++; return Promise.resolve(json({ ok: true })); }
+      if (url === '/api/challenges/' + c.id && options.method === 'PUT') {
+        const patch = JSON.parse(options.body);
+        if (patch.extra?.target) return Promise.resolve(new Response('{"error":"fixture draft failed"}', { status: 503, headers: { 'Content-Type': 'application/json' } }));
+        return Promise.resolve(json({ challenge: { ...c, ...patch, extra: c.extra } }));
+      }
+      return original(url, options);
+    };
+    try {
+      await saveField(c, { extra: { target: 'failed target draft' } });
+      ST.boards.find(board => board.id === 'misc').fields = [];
+      await saveField(c, { boardId: 'misc', extra: {} }); await doDispatch(c);
+      const movedDispatch = dispatches === 1;
+      await saveField(c, { boardId: 'web', extra: {} });
+      await saveField(c, { extra: { target: 'removed target draft' } });
+      ST.boards.find(board => board.id === 'web').fields = ST.boards.find(board => board.id === 'web').fields.filter(field => field.key !== 'target');
+      await fetchState(); await doDispatch(c);
+      return movedDispatch && dispatches === 2;
+    } finally {
+      window.fetch = original; await fetchState(); await saveField(c, { extra: { target: 'restored target' } });
+    }
+  });
+  check(orphanDrafts, 'failed custom-field drafts must stop blocking dispatch when moving to a board without the field or removing the field');
+  const boardAcknowledgments = await page.evaluate(async () => {
+    await fetchState();
+    const original = window.fetch, c = ST.challenges[0], select = els.get(c.id).querySelector('[name=board]'), replies = [];
+    window.fetch = (url, options) => url === '/api/challenges/' + c.id && options.method === 'PUT'
+      ? new Promise(resolve => replies.push(resolve)) : original(url, options);
+    try {
+      select.value = 'misc'; const first = select.onchange({ target: select });
+      select.value = 'pwn'; const later = select.onchange({ target: select });
+      replies.shift()(new Response(JSON.stringify({ challenge: { ...c, boardId: 'misc' } }), { headers: { 'Content-Type': 'application/json' } }));
+      await first; const pendingPreserved = select.value === 'pwn';
+      await new Promise(resolve => setTimeout(resolve, 10));
+      replies.shift()(new Response('{"error":"fixture move failed"}', { status: 503, headers: { 'Content-Type': 'application/json' } }));
+      await later;
+      return pendingPreserved && select.value === 'pwn';
+    } finally { window.fetch = original; await saveField(c, { boardId: 'web', extra: {} }); await fetchState(); }
+  });
+  check(boardAcknowledgments, 'an earlier board-move acknowledgment must preserve a newer pending or failed destination selection');
   await page.locator('#btn-set').click();
   await page.locator('#drawer-x').click(); await page.unroute('**/api/templates');
   let requestNumber = 0, releaseOldTab;
@@ -576,6 +809,47 @@ async (page) => {
   check(await page.locator('#boot-token').evaluate(input => input === document.activeElement), 'authentication expiry must move focus to the login token field');
   await page.keyboard.press('Tab');
   check(await page.locator('#boot-go').evaluate(button => button === document.activeElement), 'authentication expiry must release the settings focus trap');
+  // 启动令牌只有在 fetchState 成功后才会写入 localStorage，避免错误令牌被缓存后反复 401
+  let rejectBoot = true;
+  await page.route('**/api/state', route => rejectBoot
+    ? route.fulfill({ status: 401, contentType: 'application/json', body: '{"error":"fixture bad token"}' })
+    : route.fallback());
+  const rejectedBootToken = await page.evaluate(async () => {
+    localStorage.removeItem('ops-token');
+    document.querySelector('#boot-token').value = 'wrong-token';
+    await document.querySelector('#boot-go').onclick({ type: 'click' });
+    return localStorage.getItem('ops-token');
+  });
+  check(rejectedBootToken === null, 'a rejected boot token must not be persisted to localStorage');
+  rejectBoot = false;
+  const acceptedBootToken = await page.evaluate(async () => {
+    document.querySelector('#boot-token').value = 'fixture-token';
+    await document.querySelector('#boot-go').onclick({ type: 'click' });
+    return localStorage.getItem('ops-token');
+  });
+  check(acceptedBootToken === 'fixture-token', 'a successful boot token must be persisted to localStorage');
+  await page.unroute('**/api/state');
+  // 删除题目的第二个确认决定是否携带 purgeDir=1，且必须指向正确的题目
+  const deleteUrls = [];
+  await page.route('**/api/challenges/**', async route => {
+    const request = route.request();
+    if (request.method() === 'DELETE') { deleteUrls.push(request.url()); return route.fulfill({ contentType: 'application/json', body: '{"ok":true}' }); }
+    return route.fallback();
+  });
+  const deleteControl = page.locator('.card[data-cid="c_000001"] button[aria-label="删除题目"]');
+  await page.evaluate(() => { window.__confirms = [true, true]; window.confirm = () => window.__confirms.shift() ?? false; });
+  let deleteRequest = page.waitForRequest(request => request.method() === 'DELETE');
+  await deleteControl.click();
+  await deleteRequest; await page.waitForTimeout(50);
+  check(deleteUrls.length === 1 && deleteUrls[0].includes('/api/challenges/c_000001') && deleteUrls[0].includes('purgeDir=1'),
+    'accepting the disk-directory confirm must delete the right task with purgeDir=1');
+  await page.evaluate(() => { window.__confirms = [true, false]; });
+  deleteRequest = page.waitForRequest(request => request.method() === 'DELETE');
+  await deleteControl.click();
+  await deleteRequest; await page.waitForTimeout(50);
+  check(deleteUrls.length === 2 && deleteUrls[1].includes('/api/challenges/c_000001') && !deleteUrls[1].includes('purgeDir'),
+    'declining the disk-directory confirm must delete the right task without purgeDir');
+  await page.unroute('**/api/challenges/**');
   check(pageErrors.length === 0, 'browser must have no uncaught errors: ' + pageErrors.join(', '));
   page.off('pageerror', onPageError);
   if (failures.length) throw new Error(failures.join('\n'));
