@@ -353,6 +353,7 @@ let ST = null;                 // /api/state 结果
 const challengesById = new Map();
 const liveRevisions = new Map();
 const pendingEdits = new Map(), savedEdits = new Map();
+const pendingUploads = new Map(), failedUploads = new Map();
 const unsavedEdits = new Map(); // shortcut: drafts live in this tab; persist them if reload recovery is required.
 let liveRevision = 0, stateRequest = null, refreshAgain = false, refreshTimer = 0;
 const terms = new Map();       // cid → 终端状态 {items, rendered, follow, open, inited, seedDone}
@@ -537,7 +538,7 @@ function applyTaskFilters() {
     col.querySelector('.ct').textContent = filtering ? matches + '/' + total : total;
     col.querySelectorAll('.qcard,.newform,.addbtn').forEach(e => e.hidden = filtering);
     col.querySelector('.col-empty').textContent = filtering ? '没有匹配的题目' : '暂无题目';
-    col.querySelector('.col-empty').style.display = matches || (!filtering && Number(b.slots)) ? 'none' : '';
+    col.querySelector('.col-empty').style.display = matches || (!filtering && col.querySelector('.qcard')) ? 'none' : '';
   }
   $('#filter-count').textContent = '显示 ' + shown + ' / ' + ST.challenges.length;
   $('#filter-empty').hidden = !filtering || shown > 0;
@@ -558,16 +559,19 @@ function syncBoards() {
   const have = new Set([...box.querySelectorAll('.col')].map(x => x.dataset.bid));
   let previous = null;
   for (const b of [...ST.boards].sort((a, b) => a.order - b.order)) {
-    if (b.visible === false) { box.querySelector(`.col[data-bid="${b.id}"]`)?.remove(); continue; }
     if (!have.has(b.id)) box.append(buildCol(b));
     const col = box.querySelector(`.col[data-bid="${b.id}"]`);
+    col.hidden = b.visible === false;
     col.querySelector('.nm').textContent = b.name;
     syncQuick(col, b);
     if (col.previousElementSibling !== previous) box.insertBefore(col, previous ? previous.nextElementSibling : box.firstElementChild);
     previous = col;
   }
   for (const col of [...box.querySelectorAll('.col')]) {
-    if (!ST.boards.some(b => b.id === col.dataset.bid)) col.remove();
+    if (!ST.boards.some(b => b.id === col.dataset.bid)) {
+      col.querySelectorAll('.qcard').forEach(retireQuickForm);
+      col.remove();
+    }
   }
 }
 /* 快速录入卡编排:每板块常驻 b.slots 个,提交后清空重用 */
@@ -576,9 +580,23 @@ function syncQuick(col, b) {
   const want = Math.max(0, Math.min(8, Number(b.slots) || 0));
   const qcards = [...body.querySelectorAll('.qcard')];
   for (let i = qcards.length; i < want; i++) body.prepend(buildQuickCard(b));
-  if (qcards.length > want) qcards.slice(want).forEach(q => q.remove());
+  if (qcards.length > want) qcards.slice(want).forEach(q => { if (!q._submitting && !qfiles.get(q)?.length) q.remove(); });
   for (const f of body.querySelectorAll('.qcard')) renderQuickFields(f, b);
   body.querySelector('.col-empty').style.display = (ST.challenges.some(c => c.boardId === b.id) || want > 0) ? 'none' : '';
+}
+const isFileDrag = e => Array.from(e.dataTransfer?.types || []).includes('Files');
+document.addEventListener('dragover', e => { if (isFileDrag(e)) e.preventDefault(); });
+document.addEventListener('drop', e => {
+  if (!isFileDrag(e)) return;
+  e.preventDefault();
+  if (!e.target.closest?.('.qcard,.card')) toast('请把附件拖入对应题目卡片；也可以先添加题目', 'err');
+});
+function droppedFiles(transfer) {
+  if (Array.from(transfer?.items || []).some(item => item.kind === 'file' && item.webkitGetAsEntry?.()?.isDirectory)) {
+    toast('文件夹请先压缩为 ZIP，再拖入本题卡片', 'err');
+    return [];
+  }
+  return Array.from(transfer?.files || []);
 }
 function buildQuickCard(b) {
   const f = el('div', 'qcard');
@@ -586,16 +604,16 @@ function buildQuickCard(b) {
   f.innerHTML = `<div class="q-t"><input name="title" aria-label="题名" placeholder="题名 · 回车录入"><button class="btn acc" name="go">录入</button></div>
     <textarea name="desc" aria-label="题目描述" rows="1" placeholder="描述（flag 请直接贴文本）"></textarea>
     <div class="q-row"><input name="url" aria-label="题目 URL" placeholder="题目 URL"></div>
-    <div class="dropzone">拖附件到此 · 提交时一并上传</div>
+    <div class="dropzone">拖入文件 / ZIP · 录入后保存到本题目录</div>
     <div class="attrow"></div>`;
   renderQuickFields(f, b);
   const dropzone = f.querySelector('.dropzone');
   dropzone.onclick = () => { if (f._submitting) return; const inp = el('input'); inp.type = 'file'; inp.multiple = true; inp.onchange = () => qAddFiles(f, inp.files); inp.click(); };
   dropzone.tabIndex = 0; dropzone.setAttribute('role', 'button'); dropzone.setAttribute('aria-label', '选择本题附件');
   dropzone.onkeydown = e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); dropzone.click(); } };
-  f.addEventListener('dragover', e => { e.preventDefault(); f.classList.add('drag'); });
+  f.addEventListener('dragover', e => { if (isFileDrag(e)) { e.preventDefault(); f.classList.add('drag'); } });
   f.addEventListener('dragleave', () => f.classList.remove('drag'));
-  f.addEventListener('drop', e => { e.preventDefault(); f.classList.remove('drag'); qAddFiles(f, e.dataTransfer.files); });
+  f.addEventListener('drop', e => { f.classList.remove('drag'); if (isFileDrag(e)) { e.preventDefault(); qAddFiles(f, droppedFiles(e.dataTransfer)); } });
   f.addEventListener('paste', e => {
     const files = [...(e.clipboardData?.items || [])].filter(i => i.kind === 'file').map(i => i.getAsFile()).filter(Boolean);
     if (files.length) { qAddFiles(f, files); e.preventDefault(); }
@@ -619,6 +637,15 @@ function renderQuickFields(f, b) {
   if (f._submitting) setFormBusy(f, true);
 }
 const qfiles = new WeakMap(); // qcard el → File[]
+const quickUploads = new Set(); // Created tasks keep their attachment guard even if their board is deleted.
+function retireQuickForm(f) {
+  f._retired = true;
+  if (f._submitting) return;
+  const c = ST.challenges.find(c => c.id === f._createdChallenge), files = qfiles.get(f) || [];
+  if (c && files.length) failedUploads.set(c.id, [...(failedUploads.get(c.id) || []), ...files]);
+  qfiles.delete(f); quickUploads.delete(f);
+  if (c) refreshCardShell(c);
+}
 function qAddFiles(f, files) {
   if (f._submitting) return;
   const arr = qfiles.get(f) || [];
@@ -631,6 +658,9 @@ function renderQAtts(f) {
   const arr = qfiles.get(f) || [];
   ar.innerHTML = arr.map((a, i) => `<span class="att"><b>${esc(a.name)}</b> ${fmtSize(a.size)}<button class="x" data-i="${i}" aria-label="移除 ${esc(a.name)}">✕</button></span>`).join('');
   ar.querySelectorAll('.x').forEach(x => x.onclick = e => { e.stopPropagation(); arr.splice(Number(x.dataset.i), 1); qfiles.set(f, arr); renderQAtts(f); });
+  if (f._createdChallenge && (f._submitting || arr.length)) quickUploads.add(f); else quickUploads.delete(f);
+  const c = ST.challenges.find(c => c.id === f._createdChallenge);
+  if (c) refreshCardShell(c);
 }
 async function qSubmit(f, b) {
   if (f.querySelector('[name=go]').disabled) return;
@@ -638,7 +668,7 @@ async function qSubmit(f, b) {
   if (!title) { toast('题名必填', 'err'); f.querySelector('[name=title]').focus(); return; }
   const desc = f.querySelector('[name=desc]').value;
   const url = f.querySelector('[name=url]').value;
-  const extra = {};
+  const extra = Object.create(null);
   for (const fd of (b.fields || [])) {
     const inp = f.querySelector(`[name="qf_${fd.key}"]`);
     extra[fd.key] = inp ? inp.value.trim() : '';
@@ -651,13 +681,14 @@ async function qSubmit(f, b) {
     let cid = f._createdChallenge;
     if (!cid) { cid = (await api('POST', '/api/challenges', fields)).challenge.id; f._createdChallenge = cid; }
     else {
-      const previous = f._submittedFields || fields, patch = {}, changedExtra = {};
+      const previous = f._submittedFields || fields, patch = {}, changedExtra = Object.create(null);
       for (const key of ['boardId', 'title', 'desc', 'url']) if (fields[key] !== previous[key]) patch[key] = fields[key];
       for (const [key, value] of Object.entries(extra)) if (value !== previous.extra?.[key]) changedExtra[key] = value;
       if (Object.keys(changedExtra).length) patch.extra = changedExtra;
       if (Object.keys(patch).length) await api('PUT', '/api/challenges/' + cid, patch);
     }
     f._submittedFields = fields;
+    quickUploads.add(f);
     const failed = [];
     for (const file of files) {
       try { await api('PUT', `/api/challenges/${cid}/attachments`, file, file); }
@@ -674,7 +705,7 @@ async function qSubmit(f, b) {
     if (e.status === 404) { delete f._createdChallenge; delete f._submittedFields; toast('原题目已删除，附件已保留；请更换题名后重新录入', 'err'); }
     else toast(e.message, 'err');
   }
-  finally { setFormBusy(f, false); btn.textContent = f._createdChallenge ? '重试上传' : '录入'; f.querySelector('[name=title]').focus(); fetchStateSoon(); }
+  finally { setFormBusy(f, false); if (f._retired) retireQuickForm(f); renderQAtts(f); btn.textContent = f._createdChallenge ? '重试上传' : '录入'; f.querySelector('[name=title]').focus(); fetchStateSoon(); }
 }
 function buildCol(b) {
   const col = el('div', 'col'); col.dataset.bid = b.id;
@@ -690,7 +721,7 @@ function buildCol(b) {
     all.disabled = true;
     let ok = 0; const errs = [];
     for (const c of drafts) { // 串行派发:并发闸排队即可,并行会绕过槽位检查产生竞态
-      try { await waitForEdits(c); await api('POST', `/api/challenges/${c.id}/dispatch`, {}); ok++; }
+      try { await waitForEdits(c); requireAttachmentsReady(c); await api('POST', `/api/challenges/${c.id}/dispatch`, {}); ok++; }
       catch (err) { errs.push(c.title + ': ' + err.message); }
     }
     toast(`已派发 ${ok}/${drafts.length} 题` + (errs.length ? '；失败：' + errs.join('；') : ''), errs.length ? '' : 'ok');
@@ -732,7 +763,7 @@ function renderSingleForm(f, bid, b) {
     ${b.fields.map(fd => `<div class="fld"><label>${esc(fd.label)}${fd.required ? ' *' : ''}</label><input name="x_${esc(fd.key)}" placeholder="${esc(fd.placeholder || '')}"></div>`).join('')}
     <div class="fbtns"><button class="linkish" name="bulk">批量粘贴导入</button><span style="flex:1"></span><button class="btn ghost" name="c">收起</button><button class="btn acc" name="ok">录入</button></div>`;
   const readAndPost = async () => {
-    const extra = {};
+    const extra = Object.create(null);
     for (const input of f.querySelectorAll('input[name^="x_"]')) extra[input.name.slice(2)] = input.value;
     await api('POST', '/api/challenges', { boardId: bid, title: f.querySelector('[name=title]').value,
       desc: f.querySelector('[name=desc]').value, url: f.querySelector('[name=url]').value, extra });
@@ -789,6 +820,7 @@ function parseBulk(text) {
 /* ---- 卡片调和 ---- */
 function syncCards() {
   const ids = new Set(ST.challenges.map(c => c.id));
+  for (const cid of failedUploads.keys()) if (!ids.has(cid)) failedUploads.delete(cid);
   for (const [cid, card] of els) if (!ids.has(cid)) { card.remove(); els.delete(cid); terms.delete(cid); }
   for (const c of ST.challenges) {
     const card = els.get(c.id);
@@ -842,7 +874,7 @@ function buildCard(c) {
     <div class="fld"><label>题目 URL</label><input name="url"></div>
     <div class="xflds"></div>
     <div class="fld"><label>附件 <span class="hint">图片关键信息请写入描述</span></label>
-      <div class="dropzone">拖入或选择附件 · Ctrl+V 粘贴截图</div><div class="attrow"></div></div>
+      <div class="dropzone">拖入文件 / ZIP 保存到本题目录 · Ctrl+V 粘贴截图</div><div class="attrow"></div></div>
     <details class="adv"><summary>高级 · 模式 / 模型</summary>
       <div class="row3"><select name="mode" aria-label="Agent 模式"><option value="yolo">yolo 无人值守</option><option value="build">build 确认</option><option value="plan">plan 只读</option></select></div>
       <div class="row3"><select name="mp" aria-label="模型渠道"></select><input name="mm" aria-label="模型名称" list="mlist-${c.id}" placeholder="模型"><select name="mr" aria-label="推理等级"><option value="low">low</option><option value="high">high</option><option value="max">max</option></select></div>
@@ -861,21 +893,22 @@ function buildCard(c) {
   tline.innerHTML = `<summary>动态</summary><div class="tl-b"></div>`;
   const feed = el('div', 'feedrow');
   feed.innerHTML = `<input aria-label="续喂指令" placeholder="续喂一句话: 靶机已开放 nc 1.2.3.4 9999 …"><button class="btn ghost" name="send">发送</button>`;
-  body.append(detail, disp, term, logWarning, tline, feed);
+  const uploadState = el('div', 'upload-state attrow'); uploadState.setAttribute('role', 'status');
+  body.append(detail, uploadState, disp, term, logWarning, tline, feed);
   card.append(body);
 
   /* --- 事件 --- */
-  card.addEventListener('dragover', e => { e.preventDefault(); card.classList.add('drag'); });
+  card.addEventListener('dragover', e => { if (isFileDrag(e)) { e.preventDefault(); card.classList.add('drag'); } });
   card.addEventListener('dragleave', () => card.classList.remove('drag'));
-  card.addEventListener('drop', e => { e.preventDefault(); card.classList.remove('drag'); uploadFiles(c, e.dataTransfer.files); });
+  card.addEventListener('drop', e => { card.classList.remove('drag'); if (isFileDrag(e)) { e.preventDefault(); uploadFiles(c, droppedFiles(e.dataTransfer)); } });
   card.addEventListener('paste', e => {
     const files = [...(e.clipboardData?.items || [])].filter(i => i.kind === 'file').map(i => i.getAsFile()).filter(Boolean);
     if (files.length) { uploadFiles(c, files); e.preventDefault(); }
   });
   tinp.onchange = () => saveField(c, { title: tinp.value });
   detail.querySelector('[name=board]').onchange = async e => {
-    const board = ST.boards.find(b => b.id === e.target.value), extra = {};
-    for (const f of board.fields || []) if (f.required && !String(c.extra?.[f.key] || '').trim()) {
+    const board = ST.boards.find(b => b.id === e.target.value), extra = Object.create(null);
+    for (const f of board.fields || []) if (f.required && (!Object.hasOwn(c.extra || {}, f.key) || !String(c.extra[f.key] || '').trim())) {
       const value = prompt(`转移到「${board.name}」需填写「${f.label}」`);
       if (!value?.trim()) { e.target.value = c.boardId; return; }
       extra[f.key] = value.trim();
@@ -942,6 +975,14 @@ async function waitForEdits(c) {
   while (pendingEdits.has(c.id)) await pendingEdits.get(c.id);
   pruneEdits(c);
   if (unsavedEdits.get(c.id)?.size) throw new Error('「' + c.title + '」有未保存修改，请修正后再次保存');
+  requireAttachmentsReady(c);
+}
+function requireAttachmentsReady(c) {
+  if (attachmentsPending(c)) throw new Error('「' + c.title + '」有待上传附件，请上传成功或移除后再派发');
+}
+function attachmentsPending(c) {
+  return pendingUploads.has(c.id) || !!failedUploads.get(c.id)?.length
+    || [...quickUploads].some(f => f._createdChallenge === c.id && (f._submitting || qfiles.get(f)?.length));
 }
 async function writeField(c, patch, submitted) {
   if (challengesById.get(c.id) !== c) return false;
@@ -974,15 +1015,28 @@ function saveModelOverride(c, detail) {
   saveField(c, { model });
 }
 async function uploadFiles(c, files) {
-  for (const f of files) {
-    if (!f) continue;
-    toast('上传 ' + f.name + ' …');
-    try {
-      await api('PUT', '/api/challenges/' + c.id + '/attachments', f, f);
-      toast(f.name + ' 已上传', 'ok');
-    } catch (e) { toast(f.name + ' 上传失败: ' + e.message, 'err'); }
+  const batch = Array.from(files).filter(Boolean); if (!batch.length) return;
+  const previous = pendingUploads.get(c.id);
+  let release;
+  const pending = new Promise(resolve => release = resolve);
+  pendingUploads.set(c.id, pending); refreshCardShell(c);
+  try {
+    if (previous) await previous;
+    const failed = [];
+    for (const f of batch) {
+      toast('上传 ' + f.name + ' …');
+      try {
+        const result = await api('PUT', '/api/challenges/' + c.id + '/attachments', f, f);
+        if (Array.isArray(result?.attachments)) c.attachments = result.attachments;
+        toast(f.name + ' 已保存到本题目录', 'ok');
+      } catch (e) { failed.push(f); toast(f.name + ' 上传失败: ' + e.message, 'err'); }
+    }
+    const retained = (failedUploads.get(c.id) || []).filter(file => !batch.includes(file)).concat(failed);
+    if (retained.length && ST.challenges.includes(c)) failedUploads.set(c.id, retained); else failedUploads.delete(c.id);
+  } finally {
+    if (pendingUploads.get(c.id) === pending) pendingUploads.delete(c.id);
+    release(); refreshCardShell(c); fetchStateSoon();
   }
-  fetchStateSoon();
 }
 async function doDispatch(c) {
   const go = els.get(c.id)?.querySelector('[name=go]');
@@ -993,12 +1047,13 @@ async function doDispatch(c) {
   try {
     await waitForEdits(c);
     if (sel && sel.value !== (c.variantId || '')) await api('PUT', '/api/challenges/' + c.id, { variantId: sel.value || null });
+    requireAttachmentsReady(c);
     const r = await api('POST', `/api/challenges/${c.id}/dispatch`, {});
     toast(r.queued ? '并发已满，已进入队列' : '已派发 → ' + c.title, 'ok');
   } catch (e) {
     if (e.precheck) {
       if (confirm(e.message + '\n\n仍要派发？')) {
-        try { await api('POST', `/api/challenges/${c.id}/dispatch`, { force: true }); toast('已强派', 'ok'); }
+        try { requireAttachmentsReady(c); await api('POST', `/api/challenges/${c.id}/dispatch`, { force: true }); toast('已强派', 'ok'); }
         catch (e2) { toast(e2.message, 'err'); }
       }
     } else toast(e.message, 'err');
@@ -1083,7 +1138,7 @@ function refreshCardShell(c) {
   }
   for (const f of (b?.fields || [])) {
     const inp = xf.querySelector(`[name="x_${f.key}"]`);
-    if (inp && document.activeElement !== inp) inp.value = editedValue(c, 'extra.' + f.key, c.extra?.[f.key] || '');
+    if (inp && document.activeElement !== inp) inp.value = editedValue(c, 'extra.' + f.key, Object.hasOwn(c.extra || {}, f.key) ? c.extra[f.key] : '');
   }
   // 附件(内容未变不重建,避免状态刷新打断悬停/选中)
   const ar = detail.querySelector('.attrow');
@@ -1147,11 +1202,33 @@ function refreshCardShell(c) {
 
   // 操作区可见性
   const go = card.querySelector('[name=go]');
+  const uploadState = card.querySelector('.upload-state');
+  const failed = failedUploads.get(c.id) || [];
+  const uploadSig = JSON.stringify([pendingUploads.has(c.id), failed.map(file => [file.name, file.size, file.lastModified])]);
+  if (uploadState.dataset.sig !== uploadSig) {
+    uploadState.dataset.sig = uploadSig;
+    uploadState.replaceChildren(); uploadState.hidden = !pendingUploads.has(c.id) && !failed.length;
+    if (pendingUploads.has(c.id)) uploadState.textContent = '附件上传中，请等待全部完成…';
+    else if (failed.length) {
+      const retry = el('button', 'btn ghost', '重试上传'); retry.name = 'retry-upload';
+      retry.onclick = () => uploadFiles(c, failedUploads.get(c.id));
+      uploadState.append(retry);
+      failed.forEach((file, i) => {
+        const item = el('span', 'att', '<b>' + esc(file.name) + '</b> 上传失败');
+        const remove = el('button', 'x', '✕'); remove.setAttribute('aria-label', '移除待上传 ' + file.name);
+        remove.onclick = () => {
+          const current = failedUploads.get(c.id); current.splice(i, 1);
+          if (!current.length) failedUploads.delete(c.id); refreshCardShell(c);
+        };
+        item.append(remove); uploadState.append(item);
+      });
+    }
+  }
   const feedInp = card.querySelector('.feedrow input');
   const running = c.turnActive || c.status === 'running', queued = c.status === 'queued';
   go.textContent = card._dispatching ? '派发中…' : c.status === 'draft' ? '▶ 派发' : '↻ 重新派发';
   go.style.display = (running || queued) ? 'none' : '';
-  go.disabled = !!card._dispatching;
+  go.disabled = !!card._dispatching || attachmentsPending(c);
   const stopBtn = ensureStopBtn(card);
   stopBtn.style.display = (running || queued) ? '' : 'none';
   stopBtn.textContent = queued ? '取消排队' : '■ 停止';
@@ -1668,9 +1745,14 @@ function renderSysTab(body) {
   s1.innerHTML = `<div class="sec-t">访问令牌</div>
     <div class="row3"><input class="mono" name="tk" aria-label="访问令牌" readonly value="${esc(cfg.tokenMasked)}"><button class="btn ghost" name="copy">复制当前令牌</button></div>
     <div class="row3"><button class="btn red" name="reset">重置令牌（所有已登录设备失效）</button></div>`;
-  s1.querySelector('[name=copy]').onclick = () => {
+  s1.querySelector('[name=copy]').onclick = async () => {
     // 从当前登录态复制
-    navigator.clipboard.writeText(TOKEN).then(() => toast('当前令牌已复制', 'ok'), () => toast('复制失败', 'err'));
+    try { await navigator.clipboard.writeText(TOKEN); toast('当前令牌已复制', 'ok'); }
+    catch {
+      const input = s1.querySelector('[name=tk]');
+      input.value = TOKEN; input.focus(); input.select();
+      toast('已选中当前令牌，请按 Ctrl+C 复制', 'ok');
+    }
   };
   const reset = s1.querySelector('[name=reset]');
   reset.onclick = () => runAction(reset, async () => {

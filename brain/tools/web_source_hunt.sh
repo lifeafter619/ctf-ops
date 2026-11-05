@@ -90,17 +90,25 @@ for prerequisite in python curl dirsearch; do
   fi
 done
 
+SCRIPT_PATH="${BASH_SOURCE[0]}"
 if command -v cygpath >/dev/null 2>&1; then
   STATE_DIR="$(cygpath -am "$STATE_DIR")"
   OUTDIR="$(cygpath -am "$OUTDIR")"
+  SCRIPT_PATH="$(cygpath -am "$SCRIPT_PATH")"
 fi
-OUTDIR="$(python -X utf8 - "$STATE_DIR" "$OUTDIR" <<'PY'
+OUTDIR="$(python -X utf8 - "$STATE_DIR" "$OUTDIR" "$SCRIPT_PATH" <<'PY'
 from pathlib import Path
+import os
 import sys
 
-state = Path(sys.argv[1]).resolve()
+state = Path(os.path.abspath(sys.argv[1]))
 if not state.is_dir():
     sys.exit('[!] --state-dir must name an existing task directory')
+if state.resolve() != state:
+    sys.exit('[!] --state-dir must not traverse a symlink or junction')
+repo = Path(sys.argv[3]).resolve().parents[2]
+if state.is_relative_to(repo) and state.parent != repo / 'tasks':
+    sys.exit('[!] --state-dir inside the repo must name one task under tasks/')
 artifacts = (state / 'artifacts').resolve()
 output = Path(sys.argv[2]).resolve()
 if artifacts == state or not artifacts.is_relative_to(state) or output == artifacts or not output.is_relative_to(artifacts):

@@ -22,7 +22,7 @@ function temporary(t) {
 }
 
 function shell(script, args, prefix = '', env = {}) {
-  return spawnSync(bash, ['-c', `${prefix}\nsource "$1" "\${@:2}"`, '--', path.join(root, 'brain/tools', script), ...args], {
+  return spawnSync(bash, ['-c', `${prefix}\nsource "$1" "\${@:2}"`, '--', path.isAbsolute(script) ? script : path.join(root, 'brain/tools', script), ...args], {
     encoding: 'utf8', windowsHide: true, timeout: 15000,
     env: { ...process.env, CTF_STATE_DIR: '', ...env },
   });
@@ -176,6 +176,43 @@ test('artifact directory creation rejects a junction outside the current task', 
   assert.notEqual(result.status, 0);
   assert.deepEqual(fs.readdirSync(outside), ['original.raw']);
 });
+
+for (const script of ['new_artifact_dir.sh', 'web_source_hunt.sh']) {
+  test(`artifact tools reject task paths through junctions: ${script}`, t => {
+    const directory = temporary(t), target = path.join(directory, 'target'), link = path.join(directory, 'link');
+    fs.mkdirSync(path.join(target, 'task'), { recursive: true });
+    fs.symlinkSync(target, link, 'junction');
+    for (const state of [link, path.join(link, 'task')]) {
+      const args = script === 'new_artifact_dir.sh' ? ['triage', 'file', '--state-dir', state]
+        : ['--url', 'https://example.invalid', '--state-dir', state, '--output', path.join(state, 'artifacts/web')];
+      const result = shell(script, args, webStub);
+      assert.notEqual(result.status, 0, 'linked task directories must be refused');
+    }
+    assert.deepEqual(fs.readdirSync(target), ['task']);
+    assert.deepEqual(fs.readdirSync(path.join(target, 'task')), []);
+  });
+
+  test(`artifact tools reject repository containers before writing: ${script}`, t => {
+    const repository = temporary(t), tool = path.join(repository, 'brain/tools', script);
+    fs.mkdirSync(path.dirname(tool), { recursive: true });
+    fs.copyFileSync(path.join(root, 'brain/tools', script), tool);
+    for (const name of ['', 'tasks', 'data']) {
+      const state = path.join(repository, name); fs.mkdirSync(state, { recursive: true });
+      const args = script === 'new_artifact_dir.sh' ? ['triage', 'file', '--state-dir', state]
+        : ['--url', 'https://example.invalid', '--state-dir', state, '--output', path.join(state, 'artifacts/web')];
+      const result = shell(tool, args, webStub);
+      assert.notEqual(result.status, 0, 'repository containers are not individual task directories');
+      assert.equal(fs.existsSync(path.join(state, 'artifacts')), false);
+    }
+    const state = path.join(repository, 'tasks', 'current-task');
+    fs.mkdirSync(state);
+    const args = script === 'new_artifact_dir.sh' ? ['triage', 'file', '--state-dir', state]
+      : ['--url', 'https://example.invalid', '--state-dir', state, '--output', path.join(state, 'artifacts/web')];
+    const result = shell(tool, args, webStub);
+    assert.equal(result.status, 0, result.stderr);
+    assert.ok(fs.existsSync(path.join(state, 'artifacts')));
+  });
+}
 
 test('source hunting accepts native Windows task and output paths', t => {
   const directory = path.join(temporary(t), 'task with spaces 题目');

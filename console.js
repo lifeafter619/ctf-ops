@@ -191,7 +191,7 @@ const challengeById = id => store.challenges.find(c => c.id === id);
 // ---------------------------------------------------------------------------
 function sanitizeTitle(t) {
   let s = String(t || '').replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').trim();
-  s = s.replace(/^[. ]+|[. ]+$/g, '').slice(0, 80).trim().toWellFormed();
+  s = s.replace(/^[. ]+|[. ]+$/g, '').slice(0, 80).trim().replace(/[. ]+$/g, '').toWellFormed();
   if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(s)) s = '_' + s;
   return s || 'untitled';
 }
@@ -523,9 +523,7 @@ const indexer = {
     const db = new DatabaseSync(INDEX_DB, { readOnly: true });
     try {
       const row = db.prepare(`SELECT workspace_key, workspace_path, project_id, host_id, root_path FROM tasks
-        WHERE workspace_key = ? AND project_id IS NOT NULL AND substr(task_id,1,8)='session_' LIMIT 1`).get(workspaceKey)
-        || db.prepare(`SELECT workspace_key, workspace_path, project_id, host_id, root_path FROM tasks
-        WHERE project_id IS NOT NULL AND substr(task_id,1,8)='session_' LIMIT 1`).get() || null;
+        WHERE workspace_key = ? AND project_id IS NOT NULL AND substr(task_id,1,8)='session_' LIMIT 1`).get(workspaceKey) || null;
       if (row) this._envCache = { key: workspaceKey, row };
       return row;
     } finally { db.close(); }
@@ -618,7 +616,7 @@ const FLAG_SEEN_CAP = 256; // flag 去重集合上限,防止长会话内存无�
 const sessions = new Map(); // sessionId → {challengeId, rb, flagwin, turnOpen, seenEventAt, _lastEnd}
 
 function makeFlagWindow(regexStr) {
-  let win = '';
+  let win = '', atLineStart = true;
   const real = new Set(), sus = new Set();
   // 去重集合上限:被模型输出撑爆会让会话内存无界增长;超限按插入序淘汰最旧值
   // (代价:极久会话里很旧的 flag 可能被重复上报一次)
@@ -641,6 +639,7 @@ function makeFlagWindow(regexStr) {
       let m;
       const re1 = /(?:^|\n)[ \t]*(FLAG|CANDIDATE):[ \t]*(\S{1,512})[^\S\n]*(?=\r?\n)/g;
       while ((m = re1.exec(win))) {
+        if (m.index === 0 && !atLineStart && win[0] !== '\n') continue;
         const confirmed = m[1] === 'FLAG', seen = confirmed ? real : sus;
         if (!seen.has(m[2])) { remember(seen, m[2]); out.push({ kind: confirmed ? 'flag' : 'suspect', value: m[2] }); }
       }
@@ -652,7 +651,12 @@ function makeFlagWindow(regexStr) {
         if (!m[0]) { r2.lastIndex++; continue; }
         if (!sus.has(m[0]) && !real.has(m[0])) { remember(sus, m[0]); out.push({ kind: 'suspect', value: m[0] }); }
       }
-      win = win.slice(-1024);
+      const start = Math.max(0, win.length - 1024);
+      if (start) {
+        const newline = win.lastIndexOf('\n', start - 1);
+        atLineStart = (newline >= 0 || atLineStart) && /^[ \t]*$/.test(win.slice(newline + 1, start));
+      }
+      win = win.slice(start);
       return out;
     },
   };
@@ -766,11 +770,14 @@ function pushLine(c, line) {
 
 // Failed batches stay buffered for the next flush; bufferLog bounds memory during prolonged disk failures.
 // atSid:重新派发等场景旧会话的 sessionId(此时 c.sessionId 已指向新会话)
-function flushLogBuf(c, atSid) {
+function flushLogBuf(c, atSid, final = false) {
   const sid = atSid || (c && c.sessionId);
   const s = sid && sessions.get(sid);
   if (!s || !s.logBuf) return;
-  const bytes = Buffer.from(s.logBuf);
+  // Deltas may split a surrogate pair; keep the high surrogate until the next delta or final flush.
+  const end = s.logBuf.length - (!final && s.turnOpen && /[\ud800-\udbff]$/.test(s.logBuf) ? 1 : 0);
+  if (!end) return;
+  const bytes = Buffer.from(s.logBuf.slice(0, end));
   let fd, written = s.logWrittenBytes || 0;
   try {
     fd = fs.openSync(checkedTaskWrite(c, 'session.log'), 'a');
@@ -779,7 +786,7 @@ function flushLogBuf(c, atSid) {
       if (count <= 0) throw new Error('日志写入未前进');
       written += count;
     }
-    s.logBuf = ''; s.logWrittenBytes = 0;
+    s.logBuf = s.logBuf.slice(end); s.logWrittenBytes = 0;
     if (!atSid) markReleasable(c); // 落盘成功且终态(如 stopChallenge 路径):标记待释放
     if (s.logWriteError) { delete s.logWriteError; sseSend({ type: 'refresh' }); }
   } catch (e) {
@@ -793,7 +800,7 @@ function flushLogBuf(c, atSid) {
     }
   } finally { if (fd !== undefined) try { fs.closeSync(fd); } catch (e) { console.error('日志句柄关闭失败:', e.message); } }
 }
-function flushAllLogs() {
+function flushAllLogs(final = false) {
   let challenges;
   for (const [sid, s] of sessions) {
     if (!s.logBuf) {
@@ -813,7 +820,7 @@ function flushAllLogs() {
     // Build one lookup only when logs are pending; idle sessions need no challenge scans.
     challenges ||= new Map(store.challenges.map(c => [c.id, c]));
     const c = challenges.get(s.challengeId);
-    if (c) flushLogBuf(c, sid); else s.logBuf = ''; // 卡片已删:丢弃,防缓冲泄漏
+    if (c) flushLogBuf(c, sid, final || sid !== c.sessionId); else s.logBuf = ''; // 卡片已删:丢弃,防缓冲泄漏
     if (c && sid !== c.sessionId && !s.logBuf && !starting.has(c.id)) sessions.delete(sid);
   }
 }
@@ -847,7 +854,10 @@ function turnStarted(c) {
   if (s.turnOpen) return;
   s.turnGeneration = (s.turnGeneration || 0) + 1;
   s.turnOpen = true;
-  if (c.status === 'idle' || c.status === 'solved' || c.status === 'failed') {   // 桌面端人工接手等场景
+  if (c.status === 'queued') {
+    const qi = queue.indexOf(c.id); if (qi >= 0) queue.splice(qi, 1);
+  }
+  if (c.status !== 'running') {   // 桌面端人工接手等场景
     setStatus(c, 'running', 'external-turn');
   }
 }
@@ -1065,7 +1075,7 @@ async function startSession(c) {
     // 旧会话重派后不会再发事件,热路径索引必须即时清,否则每个会话泄漏一条
     if (old && old !== sid) sidIndex.delete(old);
     c.dispatchedAt = now();
-    if (old) { flushLogBuf(c, old); if (!sessions.get(old)?.logBuf) sessions.delete(old); }
+    if (old) { flushLogBuf(c, old, true); if (!sessions.get(old)?.logBuf) sessions.delete(old); }
     addTimeline(c, old ? 'redispatched' : 'dispatched', old ? `旧会话 ${old}` : '');
     const modelLabel = `${m.providerId}/${m.modelId}`;
     indexer.insertTask(c, sid, traceId, modelLabel);
@@ -1079,11 +1089,11 @@ async function startSession(c) {
     if (sid && c.sessionId === sid && c.flag && zc.down) {
       const s = sessions.get(sid); if (s) s.turnOpen = false;
       setStatus(c, 'solved', 'dispatch-failed', '服务断开，保留已验证 flag');
-      flushLogBuf(c, sid);
+      flushLogBuf(c, sid, true);
       throw e;
     }
     if (sid) {
-      flushLogBuf(c, sid);
+      flushLogBuf(c, sid, true);
       if (!sessions.get(sid)?.logBuf) sessions.delete(sid);
       try { await zc.req('session/stop', { sessionId: sid }, 10000); } catch {}
     }
@@ -1276,7 +1286,7 @@ zc.onDeath = () => {
   for (const c of store.challenges) {
     if (c.status === 'running' || c.status === 'idle') setStatus(c, 'interrupted', 'proc-dead', 'app-server 进程退出');
   }
-  flushAllLogs();
+  flushAllLogs(true);
   for (const [sid, s] of sessions) { if (s.logBuf) s.turnOpen = false; else sessions.delete(sid); }
   precheckCache.key = ''; precheckCache.epoch++; precheckCache.pending.clear();
   // 队列在进程恢复后由 restart 回调 pump
@@ -1382,9 +1392,9 @@ function newChallenge(boardId, title) {
   };
 }
 function validateExtra(board, extra) {
-  const out = {};
+  const out = Object.create(null);
   for (const f of (board.fields || [])) {
-    const v = extra && extra[f.key] != null ? String(extra[f.key]).trim() : '';
+    const v = extra && Object.hasOwn(extra, f.key) && extra[f.key] != null ? String(extra[f.key]).trim() : '';
     if (f.required && !v) throw httpError(400, `字段「${f.label}」必填`);
     out[f.key] = v;
   }
@@ -1872,7 +1882,7 @@ function flushState() {
 process.on('SIGINT', () => {
   log('退出中...');
   zc.stop();
-  flushAllLogs();
+  flushAllLogs(true);
   flushState();
   process.exit(0);
 });
@@ -1880,7 +1890,7 @@ process.on('SIGINT', () => {
 process.on('SIGTERM', () => {
   log('收到 SIGTERM，退出中...');
   zc.stop();
-  flushAllLogs();
+  flushAllLogs(true);
   flushState();
   process.exit(0);
 });
@@ -1888,7 +1898,7 @@ process.on('SIGTERM', () => {
 // 未处理的 rejection 只记录不退出——单点失败不该带走整场 CTF 的控制台
 process.on('uncaughtException', e => {
   console.error('[fatal] 未捕获异常:', e && e.stack || e);
-  try { zc.stop(); flushAllLogs(); flushState(); } catch {}
+  try { zc.stop(); flushAllLogs(true); flushState(); } catch {}
   process.exit(1);
 });
 process.on('unhandledRejection', e => {

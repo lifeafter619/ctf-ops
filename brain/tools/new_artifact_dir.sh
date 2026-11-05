@@ -60,16 +60,24 @@ if ! command -v python >/dev/null 2>&1; then
   echo "[!] Native Python is required on PATH to validate the task directory" >&2
   exit 1
 fi
+SCRIPT_PATH="${BASH_SOURCE[0]}"
 if command -v cygpath >/dev/null 2>&1; then
   STATE_DIR="$(cygpath -am "$STATE_DIR")"
+  SCRIPT_PATH="$(cygpath -am "$SCRIPT_PATH")"
 fi
-artifacts="$(python -X utf8 - "$STATE_DIR" <<'PY'
+artifacts="$(python -X utf8 - "$STATE_DIR" "$SCRIPT_PATH" <<'PY'
 from pathlib import Path
+import os
 import sys
 
-state = Path(sys.argv[1]).resolve()
+state = Path(os.path.abspath(sys.argv[1]))
 if not state.is_dir():
     sys.exit('[!] --state-dir must name an existing task directory')
+if state.resolve() != state:
+    sys.exit('[!] --state-dir must not traverse a symlink or junction')
+repo = Path(sys.argv[2]).resolve().parents[2]
+if state.is_relative_to(repo) and state.parent != repo / 'tasks':
+    sys.exit('[!] --state-dir inside the repo must name one task under tasks/')
 artifacts = (state / 'artifacts').resolve()
 if artifacts == state or not artifacts.is_relative_to(state):
     sys.exit('[!] Artifacts directory must stay inside the current task, without symlink escapes')

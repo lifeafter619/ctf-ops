@@ -383,6 +383,45 @@ test('log retries do not duplicate a prefix written before a partial failure', a
   assert.deepEqual(fs.readFileSync(file), Buffer.concat([before, Buffer.from('汉字🙂-first\nsecond\n')]));
 });
 
+test('log flushing preserves Unicode characters split across text deltas', async t => {
+  const app = harness(t), c = app.add('split-unicode-log');
+  await app.dispatchChallenge(c, true); app.flushAllLogs();
+  const file = path.join(app.root, 'tasks', c.dir, 'session.log'), before = fs.readFileSync(file);
+  app.appendDelta(c, 'before-\ud83d'); app.flushAllLogs();
+  app.appendDelta(c, '\ude42-after\n'); app.flushAllLogs();
+  assert.deepEqual(fs.readFileSync(file), Buffer.concat([before, Buffer.from('before-🙂-after\n')]));
+});
+
+test('split Unicode survives a partial disk write and repeated pending flushes', async t => {
+  let fail = false, wrote = false;
+  const app = harness(t, { fs: { ...fs, writeSync(fd, buffer, offset, length) {
+    if (fail && !wrote) { wrote = true; return fs.writeSync(fd, buffer, offset, 2); }
+    if (fail) throw new Error('fixture partial write');
+    return fs.writeSync(fd, buffer, offset, length);
+  } } });
+  const c = app.add('split-retry'); await app.dispatchChallenge(c, true); app.flushAllLogs();
+  const file = path.join(app.root, 'tasks', c.dir, 'session.log'), before = fs.readFileSync(file);
+  fail = true; app.appendDelta(c, '汉\ud83d'); app.flushAllLogs();
+  fail = false; app.flushAllLogs(); app.flushAllLogs();
+  app.appendDelta(c, '\ude42'); app.flushAllLogs();
+  assert.deepEqual(fs.readFileSync(file), Buffer.concat([before, Buffer.from('汉🙂')]));
+});
+
+for (const ending of ['turn', 'death', 'SIGINT', 'SIGTERM', 'uncaughtException']) {
+  test(`pending Unicode is finalized on ${ending}`, async t => {
+    const app = harness(t), c = app.add('unicode-final');
+    await app.dispatchChallenge(c, true); app.flushAllLogs();
+    const file = path.join(app.root, 'tasks', c.dir, 'session.log'), before = fs.readFileSync(file);
+    app.appendDelta(c, '\ud83d'); app.flushAllLogs(); app.flushAllLogs();
+    assert.deepEqual(fs.readFileSync(file), before, 'an open turn must wait for the low surrogate');
+    if (ending === 'turn') app.turnCompleted(c);
+    else if (ending === 'death') app.zc.onDeath();
+    else app.handlers.get(ending)(new Error('fixture exit'));
+    assert.equal(app.sessions.get(c.sessionId)?.logBuf || '', '');
+    assert.ok(fs.readFileSync(file).subarray(before.length).toString('utf8').startsWith('\ufffd'));
+  });
+}
+
 test('malformed request paths return 400 and leave the server alive', async t => {
   const app = harness(t);
   assert.equal((await api(app, 'GET', '/%ZZ')).status, 400);
@@ -847,6 +886,68 @@ test('case-only title edits preserve the existing Windows task directory', async
   assert.equal(c.title, 'caseonly');
   assert.equal(c.dir, 'CaseOnly');
   assert.ok(fs.existsSync(path.join(app.root, 'tasks', c.dir, 'meta.json')));
+});
+
+test('long titles trim dots exposed by truncation when creating and renaming tasks', async t => {
+  const app = harness(t);
+  const created = await api(app, 'POST', '/api/challenges', { boardId: 'web', title: 'a'.repeat(79) + '.suffix' });
+  assert.equal(created.status, 200);
+  const c = app.store.challenges[0];
+  assert.equal(c.dir, 'a'.repeat(79));
+  const renamed = await api(app, 'PUT', '/api/challenges/' + c.id, { title: 'b'.repeat(78) + '.\u00a0suffix' });
+  assert.equal(renamed.status, 200);
+  assert.equal(c.dir, 'b'.repeat(78));
+  assert.ok(fs.existsSync(path.join(app.root, 'tasks', c.dir, 'meta.json')));
+  assert.equal((await app.dispatchChallenge(c, true)).ok, true);
+});
+
+test('flag windows preserve the original line boundary after trimming long output', t => {
+  const app = harness(t), protocol = 'FLAG: result{window_boundary}';
+  const tail = protocol + ' '.repeat(1024 - protocol.length);
+  for (const [prefix, expected] of [['inline text ', false], ['previous line\n', true]]) {
+    const window = app.makeFlagWindow('never-match');
+    assert.equal(window.feed(prefix + tail).length, 0);
+    assert.equal(window.feed('\n').some(hit => hit.kind === 'flag'), expected, JSON.stringify(prefix));
+  }
+});
+
+test('flag windows retain leading indentation across trimming without accepting inline tokens', t => {
+  const app = harness(t);
+  for (const [marker, kind] of [['FLAG', 'flag'], ['CANDIDATE', 'suspect']]) {
+    for (const prefix of ['\n', 'inline text ']) for (const whitespace of [' ', '\t']) {
+      const text = prefix + whitespace.repeat(1100) + marker + ': result{indented}';
+      for (const chunks of [[text + '\n'], [text, '\n'], [...text, '\n']]) {
+        const window = app.makeFlagWindow('never-match');
+        const hits = chunks.flatMap(chunk => window.feed(chunk));
+        assert.equal(hits.some(hit => hit.kind === kind), prefix === '\n', JSON.stringify({ marker, prefix, whitespace, chunks: chunks.length }));
+      }
+    }
+  }
+});
+
+test('required custom fields cannot inherit values from Object.prototype', async t => {
+  const app = harness(t);
+  for (const key of ['constructor', 'toString', 'hasOwnProperty', '__proto__']) {
+    assert.equal((await api(app, 'PUT', '/api/boards/web', { fields: [{ key, required: true }] })).status, 200);
+    const result = await api(app, 'POST', '/api/challenges', { boardId: 'web', title: 'missing-' + key, extra: {} });
+    assert.equal(result.status, 400, key);
+  }
+  assert.equal(app.store.challenges.length, 0);
+});
+
+test('custom fields with prototype property names survive create, edit and prompt rendering', async t => {
+  const app = harness(t), keys = ['constructor', 'toString', 'hasOwnProperty', '__proto__'];
+  const extra = Object.fromEntries(keys.map(key => [key, 'original-' + key]));
+  assert.equal((await api(app, 'PUT', '/api/boards/web', { fields: keys.map(key => ({ key, required: true })) })).status, 200);
+  const created = await api(app, 'POST', '/api/challenges', { boardId: 'web', title: 'prototype-fields', extra });
+  assert.equal(created.status, 200);
+  assert.deepEqual(created.body.challenge.extra, extra);
+  const c = app.store.challenges[0];
+  const updated = await api(app, 'PUT', '/api/challenges/' + c.id, { extra: { ['__proto__']: 'updated' } });
+  assert.equal(updated.status, 200);
+  assert.deepEqual(updated.body.challenge.extra, { ...extra, ['__proto__']: 'updated' });
+  app.store.templates = { global: keys.map(key => '{{' + key + '}}').join('|'), byBoard: {} };
+  assert.equal(app.renderPrompt(c), keys.map(key => key === '__proto__' ? 'updated' : extra[key]).join('|'));
 });
 
 for (const evidence of ['turn.started', 'model.streaming']) test(`duplicate solving ends do not finish writeup before ${evidence}`, async t => {
@@ -1364,6 +1465,52 @@ test('index mutations preserve native rows and update only exact sess_ IDs', t =
   } finally { db.close(); }
 });
 
+test('index insertion never borrows another workspace identity', t => {
+  const app = harness(t), db = indexFixture(app), c = app.add('workspace-identity');
+  try {
+    const other = path.join(app.root, 'other-workspace');
+    db.prepare('INSERT INTO tasks (task_id,workspace_key,workspace_path,project_id,host_id,root_path) VALUES (?,?,?,?,?,?)')
+      .run('session_other', other, other, 'other-project', 'other-host', other);
+    c.sessionId = 'sess_current'; c.status = 'running';
+    app.indexer.insertTask(c, c.sessionId, '', 'fixture/model');
+    const row = db.prepare('SELECT workspace_key,workspace_path,project_id,root_path,meta_json FROM tasks WHERE task_id=?').get(c.sessionId);
+    assert.equal(row.workspace_key, app.root);
+    assert.equal(row.workspace_path, app.root);
+    assert.equal(row.root_path, app.root);
+    assert.equal(row.project_id, null);
+    assert.equal(JSON.parse(row.meta_json).workspacePath, app.root);
+    assert.equal(db.prepare('SELECT workspace_key FROM tasks WHERE task_id=?').get('session_other').workspace_key, other);
+  } finally { db.close(); }
+});
+
+test('desktop work on a queued challenge cancels its queued redispatch', async t => {
+  const app = harness(t), c = app.add('queued-desktop'), blocker = app.add('queue-blocker');
+  app.store.config.maxConcurrent = 1;
+  await app.dispatchChallenge(c, true); app.turnCompleted(c);
+  const sid = c.sessionId;
+  await app.dispatchChallenge(blocker, true);
+  assert.equal((await app.dispatchChallenge(c, true)).queued, true);
+  app.turnStarted(c);
+  assert.equal(c.status, 'running');
+  assert.equal(app.queue.includes(c.id), false);
+  app.turnCompleted(blocker); app.turnCompleted(c);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(c.status, 'idle');
+  assert.equal(c.sessionId, sid);
+});
+
+for (const status of ['draft', 'interrupted']) test(`a desktop turn revives a ${status} card with its existing session`, async t => {
+  const app = harness(t), c = app.add('desktop-' + status);
+  await app.dispatchChallenge(c, true); app.turnCompleted(c);
+  const sid = c.sessionId;
+  c.status = status;
+  app.turnStarted(c);
+  assert.equal(c.status, 'running');
+  assert.equal(c.sessionId, sid);
+  app.turnCompleted(c);
+  assert.equal(c.status, 'idle');
+});
+
 for (const deleted of [false, true]) test(`delayed index insertion ${deleted ? 'does not recreate a deleted task' : 'uses the latest completed status'}`, async t => {
   const app = harness(t), db = indexFixture(app), c = app.add('delayed-index');
   try {
@@ -1559,6 +1706,31 @@ test('prompt rendering preserves reserved facts and uses actual task paths', t =
   const prompt = app.renderPrompt(c);
   assert.equal(prompt, [c.title, app.root, path.join(app.root, 'tasks', c.dir),
     '- ' + path.join(app.root, 'tasks', c.dir, 'source.zip'), c.extra.target, ''].join('|'));
+});
+
+test('uploaded attachment bytes and dispatched paths stay with the selected task after renaming', async t => {
+  const app = harness(t), first = app.add('attachment source'), other = app.add('other attachment task');
+  const binary = Buffer.from([0, 255, 128, 10, 13, 42]), filename = '附件 source.zip';
+  const upload = (c, name, bytes) => api(app, 'PUT', `/api/challenges/${c.id}/attachments?name=${encodeURIComponent(name)}`, bytes);
+  assert.equal((await upload(first, filename, binary)).status, 200);
+  assert.equal((await upload(first, 'notes.txt', 'task-specific notes')).status, 200);
+  assert.equal((await upload(other, filename, 'other task payload')).status, 200);
+  assert.equal((await api(app, 'PUT', '/api/challenges/' + first.id, { title: 'renamed attachment task' })).status, 200);
+  const directory = path.join(app.root, 'tasks', first.dir);
+  assert.deepEqual(fs.readFileSync(path.join(directory, filename)), binary);
+  assert.equal(fs.readFileSync(path.join(app.root, 'tasks', other.dir, filename), 'utf8'), 'other task payload');
+  const meta = JSON.parse(fs.readFileSync(path.join(directory, 'meta.json'), 'utf8'));
+  assert.equal(meta.attachments.length, 2);
+  let content;
+  const request = app.zc.req;
+  app.zc.req = async (method, params) => {
+    if (method === 'session/send') content = params.content;
+    return request(method, params);
+  };
+  await app.dispatchChallenge(first, true);
+  assert.ok(content.includes(directory));
+  for (const name of [filename, 'notes.txt']) assert.ok(content.includes(path.join(directory, name)));
+  assert.equal(content.includes(path.join(app.root, 'tasks', other.dir)), false);
 });
 
 test('state restores a bounded UTF-8 log tail before and after reconciliation', async t => {
