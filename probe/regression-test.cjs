@@ -89,6 +89,12 @@ function deferred() {
   return { promise, resolve };
 }
 
+test('bounded text buffers release the backing memory of large deltas', () => {
+  const result = require('node:child_process').spawnSync(process.execPath,
+    ['--expose-gc', path.join(__dirname, 'memory-check.cjs')], { encoding: 'utf8', windowsHide: true, timeout: 20000 });
+  assert.equal(result.status, 0, result.stderr || result.stdout || String(result.error));
+});
+
 function childFixture() {
   const proc = new EventEmitter();
   proc.pid = 12345;
@@ -139,6 +145,92 @@ function delayedBody(app, method, pathname, prefix) {
 test('SSE rejects clients without the current token', async t => {
   const app = harness(t);
   assert.equal((await api(app, 'GET', '/api/stream', undefined, 'invalid')).status, 401);
+});
+
+test('child connectivity changes refresh subscribers even with no challenges', t => {
+  const children = [childFixture(), childFixture()];
+  const app = harness(t, { spawn: () => children.shift() });
+  const states = [];
+  app.sseClients.add({ write: () => states.push(!app.zc.down), socket: { writableLength: 0 } });
+  app.zc.wantUp = true; app.zc.onDeath = () => {}; app.zc._scheduleRestart = () => {};
+  app.zc._spawnProc();
+  app.zc.proc.emit('exit', 1, null);
+  app.zc._spawnProc();
+  assert.deepEqual(states, [true, false, true], 'browsers must observe both disconnection and recovery');
+});
+
+test('process deaths do not retain additional recovery polling timers', t => {
+  const app = harness(t), before = app.intervals.size;
+  for (let i = 0; i < 5; i++) app.zc.onDeath();
+  assert.equal(app.intervals.size, before);
+});
+
+test('child recovery resumes the existing queue without waiting for a polling interval', async t => {
+  const app = harness(t, { spawn: childFixture }), c = app.add('restart-queue');
+  c.status = 'queued'; app.queue.push(c.id); app.zc.wantUp = true;
+  app.zc._spawnProc();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(c.status, 'running');
+  assert.equal(app.queue.length, 0);
+});
+
+test('queued work survives repeated startup failures and resumes after recovery', async t => {
+  const app = harness(t, { spawn: childFixture }), c = app.add('restart-retry');
+  app.zc.req = app.ZcClient.prototype.req;
+  app.zc.wantUp = true; app.zc._scheduleRestart = () => {};
+  c.status = 'queued'; app.queue.push(c.id);
+  for (let attempt = 0; attempt < 3; attempt++) {
+    app.zc._spawnProc();
+    assert.equal(app.zc.pending.size, 1);
+    app.zc.proc.emit('exit', 1, null);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(c.status, 'queued', 'startup failure must preserve queued work');
+    assert.deepEqual([...app.queue], [c.id]);
+    assert.equal(app.zc.pending.size, 0);
+  }
+  app.zc._spawnProc();
+  const child = app.zc.proc;
+  for (let round = 0; app.zc.pending.size && round < 5; round++) {
+    for (const id of [...app.zc.pending.keys()]) {
+      child.stdout.emit('data', JSON.stringify({ id, result: round === 0
+        ? { session: { sessionId: 'sess_recovered' } } : {} }) + '\n');
+    }
+    await new Promise(resolve => setImmediate(resolve));
+  }
+  assert.equal(c.status, 'running');
+  assert.equal(c.sessionId, 'sess_recovered');
+  assert.equal(app.queue.length, 0); assert.equal(app.zc.pending.size, 0);
+});
+
+test('concurrent startup failures preserve FIFO order and reserve each slot once', async t => {
+  const app = harness(t, { spawn: childFixture });
+  app.store.config.maxConcurrent = 3;
+  app.zc.req = app.ZcClient.prototype.req;
+  app.zc.wantUp = true; app.zc._scheduleRestart = () => {};
+  const tasks = Array.from({ length: 5 }, (_, i) => app.add('restart-fifo-' + i));
+  for (const c of tasks) { c.status = 'queued'; app.queue.push(c.id); }
+  for (let attempt = 0; attempt < 3; attempt++) {
+    app.zc._spawnProc();
+    await app.reconcile();
+    assert.equal(app.zc.pending.size, 3, 'another pump must not start an initializing task twice');
+    app.zc.proc.emit('exit', 1, null);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual([...app.queue], tasks.map(c => c.id));
+    assert.ok(tasks.every(c => c.status === 'queued'));
+  }
+  app.zc._spawnProc();
+  const child = app.zc.proc;
+  for (const id of [...app.zc.pending.keys()]) {
+    child.stdout.emit('data', JSON.stringify({ id, result: { session: { sessionId: 'sess_fifo_' + id } } }) + '\n');
+  }
+  for (let round = 0; round < 5; round++) {
+    await new Promise(resolve => setImmediate(resolve));
+    if (!app.zc.pending.size) break;
+    for (const id of [...app.zc.pending.keys()]) child.stdout.emit('data', JSON.stringify({ id, result: {} }) + '\n');
+  }
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(tasks.slice(0, 3).every(c => c.status === 'running'));
+  assert.deepEqual([...app.queue], tasks.slice(3).map(c => c.id));
 });
 
 test('child process errors reject pending RPCs and restart only once', async t => {
@@ -1905,6 +1997,27 @@ test('SSE drops clients once their write buffer exceeds the bound', t => {
   assert.equal(app.sseClients.has(alive), false);
 });
 
+test('SSE skips JSON serialization when nobody is listening', t => {
+  const app = harness(t);
+  let serialized = 0;
+  app.sseSend({ toJSON() { serialized++; return { type: 'refresh' }; } });
+  assert.equal(serialized, 0);
+  let received = '';
+  app.sseClients.add({ write: data => received += data, socket: { writableLength: 0 } });
+  app.sseSend({ toJSON() { serialized++; return { type: 'refresh' }; } });
+  assert.equal(serialized, 1);
+  assert.equal(received, 'data: {"type":"refresh"}\n\n');
+});
+
+for (const heartbeat of [false, true]) test(`SSE ${heartbeat ? 'heartbeats' : 'events'} bound response-owned buffers`, t => {
+  const app = harness(t);
+  const blocked = { writableLength: 5 * 1024 * 1024, write() {}, destroy() { this.destroyed = true; } };
+  app.sseClients.add(blocked);
+  if (heartbeat) app.intervals.get(25000)(); else app.sseSend({ type: 'refresh' });
+  assert.equal(blocked.destroyed, true);
+  assert.equal(app.sseClients.size, 0);
+});
+
 test('SSE heartbeats drop blocked and throwing clients while retaining healthy clients', t => {
   const app = harness(t), heartbeat = app.intervals.get(25000);
   const blocked = { socket: { writableLength: 4 * 1024 * 1024 }, destroy() { this.destroyed = true; },
@@ -2246,6 +2359,27 @@ test('terminal sessions release their ring buffer while idle ones are kept', asy
   await app.feedChallenge(c, '一句话续喂');
   assert.equal(c.status, 'running');
   assert.ok(app.sessions.has('sess_release'));
+});
+
+for (const ending of ['solved', 'stopped', 'process-death']) test(`periodic log retries release ${ending} session memory after recovery`, async t => {
+  let failWrites = false;
+  const app = harness(t, { fs: { ...fs, openSync(file, ...args) {
+    if (failWrites && path.basename(file) === 'session.log') throw new Error('fixture disk failure');
+    return fs.openSync(file, ...args);
+  } } });
+  const c = app.add('retry-release-' + ending);
+  app.store.config.autoWriteup = false;
+  await app.dispatchChallenge(c, true);
+  app.appendDelta(c, 'durable output\n');
+  failWrites = true;
+  if (ending === 'solved') { c.flag = 'fixture-result'; app.turnCompleted(c); }
+  else if (ending === 'stopped') await app.stopChallenge(c);
+  else { app.zc.down = true; app.zc.onDeath(); }
+  assert.ok(app.sessions.get(c.sessionId)?.logBuf, 'failed writes must retain unsaved output');
+  failWrites = false;
+  app.flushAllLogs(); app.flushAllLogs();
+  assert.match(fs.readFileSync(path.join(app.root, 'tasks', c.dir, 'session.log'), 'utf8'), /durable output/);
+  assert.equal(app.sessions.has(c.sessionId), false, 'the recovered terminal tracker must be freed');
 });
 
 test('suspect channel catches flags split across streaming deltas', t => {

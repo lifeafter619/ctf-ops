@@ -418,6 +418,42 @@ module.exports = async page => {
     });
     check(clipboard.every(Boolean), 'copying a token must offer selected text when the clipboard API is absent or denied');
 
+    const cdp = await context.newCDPSession(current);
+    await cdp.send('HeapProfiler.collectGarbage');
+    const heapBefore = (await cdp.send('Runtime.getHeapUsage')).usedSize;
+    const compactTail = await current.evaluate(() => {
+      const c = ST.challenges[0], t = ensureTerm(c);
+      t.items = []; t.inited = false; t.open = false;
+      termAppend(c, 'x'.repeat(16 * 1024 * 1024) + '\ud83d');
+      return { length: t.items[0].s.length, surrogate: t.items[0].s.endsWith('\ud83d') };
+    });
+    await cdp.send('HeapProfiler.collectGarbage');
+    const terminalHeapGrowth = (await cdp.send('Runtime.getHeapUsage')).usedSize - heapBefore;
+    await cdp.detach();
+    check(compactTail.length <= 256 * 1024 && compactTail.surrogate && terminalHeapGrowth < 2 * 1024 * 1024,
+      `trimmed browser text must release its large backing string and preserve UTF-16 (${terminalHeapGrowth} retained bytes)`);
+
+    const terminalBounds = await current.evaluate(() => {
+      const c = ST.challenges[0], t = ensureTerm(c), box = els.get(c.id).querySelector('.term-body');
+      const originalMakeLn = makeLn;
+      let created = 0;
+      makeLn = text => { created++; return originalMakeLn(text); };
+      try {
+        t.items = [{ k: 'text', s: 'row\n'.repeat(12000) + 'tail' }]; t.inited = false;
+        renderTermInc(t, box);
+        const burst = { created, rows: box.children.length, tail: box.lastElementChild.textContent };
+        termAppend(c, '-continued'); renderTermInc(t, box);
+        const continued = box.lastElementChild.textContent === 'tail-continued';
+        t.items = Array.from({ length: 5000 }, (_, i) => ({ k: 'mark', kind: 'sus', value: String(i) })); t.inited = false;
+        renderTermInc(t, box);
+        return { burst, continued, marks: box.children.length, lastMark: box.lastElementChild.textContent };
+      } finally { makeLn = originalMakeLn; }
+    });
+    check(terminalBounds.burst.created <= 4000 && terminalBounds.burst.rows === 4000 && terminalBounds.burst.tail === 'tail',
+      'large terminal batches must avoid creating rows that the display limit immediately discards');
+    check(terminalBounds.continued, 'terminal batching must preserve partial-line continuation');
+    check(terminalBounds.marks === 4000 && terminalBounds.lastMark.endsWith('4999'), 'short marker rows must obey the terminal DOM limit too');
+
     await current.evaluate(() => closeDrawer());
     state.boards[0].visible = false;
     await current.evaluate(async () => { await fetchState(true); document.querySelector('#task-search').value = 'Fixture challenge'; applyTaskFilters(); });

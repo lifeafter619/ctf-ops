@@ -1349,7 +1349,8 @@ function trimTerm(t) {
   const chopped = total > TERM_CAP_CHARS;
   if (chopped) {
     const key = first.k === 'text' ? 's' : 'value';
-    first[key] = first[key].slice(-(Math.floor(TERM_CAP_CHARS / 2) - (first.k === 'text' ? 0 : 16)));
+    // JSON round-trip detaches the short tail from its large backing string and preserves surrogates.
+    first[key] = JSON.parse(JSON.stringify(first[key].slice(-(Math.floor(TERM_CAP_CHARS / 2) - (first.k === 'text' ? 0 : 16)))));
   }
   t.r = { i: 0, c: 0, atStart: true }; t.inited = false; // Rebuild DOM too, so discarded items release their rendered text.
 }
@@ -1397,12 +1398,15 @@ function renderTermInc(t, box) {
     if (it.k === 'mark') {
       const d = el('div', it.kind === 'sys' ? 'ln sys' : 'ln mark', (it.kind === 'flag' ? '🎯 ' : it.kind === 'sus' ? '⚑ 疑似 ' : '— ') + esc(it.value));
       box.append(d); t.r = { i: i + 1, c: 0, atStart: true };
+      while (box.children.length > 4000) box.firstElementChild.remove();
       continue;
     }
     const s = it.s.slice(i === t.r.i ? t.r.c : 0);
     if (!s) continue;
     const parts = s.split('\n');
-    for (let j = 0; j < parts.length; j++) {
+    // Skip rows that the display limit would immediately discard.
+    const start = Math.max(0, parts.length - 4000 - (parts.at(-1) === '' ? 1 : 0));
+    for (let j = start; j < parts.length; j++) {
       const frag = parts[j];
       if (!frag && j === parts.length - 1) break;
       let ln = null;

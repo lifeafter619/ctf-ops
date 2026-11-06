@@ -359,6 +359,7 @@ class ZcClient {
       log('[zc] app-server 断开:', error ? error.message : 'code=' + code, sig || '');
       try { fs.unlinkSync(path.join(DATA_DIR, 'appserver.pid')); } catch {}
       this.down = true; this.proc = null; this._buf = '';
+      sseSend({ type: 'refresh' });
       for (const ent of this.pending.values()) { clearTimeout(ent.timer); ent.reject({ code: 'PROC_DEAD', message: error?.message || 'app-server 进程退出' }); }
       this.pending.clear();
       if (this.wantUp && this.onDeath) this.onDeath();
@@ -374,16 +375,20 @@ class ZcClient {
     p.stdout.on('data', d => {
       if (this.proc !== p) return;
       this._buf += d;
-      let i;
+      let i, consumed = false;
       while ((i = this._buf.indexOf('\n')) >= 0) {
         if (i > RPC_MAX_LINE_CHARS) { streamFailed(new Error('app-server 协议行超过 8M 字符')); return; }
         const line = this._buf.slice(0, i); this._buf = this._buf.slice(i + 1);
+        consumed = true;
         if (line.trim()) this._handleLine(line);
       }
+      if (consumed && this._buf) this._buf = copyText(this._buf);
       if (this._buf.length > RPC_MAX_LINE_CHARS) streamFailed(new Error('app-server 协议行超过 8M 字符'));
     });
     p.stderr.setEncoding('utf8');
     p.stderr.on('data', d => { const s = String(d).trim(); if (s) console.error('[zc:stderr]', s.slice(0, 500)); });
+    sseSend({ type: 'refresh' });
+    pump();
   }
   _scheduleRestart() {
     if (!this.wantUp) return;
@@ -614,6 +619,8 @@ const indexer = {
 // ---------------------------------------------------------------------------
 const FLAG_SEEN_CAP = 256; // flag 去重集合上限,防止长会话内存无界增长
 const sessions = new Map(); // sessionId → {challengeId, rb, flagwin, turnOpen, seenEventAt, _lastEnd}
+// Detach bounded tails from large V8 backing strings without changing surrogate code units.
+const copyText = text => Buffer.from(text, 'utf16le').toString('utf16le');
 
 function makeFlagWindow(regexStr) {
   let win = '', atLineStart = true;
@@ -641,7 +648,7 @@ function makeFlagWindow(regexStr) {
       while ((m = re1.exec(win))) {
         if (m.index === 0 && !atLineStart && win[0] !== '\n') continue;
         const confirmed = m[1] === 'FLAG', seen = confirmed ? real : sus;
-        if (!seen.has(m[2])) { remember(seen, m[2]); out.push({ kind: confirmed ? 'flag' : 'suspect', value: m[2] }); }
+        if (!seen.has(m[2])) { const value = copyText(m[2]); remember(seen, value); out.push({ kind: confirmed ? 'flag' : 'suspect', value }); }
       }
       // 显式归零,让"每 feed 从头全量扫"不依赖 exec 匹配失败时 lastIndex 自动归零的隐式语义
       // (未来若在循环内提前退出仍安全);跨 delta 的匹配靠 win 保留尾 1024 字符衔接,重复命中由 Set 去重。
@@ -649,14 +656,18 @@ function makeFlagWindow(regexStr) {
       r2.lastIndex = 0;
       while ((m = r2.exec(win))) {                                              // 通道② 疑似
         if (!m[0]) { r2.lastIndex++; continue; }
-        if (!sus.has(m[0]) && !real.has(m[0])) { remember(sus, m[0]); out.push({ kind: 'suspect', value: m[0] }); }
+        if (!sus.has(m[0]) && !real.has(m[0])) { const value = copyText(m[0]); remember(sus, value); out.push({ kind: 'suspect', value }); }
       }
       const start = Math.max(0, win.length - 1024);
       if (start) {
         const newline = win.lastIndexOf('\n', start - 1);
         atLineStart = (newline >= 0 || atLineStart) && /^[ \t]*$/.test(win.slice(newline + 1, start));
       }
-      win = win.slice(start);
+      if (start) {
+        const large = win.length > 4096;
+        win = large ? copyText(win.slice(start)) : win.slice(start);
+        if (large) /^/.test(''); // V8's legacy RegExp last-match state also retains large inputs.
+      }
       return out;
     },
   };
@@ -717,7 +728,7 @@ class RingBuf {
     this.total += x.length;
     this.chunks.push(x); this.chunkLen += x.length;
     if (this.flat.length + this.chunkLen > this.cap * 2) {
-      this.flat = (this.flat + this.chunks.join('')).slice(-this.cap * 2);
+      this.flat = copyText((this.flat + this.chunks.join('')).slice(-this.cap * 2));
       this.chunks = []; this.chunkLen = 0;
     }
   }
@@ -736,7 +747,7 @@ function bufferLog(c, s, text) {
     const removed = s.logBuf.slice(0, -LOG_PENDING_CAP);
     s.logDropped = (s.logDropped || 0) + removed.length;
     s.logWrittenBytes = Math.max(0, (s.logWrittenBytes || 0) - Buffer.byteLength(removed));
-    s.logBuf = s.logBuf.slice(-LOG_PENDING_CAP);
+    s.logBuf = copyText(s.logBuf.slice(-LOG_PENDING_CAP));
     sseSend({ type: 'refresh' });
   }
 }
@@ -775,7 +786,8 @@ function flushLogBuf(c, atSid, final = false) {
   const s = sid && sessions.get(sid);
   if (!s || !s.logBuf) return;
   // Deltas may split a surrogate pair; keep the high surrogate until the next delta or final flush.
-  const end = s.logBuf.length - (!final && s.turnOpen && /[\ud800-\udbff]$/.test(s.logBuf) ? 1 : 0);
+  const last = s.logBuf.charCodeAt(s.logBuf.length - 1);
+  const end = s.logBuf.length - (!final && s.turnOpen && last >= 0xd800 && last <= 0xdbff ? 1 : 0);
   if (!end) return;
   const bytes = Buffer.from(s.logBuf.slice(0, end));
   let fd, written = s.logWrittenBytes || 0;
@@ -787,13 +799,13 @@ function flushLogBuf(c, atSid, final = false) {
       written += count;
     }
     s.logBuf = s.logBuf.slice(end); s.logWrittenBytes = 0;
-    if (!atSid) markReleasable(c); // 落盘成功且终态(如 stopChallenge 路径):标记待释放
+    if (sid === c.sessionId) markReleasable(c); // Periodic retries also release terminal trackers after recovery.
     if (s.logWriteError) { delete s.logWriteError; sseSend({ type: 'refresh' }); }
   } catch (e) {
     // Remove fully written UTF-8 characters; retain any partial character's byte offset for retry.
     let boundary = written;
     while (boundary > 0 && boundary < bytes.length && (bytes[boundary] & 0xc0) === 0x80) boundary--;
-    s.logBuf = s.logBuf.slice(bytes.subarray(0, boundary).toString('utf8').length);
+    if (boundary) s.logBuf = copyText(s.logBuf.slice(bytes.subarray(0, boundary).toString('utf8').length));
     s.logWrittenBytes = written - boundary;
     if (s.logWriteError !== e.message) {
       s.logWriteError = e.message; console.error('session.log 写入失败:', e.message); sseSend({ type: 'refresh' });
@@ -949,10 +961,11 @@ function enqueue(c) {
 }
 function pump() {
   if (zc.down) return;
-  while (queue.length && runningCount() < store.config.maxConcurrent) {
-    const id = queue.shift();
+  for (const id of [...queue]) {
+    if (runningCount() >= store.config.maxConcurrent) break;
     const c = challengeById(id);
-    if (!c || c.status !== 'queued') continue;
+    if (!c || c.status !== 'queued') { const i = queue.indexOf(id); if (i >= 0) queue.splice(i, 1); continue; }
+    if (starting.has(id)) continue; // Keep initialization entries in FIFO order until creation succeeds.
     startSession(c).catch(e => {
       sseSend({ type: 'error', challengeId: c.id, data: '派发失败: ' + (e.message || e.code || e) });
     });
@@ -1056,6 +1069,7 @@ async function startSession(c) {
     const s = trackSession(sid, c);
     s.turnGeneration = (s.turnGeneration || 0) + 1;
     s.turnOpen = true;
+    const qi = queue.indexOf(c.id); if (qi >= 0) queue.splice(qi, 1);
     setStatus(c, 'running');
     const line = previous.sessionId ? '\n↻ 重新派发，新会话已建立…\n' : '\n⏳ 会话已建立，模型连接中…\n';
     pushLine(c, line);
@@ -1098,13 +1112,20 @@ async function startSession(c) {
       try { await zc.req('session/stop', { sessionId: sid }, 10000); } catch {}
     }
     const keepExternal = c.sessionId === previous.sessionId && !unchanged();
+    const retryQueued = previous.status === 'queued' && !sid && !keepExternal && zc.down
+      && (e?.code === 'PROC_DEAD' || e?.code === 'PROC_DOWN' || e?.code === 'WRITE');
     if (!keepExternal) Object.assign(c, previous);
     if (zc.down && (c.status === 'running' || c.status === 'idle')) c.status = 'interrupted';
-    setStatus(c, c.status === 'queued' ? 'draft' : c.status, 'dispatch-failed', e.message || e.code);
+    if (retryQueued) {
+      setStatus(c, 'queued', 'dispatch-retry', e.message || e.code);
+    } else {
+      setStatus(c, c.status === 'queued' ? 'draft' : c.status, 'dispatch-failed', e.message || e.code);
+    }
     throw e;
   } finally {
     starting.delete(c.id);
     dispatches.delete(c.id);
+    if (c.status !== 'queued') { const qi = queue.indexOf(c.id); if (qi >= 0) queue.splice(qi, 1); }
     sseSend({ type: 'refresh' });
     if (sid && c.sessionId === sid && c.status === 'solved') autoWriteup(c);
     pump();
@@ -1289,8 +1310,7 @@ zc.onDeath = () => {
   flushAllLogs(true);
   for (const [sid, s] of sessions) { if (s.logBuf) s.turnOpen = false; else sessions.delete(sid); }
   precheckCache.key = ''; precheckCache.epoch++; precheckCache.pending.clear();
-  // 队列在进程恢复后由 restart 回调 pump
-  const t = setInterval(() => { if (!zc.down) { clearInterval(t); pump(); } }, 2000);
+  // _spawnProc resumes the queue directly after recovery.
 };
 
 // ---------------------------------------------------------------------------
@@ -1300,11 +1320,12 @@ const sseClients = new Set();
 const SSE_MAX_BUFFERED = 4 * 1024 * 1024; // 单客户端写缓冲上限:半死连接(TCP 零窗口)不会触发 close,靠此兜底防内存无限增长
 function sseDrop(res) { sseClients.delete(res); try { res.destroy(); } catch {} }
 function sseSend(obj) {
+  if (!sseClients.size) return;
   const d = `data: ${JSON.stringify(obj)}\n\n`;
   for (const res of sseClients) {
     try {
       res.write(d);
-      if (res.socket && res.socket.writableLength > SSE_MAX_BUFFERED) sseDrop(res);
+      if (res.writableLength > SSE_MAX_BUFFERED || res.socket?.writableLength > SSE_MAX_BUFFERED) sseDrop(res);
     } catch { sseDrop(res); }
   }
 }
@@ -1312,7 +1333,7 @@ setInterval(() => {
   for (const res of sseClients) {
     try {
       res.write(': ping\n\n');
-      if (res.socket && res.socket.writableLength > SSE_MAX_BUFFERED) sseDrop(res);
+      if (res.writableLength > SSE_MAX_BUFFERED || res.socket?.writableLength > SSE_MAX_BUFFERED) sseDrop(res);
     } catch { sseDrop(res); }
   }
 }, 25000);
