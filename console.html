@@ -161,6 +161,7 @@ details.adv summary:hover{color:var(--dim)}
 .row3>.btn{flex:none}
 .adv select,.adv input{font-size:12px;padding:4px 6px}
 .dispatchrow{display:flex;gap:8px;align-items:center;margin-top:2px}
+.exbadge{font-size:11px;line-height:1;padding:3px 6px;border-radius:9px;background:var(--c-accent,#4a7);color:#fff;flex:none}
 .vsel{flex:1;min-width:0;font-size:12px;padding:5px 7px}
 .btn{border-radius:5px;padding:7px 13px;min-height:36px;font-size:13px;font-weight:600;white-space:nowrap}
 .btn.acc{background:var(--acc);color:var(--acc-ink)}
@@ -875,10 +876,12 @@ function buildCard(c) {
     <div class="xflds"></div>
     <div class="fld"><label>附件 <span class="hint">图片关键信息请写入描述</span></label>
       <div class="dropzone">拖入文件 / ZIP 保存到本题目录 · Ctrl+V 粘贴截图</div><div class="attrow"></div></div>
-    <details class="adv"><summary>高级 · 模式 / 模型</summary>
+    <details class="adv"><summary>高级 · 模式 / 模型 / 执行器</summary>
       <div class="row3"><select name="mode" aria-label="Agent 模式"><option value="yolo">yolo 无人值守</option><option value="build">build 确认</option><option value="plan">plan 只读</option></select></div>
       <div class="row3"><select name="mp" aria-label="模型渠道"></select><input name="mm" aria-label="模型名称" list="mlist-${c.id}" placeholder="模型"><select name="mr" aria-label="推理等级"><option value="low">low</option><option value="high">high</option><option value="max">max</option></select></div>
       <datalist id="mlist-${c.id}"></datalist>
+      <div class="row3"><select name="ex" aria-label="执行器" title="本机 zcode 或远程服务器"></select><select name="eng" aria-label="引擎" title="远程执行器的 CLI 引擎"></select></div>
+      <div class="hint">远程执行器在设置 → 派发里配置；静态题可分流到 Linux 服务器（claude/codex）并发解。</div>
     </details>`;
   const disp = el('div', 'dispatchrow');
   disp.innerHTML = `<select class="vsel" aria-label="提示词变体"></select><button class="btn acc" name="go">▶ 派发</button>`;
@@ -918,6 +921,8 @@ function buildCard(c) {
   detail.querySelector('[name=desc]').onchange = e => saveField(c, { desc: e.target.value });
   detail.querySelector('[name=url]').onchange = e => saveField(c, { url: e.target.value });
   detail.querySelector('[name=mode]').onchange = e => saveField(c, { mode: e.target.value });
+  detail.querySelector('[name=ex]').onchange = e => saveField(c, { executor: e.target.value });
+  detail.querySelector('[name=eng]').onchange = e => saveField(c, { engine: e.target.value });
   for (const [k, name] of [['mp', 'mp'], ['mm', 'mm'], ['mr', 'mr']]) {
     detail.querySelector(`[name=${name}]`).onchange = () => saveModelOverride(c, detail);
   }
@@ -1120,6 +1125,33 @@ function refreshCardShell(c) {
   if (document.activeElement !== desc) desc.value = editedValue(c, 'desc', c.desc || '');
   if (document.activeElement !== url) url.value = editedValue(c, 'url', c.url || '');
   if (document.activeElement !== detail.querySelector('[name=mode]')) detail.querySelector('[name=mode]').value = editedValue(c, 'mode', c.mode || 'yolo');
+  // 执行器/引擎选择(远程执行器配置变化时重建选项;回合/排队中禁用)
+  const exSel = detail.querySelector('[name=ex]'), engSel = detail.querySelector('[name=eng]');
+  const exCfgs = ST.config.executors || [];
+  const exOptions = JSON.stringify([['local', '本机 zcode'], ...exCfgs.map(e => [e.id, `${e.id}(${e.user}@${e.host})`])]);
+  if (exSel.dataset.options !== exOptions) {
+    exSel.dataset.options = exOptions;
+    exSel.innerHTML = exCfgs.map(e => `<option value="${esc(e.id)}">${esc(e.id)}(${esc(e.user)}@${esc(e.host)})</option>`).join('')
+      + '<option value="local">本机 zcode</option>';
+  }
+  const curEx = editedValue(c, 'executor', c.executor || 'local');
+  if (document.activeElement !== exSel) exSel.value = exCfgs.some(e => e.id === curEx) || curEx === 'local' ? curEx : 'local';
+  const exCfg = exCfgs.find(e => e.id === (exSel.value || 'local'));
+  const engOptions = JSON.stringify(exCfg ? exCfg.engines : []);
+  if (engSel.dataset.options !== engOptions) {
+    engSel.dataset.options = engOptions;
+    engSel.innerHTML = exCfg ? exCfg.engines.map(x => `<option value="${esc(x)}">${esc(x)}</option>`).join('') : '';
+  }
+  engSel.hidden = !exCfg;
+  if (exCfg && document.activeElement !== engSel) engSel.value = exCfg.engines.includes(editedValue(c, 'engine', c.engine)) ? editedValue(c, 'engine', c.engine) : exCfg.engines[0];
+  const exLocked = !!(c.turnActive || c.status === 'running' || c.status === 'queued' || card._dispatching);
+  exSel.disabled = exLocked; engSel.disabled = exLocked;
+  // 远程执行徽标(非 local 时在派发行前显示执行器/引擎)
+  const disp2 = card.querySelector('.dispatchrow');
+  const wantBadge = exCfg ? `@${exCfg.id}` : '';
+  let badge = disp2.querySelector('.exbadge');
+  if (wantBadge && !badge) { badge = el('span', 'exbadge'); disp2.insertBefore(badge, disp2.firstChild); }
+  if (badge) { badge.textContent = wantBadge || ''; badge.hidden = !wantBadge; badge.title = `远程执行器 ${exCfg?.id} · 引擎 ${engSel.value || ''}`; }
   // 自定义字段
   const b = ST.boards.find(x => x.id === c.boardId);
   const xf = detail.querySelector('.xflds');
@@ -1726,6 +1758,49 @@ async function renderDispTab(body) {
   s2.querySelector('[name=md]').value = cfg.defaultMode || 'yolo';
   s2.querySelector('[name=aw]').checked = cfg.autoWriteup !== false;
 
+  /* --- 远程执行器管理(SSH + claude/codex headless) --- */
+  const s3 = el('div', 'sec');
+  s3.innerHTML = `<div class="sec-t">远程执行器 <span class="hint" style="margin-left:auto">SSH · claude / codex · 重启生效</span></div>
+    <div class="exrows"></div>
+    <div class="row3"><button class="btn ghost" name="addex">+ 添加服务器</button><span class="hint">静态题分流到 Linux 服务器并发解;部署清单见 docs/remote-executors.md</span></div>`;
+  const rows = s3.querySelector('.exrows');
+  const health = new Map((ST.executors || []).map(e => [e.id, e]));
+  const addExRow = (data = {}) => {
+    const r = el('div', 'exrow');
+    r.style.cssText = 'display:grid;grid-template-columns:70px 1fr 80px 1.4fr 110px 52px 100px 30px;gap:6px;align-items:center;margin:4px 0';
+    const mk = (name, ph, val, mono) => `<input name="${name}" placeholder="${ph}" aria-label="${ph}" ${mono ? 'class="mono"' : ''} value="${esc(val ?? '')}" style="min-width:0">`;
+    r.innerHTML = `<span class="hint" name="hth" title="连接状态"></span>`
+      + mk('id', 'id(如 srv1)', data.id)
+      + mk('user', '用户', data.user)
+      + mk('host', '主机(IP/域名)', data.host)
+      + mk('keyPath', 'SSH 私钥路径(如 data/id_ctfops)', data.keyPath, true)
+      + `<select name="engines" multiple size="2" aria-label="引擎" style="min-width:0"><option value="claude">claude</option><option value="codex">codex</option></select>`
+      + mk('maxSlots', '槽位', data.maxSlots ?? 1)
+      + mk('remoteRoot', '远程根目录', data.remoteRoot || '~/ctf')
+      + `<button class="iconbtn" name="del" title="删除该执行器" aria-label="删除执行器">🗑</button>`;
+    for (const eng of data.engines || ['claude']) for (const o of r.querySelectorAll('[name=engines] option')) if (o.value === eng) o.selected = true;
+    r.querySelector('[name=del]').onclick = () => r.remove();
+    const h = health.get(String(data.id || ''));
+    const dot = r.querySelector('[name=hth]');
+    if (h && data.id) { dot.textContent = h.ok ? '●' : '○'; dot.title = h.ok ? `连接正常 · ${h.slots} 槽` : '连接失败(探活 60s 重试)'; dot.style.color = h.ok ? 'var(--c-run, #4a7)' : 'var(--c-fail, #c55)'; }
+    else { dot.textContent = '·'; dot.title = '未连接'; }
+    rows.append(r);
+    labelFields(r);
+    return r;
+  };
+  for (const e of (cfg.executors || [])) addExRow(e);
+  s3.querySelector('[name=addex]').onclick = () => addExRow({ engines: ['claude'] });
+
+  const collectExecutors = () => [...rows.querySelectorAll('.exrow')].map(r => ({
+    id: r.querySelector('[name=id]').value.trim(),
+    user: r.querySelector('[name=user]').value.trim(),
+    host: r.querySelector('[name=host]').value.trim(),
+    keyPath: r.querySelector('[name=keyPath]').value.trim(),
+    engines: [...r.querySelectorAll('[name=engines] option')].filter(o => o.selected).map(o => o.value),
+    maxSlots: Number(r.querySelector('[name=maxSlots]').value) || 1,
+    remoteRoot: r.querySelector('[name=remoteRoot]').value.trim() || '~/ctf',
+  }));
+
   const save = el('button', 'btn acc', '保存派发设置');
   save.onclick = () => runAction(save, async () => {
     try {
@@ -1734,12 +1809,13 @@ async function renderDispTab(body) {
         maxConcurrent: Number(s2.querySelector('[name=mc]').value),
         defaultMode: s2.querySelector('[name=md]').value,
         autoWriteup: s2.querySelector('[name=aw]').checked,
+        executors: collectExecutors(),
       });
-      toast('已保存', 'ok'); fetchStateSoon();
+      toast('已保存（执行器变更需重启 console.js 生效）', 'ok'); fetchStateSoon();
     } catch (e) { toast(e.message, 'err'); }
   });
   const bt = el('div'); bt.style.display = 'flex'; bt.style.justifyContent = 'flex-end'; bt.append(save);
-  body.append(s, s2, bt);
+  body.append(s, s2, s3, bt);
 }
 
 /* ---- 系统 tab ---- */

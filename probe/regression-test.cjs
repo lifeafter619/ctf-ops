@@ -18,6 +18,14 @@ function harness(t, options = {}) {
   const output = [];     // console.log/error 输出,按调用顺序记录
   const handlers = new Map(); // 生命周期代码注册的 process 事件处理器
   const proc = Object.create(process);
+  // vm 进程环境默认剥离宿主注入的 ZCODE_* provider 变量:在 zcode 桌面端宿主里跑测试时,
+  // 环境自带 ZCODE_BUILTIN_PROVIDER_CONFIG_FILE 等会让 appServerEnv 第一道检查直接透传,
+  // provider 回退测试把透传值当成候选结果(环境 artifact,非代码行为)。先设默认值;
+  // options.process 传 env 时随下方 defineProperty 循环整体覆盖。
+  const cleanEnv = { ...process.env };
+  for (const key of Object.keys(cleanEnv))
+    if (/^ZCODE_(BUILTIN_PROVIDER_CONFIG_FILE|PERSONAL_PROVIDER_CONFIG_FILE|BASE_URL|ENDPOINT_ORIGIN|PRODUCTION_BASE_URL|TEST_BASE_URL|DATA_BASE_DIR|ENV)$/.test(key)) delete cleanEnv[key];
+  Object.defineProperty(proc, 'env', { value: cleanEnv, writable: true, enumerable: true, configurable: true });
   // options.process 通常是 {...process, env}:直接 Object.assign 会撞上 process 的只读/访问器属性
   // (TypeError: Cannot assign to read only property 'version'),用 defineProperty 建自有属性绕过继承
   for (const [key, value] of Object.entries(options.process || {})) {
@@ -43,7 +51,7 @@ function harness(t, options = {}) {
     setTimeout: (fn, ms) => { const timer = setTimeout(fn, ms); timers.add(timer); return timer; },
     clearTimeout, setInterval: (fn, ms) => { intervals.set(ms, fn); return 0; }, clearInterval,
   });
-  const app = vm.runInContext(source.slice(0, boundary) + '\n({store, zc, ZcClient, RingBuf, sessions, queue, indexer, server, INDEX_REQUIRED_COLS, T_GLOBAL, DEFAULT_TEMPLATES, renderPrompt, precheckModel, makeFlagWindow, newChallenge, mirrorMeta, dispatchChallenge, stopChallenge, feedChallenge, turnStarted, turnCompleted, appendDelta, flushAllLogs, reconcile, correctStaleRunning, sseClients, sseSend, autoWriteup, killOrphanAppServer, sidIndex, challengeBySession})', context);
+  const app = vm.runInContext(source.slice(0, boundary) + '\n({store, zc, ZcClient, RingBuf, sessions, queue, indexer, server, INDEX_REQUIRED_COLS, T_GLOBAL, DEFAULT_TEMPLATES, renderPrompt, precheckModel, makeFlagWindow, newChallenge, mirrorMeta, dispatchChallenge, stopChallenge, feedChallenge, turnStarted, turnCompleted, appendDelta, flushAllLogs, reconcile, correctStaleRunning, sseClients, sseSend, autoWriteup, killOrphanAppServer, sidIndex, challengeBySession, RemoteCliExecutor, remoteExecutors, executorIdOf, startupRemoteExecutors})', context);
   app.store.load();
   app.indexer.ok = false;
   app.zc.down = false;
@@ -277,7 +285,8 @@ test('provider fallback leaves a bundled config and ambiguous desktop endpoints 
       fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, JSON.stringify({ schemaVersion: 1, config: {} }));
     }
     app.zc.wantUp = true; app.zc._spawnProc();
-    assert.equal(options.env?.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE, process.env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE);
+    // 断言透传的是 vm 进程 env 的原值(harness 已剥离宿主注入的 ZCODE_* 变量),不再依赖宿主环境
+    assert.equal(options.env?.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE, app.process.env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE);
   }
 });
 
@@ -2564,4 +2573,281 @@ test('the ready callback starts the agent process and logs the access url', t =>
   const text = app.output.map(parts => parts.join(' ')).join('\n');
   assert.match(text, /CTF 控制台已启动/);
   assert.match(text, /\?token=/);
+});
+
+// --- 执行器抽象(M1):路由层 + 分池并发闸 + 配置面 ---
+const EXEC_CFG = { id: 'srv1', type: 'ssh', host: '192.0.2.10', user: 'ctf', keyPath: 'data/id_ctfops', engines: ['claude'], maxSlots: 1, remoteRoot: '~/ctf' };
+
+test('challenges default to the local executor', t => {
+  const app = harness(t);
+  const c = app.add('executor-default');
+  assert.equal(c.executor, 'local');
+});
+
+test('restart folds stale executor ids back to local', t => {
+  const app = harness(t);
+  const c = app.add('executor-fallback');
+  c.executor = 'ghost';
+  app.store._save('challenges.json', app.store.challenges);
+  app.store.load();
+  assert.equal(app.store.challenges.find(x => x.id === c.id)?.executor, 'local');
+});
+
+test('dispatch rejects an unconfigured executor without queueing', async t => {
+  const app = harness(t);
+  const c = app.add('executor-ghost');
+  const r = await api(app, 'POST', '/api/challenges/' + c.id + '/dispatch', { executor: 'ghost' });
+  assert.equal(r.status, 400);
+  assert.equal(c.status, 'draft');
+  assert.equal(app.queue.length, 0);
+});
+
+test('dispatch to a configured but unimplemented remote executor fails fast', async t => {
+  const app = harness(t);
+  app.store.config.executors = [{ ...EXEC_CFG }];
+  const c = app.add('executor-unimplemented');
+  const r = await api(app, 'POST', '/api/challenges/' + c.id + '/dispatch', { executor: 'srv1' });
+  assert.equal(r.status, 503);
+  assert.equal(c.executor, 'srv1'); // 选择已持久化,后续派发沿用
+  assert.equal(c.status, 'draft');
+  assert.equal(app.queue.length, 0); // 提前失败,不排队反复撞墙
+});
+
+test('executor config validation rejects unsafe or duplicate entries', async t => {
+  const app = harness(t);
+  const bad = [
+    [{ ...EXEC_CFG, id: 'local' }],
+    [{ ...EXEC_CFG, type: 'shell' }],
+    [{ ...EXEC_CFG, host: 'bad host;' }],
+    [{ ...EXEC_CFG, user: 'u;rm' }],
+    [{ ...EXEC_CFG, keyPath: '' }],
+    [{ ...EXEC_CFG, maxSlots: 9 }],
+    [{ ...EXEC_CFG, engines: ['nmap'] }],
+    [{ ...EXEC_CFG, remoteRoot: '/etc/../root' }],
+    [{ ...EXEC_CFG }, { ...EXEC_CFG, host: '192.0.2.11' }],
+  ];
+  for (const executors of bad) {
+    const r = await api(app, 'PUT', '/api/config', { executors });
+    assert.equal(r.status, 400, JSON.stringify(executors));
+  }
+  const ok = await api(app, 'PUT', '/api/config', { executors: [{ ...EXEC_CFG, engines: ['claude', 'codex'], maxSlots: 2 }] });
+  assert.equal(ok.status, 200);
+  assert.equal(app.store.config.executors.length, 1);
+  assert.deepEqual([...app.store.config.executors[0].engines], ['claude', 'codex']); // vm realm 数组需展开到宿主再比
+});
+
+test('state exposes per-executor health and slots', async t => {
+  const app = harness(t);
+  app.store.config.executors = [{ ...EXEC_CFG, maxSlots: 3 }];
+  const r = await api(app, 'GET', '/api/state');
+  assert.equal(r.status, 200);
+  const local = r.body.executors.find(e => e.id === 'local');
+  assert.equal(local.slots, app.store.config.maxConcurrent);
+  const srv = r.body.executors.find(e => e.id === 'srv1');
+  assert.equal(srv.slots, 3);
+  assert.equal(srv.ok, false); // 未实现前一律 not ok
+});
+
+test('stopping a queued card removes exactly that card from the queue', async t => {
+  const app = harness(t);
+  const holder = app.add('queue-holder');
+  holder.status = 'running'; holder.sessionId = 'sess_hold'; // 占住并发槽
+  const a = app.add('q-a'), b = app.add('q-b'), c2 = app.add('q-c');
+  for (const x of [a, b, c2]) { x.status = 'queued'; app.queue.push(x.id); }
+  const r = await api(app, 'POST', '/api/challenges/' + b.id + '/stop');
+  assert.equal(r.status, 200);
+  assert.deepEqual([...app.queue], [a.id, c2.id]); // 只移除 b,其余顺序不变(回归:旧 splice 误把题 id 当索引)
+  assert.equal(b.status, 'draft');
+});
+
+test('editing a challenge can switch executors but not mid-turn', async t => {
+  const app = harness(t);
+  app.store.config.executors = [{ ...EXEC_CFG }];
+  const c = app.add('executor-edit');
+  let r = await api(app, 'PUT', '/api/challenges/' + c.id, { executor: 'srv1' });
+  assert.equal(r.status, 200);
+  assert.equal(c.executor, 'srv1');
+  r = await api(app, 'PUT', '/api/challenges/' + c.id, { executor: 'ghost' });
+  assert.equal(r.status, 400);
+  c.status = 'running';
+  r = await api(app, 'PUT', '/api/challenges/' + c.id, { executor: 'local' });
+  assert.equal(r.status, 409);
+  assert.equal(c.executor, 'srv1');
+});
+
+test('reconcile marks remote running cards interrupted after restart', async t => {
+  const app = harness(t);
+  app.store.config.executors = [{ ...EXEC_CFG }];
+  const local = app.add('rec-local');
+  local.status = 'idle'; local.sessionId = 'sess_l';
+  const remote = app.add('rec-remote');
+  remote.status = 'running'; remote.sessionId = 'sess_r'; remote.executor = 'srv1';
+  await app.reconcile();
+  assert.equal(remote.status, 'interrupted'); // ssh 回合进程随控制台退出死亡
+  assert.equal(local.status, 'idle');         // local 走正常 subscribe 对账
+});
+
+// --- 远程执行器(M2):假 ssh/tar 桩覆盖派发→流式→收尾→续喂→停止 ---
+const tick = () => new Promise(r => setImmediate(r));
+
+function remoteHarness(t) {
+  const spawned = [];
+  const app = harness(t, {
+    spawn: (cmd, args) => {
+      const proc = childFixture();
+      proc.command = cmd; proc.args = args; proc.closed = false;
+      spawned.push(proc);
+      return proc;
+    },
+  });
+  app.store.config.executors = [{ id: 'srv1', type: 'ssh', host: '192.0.2.10', user: 'ctf', keyPath: 'k', engines: ['claude', 'codex'], maxSlots: 2, remoteRoot: '~/ctf' }];
+  const ex = new app.RemoteCliExecutor(app.store.config.executors[0]);
+  ex.down = false; // 跳过探活,测试直接置可用
+  app.remoteExecutors.set('srv1', ex);
+  app.spawned = spawned;
+  app.ex = ex;
+  const closeOpen = (code, protect) => {
+    for (const p of spawned) if (!p.closed && !protect.includes(p)) { p.closed = true; p.emit('close', code, null); }
+  };
+  // 反复推进事件循环并关闭一次性命令(mkdir/tar 推送/拉回),直到回合进程就位;protect 之外的进程全部放行
+  app.drainUntilRun = async () => {
+    for (let i = 0; i < 60; i++) {
+      await tick(); await tick();
+      const run = [...ex.runs.values()][0];
+      if (run) {
+        const open = spawned.filter(p => !p.closed && p !== run.proc);
+        if (!open.length) return run;
+      }
+      closeOpen(0, run ? [run.proc] : []);
+    }
+    throw new Error('回合进程未在预期时间内启动: spawned=' + spawned.map(p => p.args[p.args.length - 1]?.slice(0, 30)).join(' | '));
+  };
+  app.drain = async (protect = []) => {
+    for (let i = 0; i < 20; i++) {
+      await tick(); await tick();
+      if (!spawned.some(p => !p.closed && !protect.includes(p))) return;
+      closeOpen(0, protect);
+    }
+  };
+  return app;
+}
+
+async function remoteDispatch(app, title) {
+  const c = app.add(title);
+  c.executor = 'srv1';
+  const dispatching = app.dispatchChallenge(c);
+  const run = await app.drainUntilRun(); // 工作区准备(mkdir+tar 推送)全部放行,回合进程就位
+  return { c, dispatching, run };
+}
+
+test('remote dispatch streams claude events, catches the flag and pulls artifacts', async t => {
+  const app = remoteHarness(t);
+  app.store.config.autoWriteup = false; // WP 自动续喂有独立测试,这里聚焦派发链路
+  const { c, dispatching, run } = await remoteDispatch(app, 'remote-claude');
+  assert.equal(run.engine, 'claude');
+  assert.match(run.proc.args.join(' '), /'--output-format' 'stream-json'/);
+  const sid = c.sessionId;
+  assert.ok(sid.startsWith('r_'));
+  assert.equal(c.status, 'running');
+  const out = run.proc.stdout;
+  out.emit('data', JSON.stringify({ type: 'system', subtype: 'init', session_id: 'eng-sid-1' }) + '\n');
+  out.emit('data', JSON.stringify({ type: 'assistant', message: { content: [{ type: 'text', text: '静态分析完成\n' }] } }) + '\n');
+  out.emit('data', JSON.stringify({ type: 'assistant', message: { content: [{ type: 'text', text: 'FLAG: flag{remote-1}\n' }] } }) + '\n');
+  await tick();
+  assert.equal(c.flag, 'flag{remote-1}');
+  assert.equal(c.status, 'solved');
+  assert.ok(app.sessions.get(sid).rb.tail(100).includes('静态分析完成'));
+  run.proc.closed = true; run.proc.emit('close', 0, null); // 引擎正常退出 → 回合结束
+  await tick(); await tick();
+  assert.equal(app.ex.runs.has(c.id), false); // 旧回合已注销(autoWriteup 已关,无 WP 跟进回合)
+  assert.equal(app.sessions.get(sid).remoteSid, 'eng-sid-1');
+  assert.equal(c.status, 'solved'); // turnCompleted 保持 solved
+  await app.drain(); // 产物拉回(ssh tar + 本地 tar)
+  await dispatching;
+  assert.ok((c.timeline || []).some(e => e.event === 'artifacts-pulled'), JSON.stringify(c.timeline.slice(-4)));
+});
+
+test('remote feed resumes the engine session in a new process', async t => {
+  const app = remoteHarness(t);
+  const { c, dispatching, run } = await remoteDispatch(app, 'remote-resume');
+  run.proc.stdout.emit('data', JSON.stringify({ type: 'system', subtype: 'init', session_id: 'eng-sid-2' }) + '\n');
+  await tick();
+  run.proc.closed = true; run.proc.emit('close', 0, null); // 首回合结束 → idle
+  await tick(); await tick();
+  assert.equal(c.status, 'idle');
+  await app.drain(); await dispatching;
+  await app.feedChallenge(c, '靶机已上线: http://10.0.0.9/');
+  const run2 = app.ex.runs.get(c.id);
+  assert.ok(run2, '续喂应启动新回合进程');
+  assert.match(run2.proc.args.join(' '), /'--resume' 'eng-sid-2'/);
+  assert.equal(c.status, 'running');
+  run2.proc.closed = true; run2.proc.emit('close', 0, null);
+  await tick();
+  assert.equal(c.status, 'idle');
+});
+
+test('remote stop kills the ssh process and frees the slot immediately', async t => {
+  const app = remoteHarness(t);
+  const { c, dispatching, run } = await remoteDispatch(app, 'remote-stop');
+  assert.equal(c.status, 'running');
+  await app.stopChallenge(c);
+  assert.equal(c.status, 'failed');
+  assert.ok(run.proc.killed);
+  assert.ok(!app.sessions.get(c.sessionId).turnOpen);
+  run.proc.closed = true; run.proc.emit('close', 1, null); // 晚到的 close 不重复收尾
+  await tick(); await tick();
+  assert.equal(c.status, 'failed');
+  await dispatching;
+});
+
+test('remote dispatch rolls back to draft when workspace preparation fails', async t => {
+  const app = remoteHarness(t);
+  const c = app.add('remote-prep-fail');
+  c.executor = 'srv1';
+  const dispatching = app.dispatchChallenge(c);
+  await tick(); await tick();
+  for (const p of app.spawned) if (!p.closed) { p.closed = true; p.emit('close', 255, null); } // mkdir/推送失败
+  await dispatching.then(() => { throw new Error('should reject'); }, e => {
+    assert.ok(/ssh 退出码 255|推送附件失败/.test(e.message), e.message);
+  });
+  assert.equal(c.status, 'draft');
+  assert.equal(app.queue.length, 0);
+});
+
+test('remote dispatch rejects unsafe directory or attachment names', async t => {
+  const app = remoteHarness(t);
+  const a = app.add("quote'in-name");
+  a.dir = "quote'in"; a.executor = 'srv1';
+  await assert.rejects(() => app.dispatchChallenge(a), /不允许的字符/);
+  const b = app.add('remote-bad-attachment');
+  b.executor = 'srv1';
+  b.attachments.push({ origName: 'x', diskPath: 'tasks/' + b.dir + "/we;ird.bin", size: 1 });
+  await assert.rejects(() => app.dispatchChallenge(b), /不允许的字符/);
+});
+
+test('remote engine selection reaches the command line', async t => {
+  const app = remoteHarness(t);
+  const c = app.add('remote-codex-pick');
+  c.executor = 'srv1'; c.engine = 'codex';
+  const dispatching = app.dispatchChallenge(c);
+  const run = await app.drainUntilRun();
+  assert.equal(run.engine, 'codex');
+  assert.match(run.proc.args.join(' '), /codex 'exec' '--json'/);
+  run.proc.closed = true; run.proc.emit('close', 0, null);
+  await tick(); await tick(); await app.drain();
+  await dispatching;
+});
+
+test('a down remote executor parks its queued items without blocking local', async t => {
+  const app = remoteHarness(t);
+  app.ex.down = true; // 探活失败
+  const remote = app.add('remote-parked');
+  remote.executor = 'srv1'; remote.status = 'queued';
+  app.queue.push(remote.id);
+  const local = app.add('local-unblocked'); // draft,直接派发
+  const r = await app.dispatchChallenge(local);
+  assert.equal(r.ok, true);
+  assert.equal(local.status, 'running');
+  assert.deepEqual([...app.queue], [remote.id]); // 远程项仍留在队列
+  await tick(); await tick();
 });

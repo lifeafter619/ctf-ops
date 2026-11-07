@@ -6,3 +6,4 @@ probe/capture-*.jsonl
 output/
 .playwright-mcp/
 .zcode-share/
+.zcode/
