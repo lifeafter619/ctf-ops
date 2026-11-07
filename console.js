@@ -153,6 +153,23 @@ const store = {
     // `_` 前缀是运行时内部字段(如 _reconciledAt):跨重启残留会让 correctStaleRunning
     // 在 reconcile 完成前按上次运行的时间戳误判卡片停滞(重启后必须重新对账计时)
     for (const c of this.challenges) for (const k of Object.keys(c)) if (k.startsWith('_')) delete c[k];
+    const legacy = this.challenges.filter(c => !c.workspace && c.sessionId && (!c.executor || c.executor === 'local'));
+    if (legacy.length) {
+      let db;
+      try {
+        db = new DatabaseSync(INDEX_DB, { readOnly: true });
+        const lookup = db.prepare("SELECT workspace_path FROM tasks WHERE task_id=? AND host_id='local'");
+        for (const c of legacy) {
+          const workspace = lookup.get(c.sessionId)?.workspace_path;
+          if (workspace && path.isAbsolute(workspace)) c.workspace = workspace;
+        }
+      } catch (e) { console.error('[idx] 无法恢复旧题工作区，保留原题目录所属项目:', e.message); }
+      finally { db?.close(); }
+    }
+    for (const c of this.challenges) {
+      c.tasksRoot ||= TASKS_DIR;
+      c.workspace ||= path.dirname(c.tasksRoot);
+    }
     // 老数据回填执行器归属:未标或指向已删除执行器配置的统一回落 local(派发时会再校验)
     for (const c of this.challenges) if (c.executor !== 'local' && !this.config.executors.some(e => e.id === c.executor)) {
       if (c.executor) {
@@ -212,14 +229,15 @@ function sanitizeFileName(n) {
   s = s.replace(/^[. ]+|[. ]+$/g, '').slice(0, 120).replace(/[. ]+$/g, '').toWellFormed();
   return s || 'file';
 }
-const challengeDir = c => path.join(TASKS_DIR, c.dir);
+const taskRoot = c => c.tasksRoot || TASKS_DIR;
+const challengeDir = c => path.join(taskRoot(c), c.dir);
 const sessionLogPath = c => path.join(challengeDir(c), 'session.log');
 
 function checkedTaskDir(c, create = false) {
   const original = path.resolve(challengeDir(c));
-  if (path.dirname(original) !== path.resolve(TASKS_DIR)) throw httpError(403, '题目目录非法');
+  if (path.dirname(original) !== path.resolve(taskRoot(c))) throw httpError(403, '题目目录非法');
   if (create) fs.mkdirSync(original, { recursive: true });
-  const dir = fs.realpathSync(original), relative = path.relative(fs.realpathSync(TASKS_DIR), dir);
+  const dir = fs.realpathSync(original), relative = path.relative(fs.realpathSync(taskRoot(c)), dir);
   if (!relative || relative === '..' || relative.startsWith('..' + path.sep) || path.isAbsolute(relative))
     throw httpError(403, '题目目录不在 tasks 内');
   // 同层 junction(tasks/A 指向 tasks/B)realpath 仍落在 tasks/ 内,必须比对目录名才能拦住跨题重定向
@@ -501,10 +519,10 @@ const REMOTE_AGENTS_MD = `# CTF 远程解题 Agent 规则(本文件即全部规�
 
 // 远程 shell 命令里的名字必须过白名单:题目录名虽经 sanitizeTitle,仍允许单引号等
 // shell 元字符,直接拼远程命令 = 注入。不合法的名字拒绝派发(提示改题名)。
-const REMOTE_SAFE_NAME = /^[A-Za-z0-9_\-. ]{1,80}$/;
+const REMOTE_SAFE_NAME = /^[\p{L}\p{N}_\-. ]{1,120}$/u;
 function remoteSafeName(name) {
   const s = String(name || '').trim();
-  if (!REMOTE_SAFE_NAME.test(s) || s.includes('..')) throw httpError(400, `「${name}」含远程执行器不允许的字符(允许:字母数字 _-. 空格)，请改名后派发`);
+  if (!REMOTE_SAFE_NAME.test(s) || s.includes('..')) throw httpError(400, `「${name}」含远程执行器不允许的字符(允许:中英文、数字 _-. 空格)，请改名后派发`);
   return s;
 }
 const shellQuote = value => "'" + String(value).replace(/'/g, "'\\''") + "'";
@@ -537,7 +555,7 @@ class RemoteCliExecutor {
       '-o', 'StrictHostKeyChecking=accept-new',
       ...extra, `${this.cfg.user}@${this.cfg.host}`, env + '\n' + remoteCmd];
   }
-  remoteDir(c) { return `${this.cfg.remoteRoot}/${remoteSafeName(c.dir)}`; }
+  remoteDir(c) { return `${this.cfg.remoteRoot}/${this.engineOf(c) === 'zcode' ? 'tasks/' : ''}${remoteSafeName(c.dir)}`; }
   remoteShellDir(c) {
     const dir = this.remoteDir(c);
     return dir.startsWith('~/') ? `"$HOME"/'${dir.slice(2)}'` : `'${dir}'`;
@@ -626,8 +644,8 @@ class RemoteCliExecutor {
   async prepareWorkspace(c) {
     const dir = this.remoteShellDir(c);
     const localDir = checkedTaskDir(c);
-    if (c.attachments.some(a => path.basename(a.diskPath).toLowerCase() === 'agents.md'))
-      throw httpError(400, 'AGENTS.md 为远程规则保留名称，请将附件改名后派发');
+    if (c.attachments.some(a => ['agents.md', '.ctf-ops-owner'].includes(path.basename(a.diskPath).toLowerCase())))
+      throw httpError(400, 'AGENTS.md / .ctf-ops-owner 为远程规则保留名称，请将附件改名后派发');
     for (const a of c.attachments) {
       remoteSafeName(path.basename(a.diskPath));
       checkedTaskFile(c, path.resolve(ROOT, a.diskPath));
@@ -635,7 +653,10 @@ class RemoteCliExecutor {
     const agentsPath = checkedTaskWrite(c, 'AGENTS.md');
     fs.writeFileSync(agentsPath, REMOTE_AGENTS_MD); // 本地副本留档(每次刷新,远程版本一致)
     const files = ['AGENTS.md', ...c.attachments.map(a => path.basename(a.diskPath))];
-    await this.exec(`mkdir -p -- ${dir}`, 20000);
+    if (this.engineOf(c) === 'zcode') {
+      const bridge = fs.readFileSync(path.join(__dirname, 'remote', 'zcode.py'), 'utf8');
+      await this.exec(`python3 -c ${shellQuote(bridge)} --prepare ${shellQuote(this.cfg.remoteRoot)} ${shellQuote(c.dir)} ${shellQuote(c.id)}`, 20000);
+    } else await this.exec(`mkdir -p -- ${dir}`, 20000);
     // tar 管道:本地 tar -cf - files → ssh "tar -xf -";一次连接推全部附件
     await this.transfer('tar', ['-C', localDir, '-cf', '-', '--', ...files],
       'ssh', this.sshArgs(`tar -C ${dir} -xf -`));
@@ -658,7 +679,7 @@ class RemoteCliExecutor {
         throw httpError(403, '产物目录内部不能包含链接或特殊文件');
       if (entry.isDirectory()) for (const name of fs.readdirSync(disk)) pending.push(path.join(disk, name));
     }
-    const excludes = ['AGENTS.md', 'notes.md', ...c.attachments.map(a => remoteSafeName(path.basename(a.diskPath)))]
+    const excludes = ['AGENTS.md', 'notes.md', '.ctf-ops-owner', ...c.attachments.map(a => remoteSafeName(path.basename(a.diskPath)))]
       .map(f => `--exclude='./${f}'`).join(' ');
     // ssh tar -cf - | 本地 tar -xf -:拉回流必须双进程管道(exec 只看退出码拿不到 stdout)
     await this.transfer('ssh', this.sshArgs(`tar -C ${dir} ${excludes} -cf - .`),
@@ -674,8 +695,11 @@ class RemoteCliExecutor {
         ...(resumeSid ? ['--resume', resumeSid] : [])],
       codex: ['exec', '--json', '--skip-git-repo-check', '--sandbox', 'workspace-write', ...(resumeSid ? ['resume', resumeSid] : []), '-'],
     };
+    const command = engine === 'zcode' ? ['python3', '-u', '-c', fs.readFileSync(path.join(__dirname, 'remote', 'zcode.py'), 'utf8'),
+      JSON.stringify({ root: this.cfg.remoteRoot, title: c.title, model: c.model || store.config.defaultModel, mode: c.mode || 'yolo', resume: resumeSid || null, solved: !!c.flag })]
+      : [engine, ...argsByEngine[engine]];
     const runner = fs.readFileSync(path.join(__dirname, 'remote', 'run.py'), 'utf8');
-    const remoteCmd = `cd ${dir} && exec python3 -u -c ${shellQuote(runner)} ${engine} ${argsByEngine[engine].map(shellQuote).join(' ')}`;
+    const remoteCmd = `cd ${dir} && exec python3 -u -c ${shellQuote(runner)} ${command[0]} ${command.slice(1).map(shellQuote).join(' ')}`;
     const proc = this.spawn('ssh', this.sshArgs(remoteCmd));
     await new Promise((resolve, reject) => {
       const fail = e => { try { proc.kill(); } catch {} reject(e); };
@@ -768,14 +792,22 @@ const indexer = {
     this._backup();
     this._lastBackupAt = now();
   },
-  _envCache: null, // env 行在 workspace 固定时不变(重启才生效),缓存免每题派发重复开库查询
   _envRow(workspaceKey) {
-    if (this._envCache && this._envCache.key === workspaceKey) return this._envCache.row;
     const db = new DatabaseSync(INDEX_DB, { readOnly: true });
     try {
+      // Empty projects have no native task row; the project registry is authoritative.
+      if (db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='project_roots'").get()) {
+        const normalize = value => process.platform === 'win32' ? path.resolve(value).toLowerCase() : path.resolve(value);
+        const projects = db.prepare(`SELECT p.project_id, p.host_id, r.root_path FROM projects p
+          JOIN project_roots r ON r.project_id=p.project_id
+          WHERE p.host_id='local' AND p.deleted=0`).all()
+          .filter(row => typeof row.root_path === 'string' && normalize(row.root_path) === normalize(workspaceKey));
+        if (new Set(projects.map(row => row.project_id)).size > 1) throw new Error('同一路径对应多个 zcode 项目，停止写入索引');
+        const project = projects[0];
+        if (project) return { ...project, workspace_key: project.root_path, workspace_path: project.root_path };
+      }
       const row = db.prepare(`SELECT workspace_key, workspace_path, project_id, host_id, root_path FROM tasks
         WHERE workspace_key = ? AND project_id IS NOT NULL AND substr(task_id,1,8)='session_' LIMIT 1`).get(workspaceKey) || null;
-      if (row) this._envCache = { key: workspaceKey, row };
       return row;
     } finally { db.close(); }
   },
@@ -791,7 +823,7 @@ const indexer = {
   },
   insertTask(c, sessionId, traceId, modelLabel) {
     if (!sessionId || !sessionId.startsWith('sess_')) return;
-    const wsKey = store.config.workspace;
+    const wsKey = c.workspace || store.config.workspace;
     this._retry(() => {
       if (challengeById(c.id) !== c || c.sessionId !== sessionId || !this._validateOnce()) return;
       const env = this._envRow(wsKey) || { workspace_key: wsKey, workspace_path: wsKey, project_id: null, host_id: 'local', root_path: wsKey };
@@ -1274,12 +1306,13 @@ function validateExecutors(list) {
     if (keyPath.length > 300) throw httpError(400, `执行器 ${id}: keyPath 过长`);
     const port = Number(e.port ?? 22);
     if (!Number.isInteger(port) || port < 1 || port > 65535) throw httpError(400, `执行器 ${id}: port 非法(1-65535)`);
-    const engines = [...new Set(Array.isArray(e.engines) ? e.engines.map(String) : ['claude'])].filter(x => x === 'claude' || x === 'codex');
-    if (!engines.length) throw httpError(400, `执行器 ${id}: engines 仅支持 claude/codex`);
+    const engines = [...new Set(Array.isArray(e.engines) ? e.engines.map(String) : ['claude'])].filter(x => ['claude', 'codex', 'zcode'].includes(x));
+    if (!engines.length) throw httpError(400, `执行器 ${id}: engines 仅支持 claude/codex/zcode`);
     const maxSlots = Number(e.maxSlots);
     if (!Number.isInteger(maxSlots) || maxSlots < 1 || maxSlots > 8) throw httpError(400, `执行器 ${id}: maxSlots 非法(1-8)`);
     const remoteRoot = String(e.remoteRoot || '~/ctf').trim() || '~/ctf';
     if (!/^~?[A-Za-z0-9._/-]{0,120}$/.test(remoteRoot) || remoteRoot.includes('..')) throw httpError(400, `执行器 ${id}: remoteRoot 非法`);
+    if (engines.includes('zcode') && !remoteRoot.startsWith('/')) throw httpError(400, `执行器 ${id}: zcode 项目需远程绝对目录`);
     out.push({ id, type: 'ssh', host, port, user, keyPath, engines, maxSlots, remoteRoot });
   }
   return out;
@@ -1318,7 +1351,7 @@ const precheckCache = { key: '', at: 0, epoch: 0, pending: new Map() };
 async function precheckModel(c) {
   if (executorIdOf(c) !== 'local') return { ok: true }; // provider 预检是 zcode app-server 专属;远程引擎用 ssh 探活
   const m = c.model || store.config.defaultModel;
-  const workspace = store.config.workspace;
+  const workspace = c.workspace || store.config.workspace;
   const key = JSON.stringify([workspace, m.providerId, m.modelId]);
   if (precheckCache.key === key && now() - precheckCache.at < 60000) return { ok: true, cached: true };
   if (precheckCache.pending.has(key)) return precheckCache.pending.get(key);
@@ -1367,7 +1400,7 @@ function renderPrompt(c, rctx) {
     '根规则': rctx ? rctx.ruleFile : path.join(ROOT, 'AGENTS.md'),
     '附件清单': rctx ? rctx.attachments : (c.attachments && c.attachments.length)
       ? c.attachments.map(a => '- ' + path.join(challengeDir(c), path.basename(a.diskPath))).join('\n') : '（本题无附件）',
-    '模式': c.mode || 'yolo', '工作区': rctx ? rctx.root : store.config.workspace,
+    '模式': c.mode || 'yolo', '工作区': rctx ? rctx.root : c.workspace || store.config.workspace,
   };
   const render = s => String(s || '').replace(/\{\{([^}]+)\}\}/g, (_, k) => {
     const key = String(k).trim();
@@ -1390,7 +1423,7 @@ async function startSession(c) {
   let sid;
   try {
     checkedTaskDir(c, true);
-    const WS = store.config.workspace;
+    const WS = c.workspace || store.config.workspace;
     const r = await zc.req('session/create', { workspace: { workspacePath: WS, workspaceKey: WS } }, 30000);
     if (r.error) throw new Error('session/create: ' + (r.error.message || r.error.code));
     sid = r.result && r.result.session && r.result.session.sessionId;
@@ -1505,6 +1538,9 @@ function parseCliStreamLine(run, c, line) {
     if (j.type === 'item.completed' && j.item && j.item.type === 'agent_message' && typeof j.item.text === 'string' && j.item.text)
       appendDelta(c, j.item.text + '\n');
     if (typeof j.session_id === 'string') run.remoteSid = j.session_id;
+  } else if (run.engine === 'zcode') {
+    if (j.type === 'session' && typeof j.session_id === 'string' && /^sess_[A-Za-z0-9_-]+$/.test(j.session_id)) run.remoteSid = j.session_id;
+    if (j.type === 'text' && typeof j.text === 'string') appendDelta(c, j.text);
   }
   if (run.remoteSid && c.remoteSession?.id !== run.remoteSid) {
     c.remoteSession.id = run.remoteSid;
@@ -1594,7 +1630,7 @@ async function startRemoteSession(c, ex) {
     const sid = 'r_' + rid(12);
     const prompt = renderPrompt(c, remotePromptCtx(ex, c)) + REMOTE_PROMPT_APPENDIX;
     c.sessionId = sid; c.flag = null; c.wpFed = false; c.engine = engine;
-    c.remoteSession = { id: null, executor: ex.id, engine, dir: c.dir };
+    c.remoteSession = { id: null, executor: ex.id, engine, dir: c.dir, root: ex.cfg.remoteRoot };
     const s = trackSession(sid, c);
     s.remoteSid = null; s.executorId = ex.id;
     s.turnGeneration = (s.turnGeneration || 0) + 1;
@@ -1637,14 +1673,15 @@ async function startRemoteSession(c, ex) {
 async function feedRemote(c, ex, text) {
   ex.checkEngine(c);
   const saved = c.remoteSession;
-  if (saved && (saved.executor !== ex.id || saved.engine !== ex.engineOf(c) || saved.dir !== c.dir))
+  if (saved && (saved.executor !== ex.id || saved.engine !== ex.engineOf(c) || saved.dir !== c.dir || (saved.root && saved.root !== ex.cfg.remoteRoot)))
     throw httpError(409, '执行器、引擎或题目录已变化，请重新派发');
   let s = sessions.get(c.sessionId) || trackSession(c.sessionId, c);
   const sid = c.sessionId, generation = (s.turnGeneration || 0) + 1;
   s.turnGeneration = generation;
   const sameTurn = () => challengeById(c.id) === c && c.sessionId === sid && sessions.get(sid) === s && s.turnGeneration === generation && s.turnOpen;
   const previousStatus = c.status;
-  if (!s.remoteSid || !/^[A-Za-z0-9][A-Za-z0-9-]{0,63}$/.test(s.remoteSid))
+  const validSid = ex.engineOf(c) === 'zcode' ? /^sess_[A-Za-z0-9_-]{1,100}$/ : /^[A-Za-z0-9][A-Za-z0-9-]{0,63}$/;
+  if (!s.remoteSid || !validSid.test(s.remoteSid))
     throw { status: 409, message: '远程会话缺少可恢复的引擎会话 id，请重新派发' };
   s.turnOpen = true;
   starting.add(c.id);
@@ -1980,6 +2017,7 @@ function newChallenge(boardId, title) {
   const dirBase = sanitizeTitle(title);
   return {
     id: 'c_' + rid(6), boardId, title: String(title).trim(), dir: dirBase,
+    workspace: store.config.workspace, tasksRoot: path.join(store.config.workspace, 'tasks'),
     desc: '', url: '', attachments: [], mode: store.config.defaultMode || 'yolo',
     model: null, extra: {}, variantId: null, status: 'draft', executor: 'local',
     sessionId: null, flag: null, createdAt: now(), dispatchedAt: 0, engine: null,
@@ -2030,7 +2068,9 @@ route('GET', /^\/api\/state$/, async (req, res) => {
   const queuePositions = new Map(queue.map((id, i) => [id, i + 1]));
   const challenges = store.challenges.map(c => {
     // timeline 只发 UI 实际消费的尾 8 条(console.html 的变更签名也按尾 8 条算),整场大题能省上千条 JSON 序列化
-    const o = { ...c, _reconciledAt: undefined, turnActive: turnActive(c), timeline: (c.timeline || []).slice(-8) };
+    const remote = remoteExecutors.get(executorIdOf(c));
+    const o = { ...c, projectPath: remote ? path.posix.join(remote.cfg.remoteRoot, remote.engineOf(c) === 'zcode' ? 'tasks' : '', c.dir) : challengeDir(c),
+      _reconciledAt: undefined, turnActive: turnActive(c), timeline: (c.timeline || []).slice(-8) };
     const s = c.sessionId && sessions.get(c.sessionId);
     if (s?.logError) {
       try { const recovered = diskLogTail(c); if (!s.rb.tail(1)) s.rb.push(recovered); s.logError = null; }
@@ -2085,11 +2125,14 @@ route('POST', /^\/api\/challenges$/, async (req, res) => {
   const title = String(body.title || '').trim();
   if (!title) throw httpError(400, '题名必填');
   const dir = sanitizeTitle(title);
-  const dirPath = path.join(TASKS_DIR, dir);
+  const c = newChallenge(board.id, title);
+  const selection = validateExecutorSelection(c, body);
+  const dirPath = challengeDir(c);
+  if (store.challenges.some(x => x.dir.toLowerCase() === dir.toLowerCase())) throw httpError(409, '题目录名已被其他题目使用，请换一个题名');
   if (fs.existsSync(dirPath)) throw httpError(409, store.challenges.some(x => x.dir === dir)
     ? `目录 tasks/${dir}/ 已存在（重名题目？）`
     : `目录 tasks/${dir}/ 已存在但没有对应卡片（删除题目时保留了现场），删除该目录后重试或换个题名`);
-  const c = newChallenge(board.id, title);
+  applyExecutorSelection(c, selection);
   c.dir = dir;
   c.desc = String(body.desc || '');
   c.url = String(body.url || '');
@@ -2122,13 +2165,14 @@ route('PUT', /^\/api\/challenges\/(c_[0-9a-f]+)$/, async (req, res, m) => {
     const newDir = sanitizeTitle(title);
     if (newDir !== c.dir && !(process.platform === 'win32' && newDir.toLowerCase() === c.dir.toLowerCase())) {
       if (turnActive(c) || uploads.has(c.id) || artifactPulls.has(c.id)) throw httpError(409, '回合、上传或产物回收进行中，请结束后改名');
-      const newPath = path.join(TASKS_DIR, newDir);
+      const newPath = path.join(taskRoot(c), newDir);
+      if (store.challenges.some(x => x !== c && x.dir.toLowerCase() === newDir.toLowerCase())) throw httpError(409, '题目录名已被其他题目使用，请换一个题名');
       if (fs.existsSync(newPath)) throw httpError(409, `目录 tasks/${newDir}/ 已存在`);
       const exists = fs.existsSync(challengeDir(c));
       if (exists) checkedTaskDir(c);
       try { if (exists) fs.renameSync(challengeDir(c), newPath); else fs.mkdirSync(newPath, { recursive: true }); }
       catch (e) { throw httpError(500, '目录改名失败: ' + e.message); }
-      for (const a of c.attachments) a.diskPath = `tasks/${newDir}/${path.basename(a.diskPath)}`;
+      for (const a of c.attachments) a.diskPath = path.relative(ROOT, path.join(newPath, path.basename(a.diskPath)));
       c.dir = newDir;
     }
     c.title = title;
@@ -2202,7 +2246,7 @@ route('PUT', /^\/api\/challenges\/(c_[0-9a-f]+)\/attachments$/, async (req, res,
   }
   if (!rawName) throw httpError(400, '文件名必填');
   const name = sanitizeFileName(rawName);
-  if (/^(meta\.json|session\.log)$/i.test(name) || /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(name))
+  if (/^(meta\.json|session\.log|\.ctf-ops-owner)$/i.test(name) || /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(name))
     throw httpError(400, '文件名为系统保留名称，请改名后上传');
   const dir = checkedTaskDir(c, true);
   const disk = checkedTaskWrite(c, name);
@@ -2236,7 +2280,7 @@ route('PUT', /^\/api\/challenges\/(c_[0-9a-f]+)\/attachments$/, async (req, res,
   const existing = c.attachments.find(a => a.origName.toLowerCase() === name.toLowerCase());
   let size = 0; try { size = fs.statSync(disk).size; } catch {}
   if (existing) { existing.size = size; }
-  else c.attachments.push({ origName: name, diskPath: `tasks/${c.dir}/${name}`, size });
+  else c.attachments.push({ origName: name, diskPath: path.relative(ROOT, disk), size });
   mirrorMeta(c); saveChallenges();
   sseSend({ type: 'refresh' });
   json(res, 200, { ok: true, attachments: c.attachments });
@@ -2371,6 +2415,8 @@ route('PUT', /^\/api\/config$/, async (req, res) => {
     if (typeof body[key] !== 'string' || !body[key].trim()) throw httpError(400, `${key} 不能为空`);
     cfg[key] = body[key].trim();
   }
+  if (body.workspace !== undefined && (!path.isAbsolute(cfg.workspace) || !fs.statSync(cfg.workspace, { throwIfNoEntry: false })?.isDirectory()))
+    throw httpError(400, 'workspace 必须是已存在的本地绝对目录');
   if (body.maxConcurrent !== undefined) { const n = Number(body.maxConcurrent); if (!Number.isInteger(n) || n < 1 || n > 16) throw httpError(400, 'maxConcurrent 非法'); cfg.maxConcurrent = n; }
   if (body.flagRegex !== undefined) { try { new RegExp(body.flagRegex); } catch (e) { throw httpError(400, '正则非法: ' + e.message); } cfg.flagRegex = String(body.flagRegex); }
   if (body.ringBufferKB !== undefined) { const n = Number(body.ringBufferKB); if (!Number.isInteger(n) || n < 16 || n > 4096) throw httpError(400, 'ringBufferKB 非法'); cfg.ringBufferKB = n; }

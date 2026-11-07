@@ -673,6 +673,8 @@ test('concurrent model prechecks share a request and respect workspace changes',
   assert.equal(requests, 1);
   app.store.config.workspace = path.join(app.root, 'another-workspace');
   await app.precheckModel(c);
+  assert.equal(requests, 1, 'existing challenge keeps its original workspace');
+  await app.precheckModel(app.newChallenge('web', 'new-workspace'));
   assert.equal(requests, 2);
 });
 
@@ -1608,6 +1610,106 @@ test('index insertion never borrows another workspace identity', t => {
     assert.equal(JSON.parse(row.meta_json).workspacePath, app.root);
     assert.equal(db.prepare('SELECT workspace_key FROM tasks WHERE task_id=?').get('session_other').workspace_key, other);
   } finally { db.close(); }
+});
+
+test('project workspace owns new challenge files and remains pinned across settings changes', async t => {
+  const app = harness(t), workspace = path.join(app.root, 'local-ctf');
+  fs.mkdirSync(workspace);
+  assert.equal((await api(app, 'PUT', '/api/config', { workspace })).status, 200);
+  const created = await api(app, 'POST', '/api/challenges', { boardId: 'web', title: 'project-task', executor: 'local' });
+  assert.equal(created.status, 200);
+  const c = app.store.challenges.find(c => c.id === created.body.challenge.id);
+  const dir = path.join(workspace, 'tasks', c.dir);
+  assert.ok(fs.existsSync(path.join(dir, 'meta.json')));
+  assert.equal((await api(app, 'PUT', `/api/challenges/${c.id}/attachments?name=source.txt`, 'evidence')).status, 200);
+  assert.equal(fs.readFileSync(path.join(dir, 'source.txt'), 'utf8'), 'evidence');
+  assert.equal((await api(app, 'GET', `/api/challenges/${c.id}/attachments/0`)).body, 'evidence');
+  app.store.config.workspace = app.root;
+  assert.equal((await api(app, 'PUT', `/api/challenges/${c.id}`, { title: 'renamed-project-task' })).status, 200);
+  assert.equal(fs.readFileSync(path.join(workspace, 'tasks', c.dir, 'source.txt'), 'utf8'), 'evidence');
+  const requests = [], original = app.zc.req;
+  app.zc.req = async (method, params) => { requests.push({ method, params }); return original(method, params); };
+  await app.dispatchChallenge(c, true);
+  assert.equal(requests.find(x => x.method === 'session/create').params.workspace.workspacePath, workspace);
+  assert.ok(requests.find(x => x.method === 'session/send').params.content.includes(path.join(workspace, 'tasks', c.dir)));
+  app.turnCompleted(c);
+  assert.equal((await api(app, 'DELETE', `/api/challenges/${c.id}?purgeDir=1`)).status, 200);
+  assert.equal(fs.existsSync(path.join(workspace, 'tasks', c.dir)), false);
+});
+
+test('empty local project resolves its identity without a native task row', t => {
+  const app = harness(t), db = indexFixture(app), c = app.add('empty-project');
+  try {
+    db.exec('CREATE TABLE projects (project_id TEXT, host_id TEXT, deleted INTEGER); CREATE TABLE project_roots (project_id TEXT, root_path TEXT)');
+    db.prepare('INSERT INTO projects VALUES (?,?,0)').run('empty-local', 'local');
+    db.prepare('INSERT INTO project_roots VALUES (?,?)').run('empty-local', app.root);
+    db.prepare('INSERT INTO tasks (task_id,title) VALUES (?,?)').run('session_native', 'untouched');
+    c.sessionId = 'sess_empty_project'; c.status = 'running';
+    app.indexer.insertTask(c, c.sessionId, '', 'fixture/model');
+    const row = db.prepare('SELECT project_id,host_id,root_path FROM tasks WHERE task_id=?').get(c.sessionId);
+    assert.equal(row.project_id, 'empty-local');
+    assert.equal(row.host_id, 'local');
+    assert.equal(row.root_path, app.root);
+    assert.equal(db.prepare('SELECT title FROM tasks WHERE task_id=?').get('session_native').title, 'untouched');
+    assert.equal(db.prepare('SELECT count(*) AS n FROM projects').get().n, 1);
+  } finally { db.close(); }
+});
+
+test('legacy challenges retain their original workspace after changing the default project', t => {
+  const app = harness(t), db = indexFixture(app);
+  try {
+    const savedRoot = path.join(app.root, 'previous-project');
+    db.prepare('INSERT INTO tasks (task_id,workspace_path,host_id) VALUES (?,?,?)').run('sess_legacy', savedRoot, 'local');
+    app.store.config.workspace = path.join(app.root, 'local-ctf');
+    app.store._save('config.json', app.store.config);
+    app.store._save('challenges.json', [
+      { id: 'c_a', dir: 'legacy', executor: 'local', sessionId: 'sess_legacy' },
+      { id: 'c_b', dir: 'draft', executor: 'local' },
+    ]);
+    app.store.load();
+    assert.equal(app.store.challenges[0].workspace, savedRoot);
+    assert.equal(app.store.challenges[1].workspace, app.root);
+    assert.ok(app.store.challenges.every(c => c.tasksRoot === path.join(app.root, 'tasks')));
+    assert.equal(db.prepare('SELECT workspace_path FROM tasks').get().workspace_path, savedRoot);
+  } finally { db.close(); }
+});
+
+test('local project lookup normalizes directory spellings and rejects ambiguous identities', t => {
+  const app = harness(t), db = indexFixture(app);
+  try {
+    db.exec('CREATE TABLE projects (project_id TEXT, host_id TEXT, deleted INTEGER); CREATE TABLE project_roots (project_id TEXT, root_path TEXT)');
+    db.prepare('INSERT INTO projects VALUES (?,?,0)').run('first', 'local');
+    db.prepare('INSERT INTO project_roots VALUES (?,?)').run('first', app.root);
+    const alternate = app.root.replaceAll('\\', '/') + '/';
+    assert.equal(app.indexer._envRow(alternate)?.project_id, 'first');
+    db.prepare('INSERT INTO projects VALUES (?,?,0)').run('second', 'local');
+    db.prepare('INSERT INTO project_roots VALUES (?,?)').run('second', alternate);
+    assert.throws(() => app.indexer._envRow(app.root), /项目|ambiguous/i);
+  } finally { db.close(); }
+});
+
+test('challenge creation preserves the selected zcode project and rejects invalid selections', async t => {
+  const app = harness(t);
+  const config = { id: 'remote-ctf', type: 'ssh', host: '192.0.2.10', user: 'ctf', engines: ['zcode'], maxSlots: 1, remoteRoot: '/opt/remote-ctf' };
+  assert.equal((await api(app, 'PUT', '/api/config', { executors: [config] })).status, 200);
+  const result = await api(app, 'POST', '/api/challenges', { boardId: 'web', title: 'remote-choice', executor: 'remote-ctf' });
+  assert.equal(result.status, 200);
+  assert.equal(result.body.challenge.executor, 'remote-ctf');
+  assert.equal((await api(app, 'POST', '/api/challenges', { boardId: 'web', title: 'bad-choice', executor: 'absent' })).status, 400);
+  assert.equal(fs.existsSync(path.join(app.root, 'tasks', 'bad-choice')), false);
+});
+
+test('remote draft paths cannot break dashboard display and names stay unique across workspaces', async t => {
+  const app = remoteHarness(t);
+  const first = await api(app, 'POST', '/api/challenges', { boardId: 'web', title: 'challenge@2026', executor: 'srv1' });
+  assert.equal(first.status, 200);
+  assert.equal((await api(app, 'GET', '/api/state')).status, 200);
+  const workspace = path.join(app.root, 'other'); fs.mkdirSync(workspace);
+  assert.equal((await api(app, 'PUT', '/api/config', { workspace })).status, 200);
+  assert.equal((await api(app, 'POST', '/api/challenges', { boardId: 'web', title: 'challenge@2026', executor: 'srv1' })).status, 409);
+  const second = await api(app, 'POST', '/api/challenges', { boardId: 'web', title: 'another', executor: 'local' });
+  assert.equal(second.status, 200);
+  assert.equal((await api(app, 'PUT', `/api/challenges/${second.body.challenge.id}`, { title: 'challenge@2026' })).status, 409);
 });
 
 test('desktop work on a queued challenge cancels its queued redispatch', async t => {
@@ -3359,6 +3461,31 @@ test('remote paths expand the home directory and codex can write in a non-git ta
   assert.ok(command.includes('\ncd "$HOME"/\'ctf/remote path\' &&'), command);
   assert.match(command, /'--skip-git-repo-check'/);
   assert.match(command, /'--sandbox' 'workspace-write'/);
+});
+
+test('remote zcode uses its project root, streams output and resumes the native session', async t => {
+  const app = remoteHarness(t);
+  app.ex.cfg.engines = ['zcode']; app.ex.cfg.remoteRoot = '/opt/remote-ctf';
+  const { c, dispatching, run } = await remoteDispatch(app, '远程题目');
+  await dispatching;
+  assert.equal(app.ex.remoteDir(c), '/opt/remote-ctf/tasks/远程题目');
+  assert.match(run.proc.args.at(-1), /zcode app-server/);
+  run.proc.stdout.write(JSON.stringify({ type: 'session', session_id: 'sess_bridge-native' }) + '\n');
+  run.proc.stdout.write(JSON.stringify({ type: 'text', text: 'bridge output\n' }) + '\n');
+  await tick();
+  assert.equal(c.remoteSession.id, 'sess_bridge-native');
+  assert.ok(app.sessions.get(c.sessionId).rb.tail(1000).includes('bridge output'));
+  run.proc.closed = true; run.proc.emit('close', 0, null); await app.drain();
+  await remoteFeed(app, c, 'continue');
+  const next = app.ex.runs.get(c.id);
+  assert.ok(next.proc.args.at(-1).includes('sess_bridge-native'));
+  await app.stopChallenge(c);
+});
+
+test('remote zcode index safety checks run only against temporary databases', () => {
+  const result = require('node:child_process').spawnSync('python', [path.join(__dirname, 'zcode-bridge-check.py')],
+    { encoding: 'utf8', windowsHide: true, timeout: 20000 });
+  assert.equal(result.status, 0, result.stderr || result.stdout);
 });
 
 for (const direction of ['push', 'pull']) {

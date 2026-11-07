@@ -1,0 +1,176 @@
+"""Exercise the remote bridge against temporary databases only."""
+import importlib.util
+import json
+import pathlib
+import runpy
+import sqlite3
+import tempfile
+import unittest
+from contextlib import closing
+from unittest.mock import patch
+import io
+
+spec = importlib.util.spec_from_file_location("bridge", pathlib.Path(__file__).parents[1] / "remote/zcode.py")
+bridge = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(bridge)
+
+
+class IndexTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="ctf-zcode-test-")
+        self.addCleanup(self.temp.cleanup)
+        self.root = pathlib.Path(self.temp.name)
+        self.file = self.root / "index.sqlite"
+        self.db = sqlite3.connect(self.file)
+        self.addCleanup(self.db.close)
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.execute("CREATE TABLE tasks (" + ",".join(name + " TEXT" + (" PRIMARY KEY" if name == "task_id" else "") for name in bridge.INDEX_COLS) + ")")
+        self.db.executescript("CREATE TABLE projects (project_id TEXT, host_id TEXT, deleted INTEGER); CREATE TABLE project_roots (project_id TEXT, root_path TEXT);")
+        self.db.execute("INSERT INTO projects VALUES ('project','remote:host',0)")
+        self.db.execute("INSERT INTO project_roots VALUES ('project','/opt/remote-ctf')")
+        self.db.execute("INSERT INTO tasks (task_id,title) VALUES ('session_native','keep')")
+        self.db.commit()
+        self.index = bridge.TaskIndex(self.file, self.root / "backups", "/opt/remote-ctf")
+
+    def test_empty_project_insert_backup_resume_and_update(self):
+        self.index.insert("sess_owned", "trace", "task", "provider/model", "yolo")
+        row = self.db.execute("SELECT workspace_key,project_id,host_id,meta_json FROM tasks WHERE task_id='sess_owned'").fetchone()
+        self.assertEqual(row[:3], ("remote:host:/opt/remote-ctf", "project", "remote:host"))
+        self.assertEqual(json.loads(row[3])["workspacePath"], "/opt/remote-ctf")
+        backup = next((self.root / "backups").glob("*.sqlite"))
+        with closing(sqlite3.connect(backup)) as db:
+            self.assertEqual(db.execute("SELECT title FROM tasks").fetchall(), [("keep",)])
+        self.index.verify_session("sess_owned")
+        self.index.update("sess_owned", "task", "completed")
+        self.assertEqual(self.db.execute("SELECT task_status FROM tasks WHERE task_id='sess_owned'").fetchone()[0], "completed")
+        self.assertEqual(self.db.execute("SELECT title FROM tasks WHERE task_id='session_native'").fetchone()[0], "keep")
+
+    def test_native_and_foreign_project_sessions_cannot_be_updated(self):
+        self.db.execute("INSERT INTO tasks (task_id,workspace_key,project_id,host_id) VALUES ('sess_foreign','other','other','remote:host')")
+        self.db.commit()
+        for sid in ("session_native", "sessXforeign", "sess_foreign"):
+            with self.assertRaises(ValueError):
+                self.index.verify_session(sid)
+            with self.assertRaises(ValueError):
+                self.index.update(sid, "changed", "completed")
+        self.assertEqual(self.db.execute("SELECT title FROM tasks WHERE task_id='session_native'").fetchone()[0], "keep")
+
+    def test_failed_backup_blocks_insert(self):
+        self.index.backup_dir.write_text("not a directory", encoding="utf-8")
+        with self.assertRaises(OSError):
+            self.index.insert("sess_blocked", "trace", "task", "model", "yolo")
+        self.assertEqual(self.db.execute("SELECT count(*) FROM tasks").fetchone()[0], 1)
+
+    def test_concurrent_backup_pruning_does_not_block_a_new_session(self):
+        self.index.backup_dir.mkdir()
+        old = [self.index.backup_dir / ("tasks-index-0" + str(i) + ".sqlite") for i in range(4)]
+        for file in old:
+            file.touch()
+        unlink = pathlib.Path.unlink
+
+        def pruned_by_another_turn(file, *args, **kwargs):
+            if file == old[0] and file.exists():
+                unlink(file)
+            return unlink(file, *args, **kwargs)
+
+        with patch.object(pathlib.Path, 'unlink', pruned_by_another_turn):
+            self.index.insert('sess_parallel', 'trace', 'task', 'model', 'yolo')
+        self.index.verify_session('sess_parallel')
+
+    def test_missing_or_ambiguous_project_fails_closed(self):
+        with self.assertRaises(ValueError):
+            bridge.TaskIndex(self.file, self.root / "other", "/opt/missing")
+        self.db.execute("INSERT INTO projects VALUES ('duplicate','other-host',0)")
+        self.db.execute("INSERT INTO project_roots VALUES ('duplicate','/opt/remote-ctf')")
+        self.db.commit()
+        with self.assertRaises(ValueError):
+            bridge.TaskIndex(self.file, self.root / "other", "/opt/remote-ctf")
+
+    def test_protocol_requires_a_complete_standalone_line(self):
+        self.assertFalse(bridge.confirmed_flag('\nFLAG: is the required format\n'))
+        self.assertFalse(bridge.confirmed_flag('\nFLAG: example'))
+        self.assertFalse(bridge.confirmed_flag('prefix FLAG: example\n'))
+        self.assertTrue(bridge.confirmed_flag('\nFLAG: example\n'))
+
+    def test_remote_directory_requires_the_same_challenge_owner(self):
+        bridge.prepare_task(str(self.root), 'owned', 'c_first')
+        bridge.prepare_task(str(self.root), 'owned', 'c_first')
+        with self.assertRaises(ValueError):
+            bridge.prepare_task(str(self.root), 'owned', 'c_second')
+        other = self.root / 'tasks' / 'existing'
+        other.mkdir(); (other / 'evidence.txt').write_text('keep', encoding='utf-8')
+        with self.assertRaises(ValueError):
+            bridge.prepare_task(str(self.root), 'existing', 'c_first')
+        self.assertEqual((other / 'evidence.txt').read_text(encoding='utf-8'), 'keep')
+        with self.assertRaises(ValueError):
+            bridge.prepare_task(str(self.root), '../outside', 'c_first')
+
+    def test_solved_resume_preserves_result_without_repeating_protocol(self):
+        self.assertEqual(self.run_resumed_turn(solved=True), [('running', True), ('completed', True)])
+
+    def test_large_stream_chunk_keeps_a_verified_result(self):
+        updates = self.run_resumed_turn(text='FLAG: fixture_result\n' + 'following explanation ' * 200)
+        self.assertEqual(updates[-1], ('completed', True))
+
+    def test_custom_data_directory_owns_runtime_credentials_and_index(self):
+        profile = self.root / 'profile'
+        with patch.dict(bridge.os.environ, {'ZCODE_DATA_BASE_DIR': str(profile)}, clear=True), patch.object(bridge.pathlib.Path, 'home', return_value=self.root):
+            self.run_resumed_turn(expected_index_file=profile / '.zcode/v2/tasks-index.sqlite')
+            _, env = self.fake_runtime()
+            config = profile / '.zcode/v2/provider_config.json'
+            config.parent.mkdir(parents=True)
+            config.write_text('{}', encoding='utf-8')
+            health = runpy.run_path(str(pathlib.Path(__file__).parents[1] / 'remote/health.py'))
+            with patch.object(bridge.shutil, 'which', return_value=str(self.root / 'install/zcode')):
+                self.assertEqual(health['check']('zcode'), 'ready')
+                with patch.dict(bridge.os.environ, {'ZCODE_PERSONAL_PROVIDER_CONFIG_FILE': str(profile / 'missing.json')}):
+                    self.assertEqual(health['check']('zcode'), 'unknown')
+        self.assertEqual(env['ZCODE_PERSONAL_PROVIDER_CONFIG_FILE'], str(profile / '.zcode/v2/provider_config.json'))
+
+    def test_explicit_provider_settings_do_not_inherit_another_cached_endpoint(self):
+        cache = self.root / '.zcode/v2/runtime/provider/linux-x86_64/version/endpoint-fixture/zcode-builtin.json'
+        cache.parent.mkdir(parents=True)
+        cache.write_text('{}', encoding='utf-8')
+        for key, value in [('ZCODE_BASE_URL', 'https://fixture.invalid'), ('ZCODE_PERSONAL_PROVIDER_CONFIG_FILE', 'custom.json'), ('ZCODE_ENV', 'test')]:
+            with self.subTest(key=key), patch.dict(bridge.os.environ, {key: value}, clear=True):
+                _, env = self.fake_runtime()
+                self.assertNotIn('ZCODE_BUILTIN_PROVIDER_CONFIG_FILE', env)
+                self.assertEqual(env[key], value)
+
+    def fake_runtime(self):
+        install = self.root / 'install'
+        cli = install / 'resources/glm/zcode.cjs'
+        cli.parent.mkdir(parents=True, exist_ok=True)
+        cli.touch()
+        with patch.object(bridge.pathlib.Path, 'home', return_value=self.root), patch.object(bridge.shutil, 'which', side_effect=lambda name: str(install / name)):
+            return bridge.runtime()
+
+    def run_resumed_turn(self, solved=False, text='', expected_index_file=None):
+        updates = []
+
+        class FakeIndex:
+            workspace_key = '/opt/remote-ctf'
+            def __init__(self, file, *_):
+                if expected_index_file is not None:
+                    assert file == expected_index_file, (file, expected_index_file)
+            def verify_session(self, sid): pass
+            def update(self, sid, title, status, solved=False): updates.append((status, solved))
+
+        class FakeClient:
+            def __init__(self, command, env, event): self.event = event
+            def call(self, method, params):
+                if method == 'session/send':
+                    if text:
+                        self.event(dict(method='session/event', params=dict(sessionId='sess_owned', type='model.streaming', payload=dict(kind='text_delta', delta=text))))
+                    self.event(dict(method='session/event', params=dict(sessionId='sess_owned', type='turn.completed')))
+                return {}
+            def close(self): pass
+
+        options = dict(root=str(self.root), resume='sess_owned', title='task', model=dict(providerId='fixture', modelId='model'), mode='yolo', solved=solved)
+        with patch.object(bridge, 'TaskIndex', FakeIndex), patch.object(bridge, 'Client', FakeClient), patch.object(bridge, 'runtime', return_value=([], {})), patch.object(bridge.sys, 'argv', ['bridge', json.dumps(options)]), patch.object(bridge.sys, 'stdin', io.StringIO('write notes')), patch.object(bridge.sys, 'stdout', io.StringIO()):
+            self.assertEqual(bridge.main(), 0)
+        return updates
+
+
+if __name__ == "__main__":
+    unittest.main()

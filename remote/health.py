@@ -3,11 +3,19 @@ import json
 import os
 import shutil
 import subprocess
+from pathlib import Path
 
 
 def check(engine):
     if not shutil.which(engine):
         return "missing"
+    if engine == "zcode":
+        cli = Path(shutil.which(engine)).resolve().parent / "resources/glm/zcode.cjs"
+        if not cli.is_file():
+            return "missing"
+        data_home = Path(os.environ.get("ZCODE_DATA_BASE_DIR") or Path.home()).expanduser()
+        config = Path(os.environ.get("ZCODE_PERSONAL_PROVIDER_CONFIG_FILE") or data_home / ".zcode/v2/provider_config.json")
+        return "ready" if config.is_file() else "unknown"
     keys = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN") if engine == "claude" else ("CODEX_API_KEY",)
     if any(os.environ.get(key, "").strip() for key in keys):
         return "ready"
@@ -28,4 +36,4 @@ def check(engine):
 
 
 if __name__ == "__main__":
-    print(json.dumps({engine: check(engine) for engine in ("claude", "codex")}))
+    print(json.dumps({engine: check(engine) for engine in ("claude", "codex", "zcode")}))

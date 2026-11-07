@@ -584,6 +584,14 @@ function syncBoards() {
       col.remove();
     }
   }
+  const options = projectOptions();
+  for (const select of box.querySelectorAll('.qcard [name=executor], .newform [name=executor]')) {
+    if (select.disabled || select.dataset.options === options) continue;
+    const selected = select.value;
+    select.innerHTML = options;
+    if ([...select.options].some(option => option.value === selected)) select.value = selected;
+    select.dataset.options = options;
+  }
 }
 /* 快速录入卡编排:每板块常驻 b.slots 个,提交后清空重用 */
 function syncQuick(col, b) {
@@ -609,10 +617,15 @@ function droppedFiles(transfer) {
   }
   return Array.from(transfer?.files || []);
 }
+function projectOptions() {
+  return '<option value="local">local-ctf（本机 zcode）</option>' + (ST.config.executors || []).map(e =>
+    `<option value="${esc(e.id)}">${esc(e.id)}（远程 ${esc(e.engines.join('/'))}）</option>`).join('');
+}
 function buildQuickCard(b) {
   const f = el('div', 'qcard');
   f.tabIndex = -1;
   f.innerHTML = `<div class="q-t"><input name="title" aria-label="题名" placeholder="题名 · 回车录入"><button class="btn acc" name="go">录入</button></div>
+    <div class="fld"><label>解题项目</label><select name="executor" aria-label="解题项目">${projectOptions()}</select></div>
     <textarea name="desc" aria-label="题目描述" rows="1" placeholder="描述（flag 请直接贴文本）"></textarea>
     <div class="q-row"><input name="url" aria-label="题目 URL" placeholder="题目 URL"></div>
     <div class="dropzone">拖入文件 / ZIP · 录入后保存到本题目录</div>
@@ -688,12 +701,12 @@ async function qSubmit(f, b) {
   const btn = f.querySelector('[name=go]');
   setFormBusy(f, true); btn.textContent = '录入中…';
   try {
-    const fields = { boardId: b.id, title, desc, url, extra };
+    const fields = { boardId: b.id, title, desc, url, extra, executor: f.querySelector('[name=executor]').value };
     let cid = f._createdChallenge;
     if (!cid) { cid = (await api('POST', '/api/challenges', fields)).challenge.id; f._createdChallenge = cid; }
     else {
       const previous = f._submittedFields || fields, patch = {}, changedExtra = Object.create(null);
-      for (const key of ['boardId', 'title', 'desc', 'url']) if (fields[key] !== previous[key]) patch[key] = fields[key];
+      for (const key of ['boardId', 'title', 'desc', 'url', 'executor']) if (fields[key] !== previous[key]) patch[key] = fields[key];
       for (const [key, value] of Object.entries(extra)) if (value !== previous.extra?.[key]) changedExtra[key] = value;
       if (Object.keys(changedExtra).length) patch.extra = changedExtra;
       if (Object.keys(patch).length) await api('PUT', '/api/challenges/' + cid, patch);
@@ -769,6 +782,7 @@ function showNewForm(bid) {
 
 function renderSingleForm(f, bid, b) {
   f.innerHTML = `<div class="fld"><label>题名 * <span class="hint">回车录入 · 录完不清空可连录 · Esc 收起</span></label><input name="title" placeholder="如 ezsql"></div>
+    <div class="fld"><label>解题项目</label><select name="executor">${projectOptions()}</select></div>
     <div class="fld"><label>描述 <span class="hint">⚠ flag/关键信息务必直接贴文本——Agent 看不到截图内容</span></label><textarea name="desc" rows="2" placeholder="题目线索、提示…（截图仅作补充，会被 OCR 慢慢认）"></textarea></div>
     <div class="fld"><label>题目 URL</label><input name="url" placeholder="http://"></div>
     ${b.fields.map(fd => `<div class="fld"><label>${esc(fd.label)}${fd.required ? ' *' : ''}</label><input name="x_${esc(fd.key)}" placeholder="${esc(fd.placeholder || '')}"></div>`).join('')}
@@ -777,7 +791,7 @@ function renderSingleForm(f, bid, b) {
     const extra = Object.create(null);
     for (const input of f.querySelectorAll('input[name^="x_"]')) extra[input.name.slice(2)] = input.value;
     await api('POST', '/api/challenges', { boardId: bid, title: f.querySelector('[name=title]').value,
-      desc: f.querySelector('[name=desc]').value, url: f.querySelector('[name=url]').value, extra });
+      desc: f.querySelector('[name=desc]').value, url: f.querySelector('[name=url]').value, extra, executor: f.querySelector('[name=executor]').value });
   };
   f.querySelector('[name=c]').onclick = () => f.remove();
   f.querySelector('[name=bulk]').onclick = () => renderBulkForm(f, bid, b);
@@ -795,6 +809,7 @@ function renderSingleForm(f, bid, b) {
 function renderBulkForm(f, bid, b) {
   f.innerHTML = `<div class="fld"><label>批量导入 · 每行一题 <span class="hint">格式 <code>题名 | 描述 | URL</code>，后两列可省略；重名行跳过</span></label>
     <textarea name="bulk" rows="7" class="mono" placeholder="ezsql | 登录框有注入 | http://1.2.3.4:8000/&#10;easy_rsa&#10;pwn1 | nc 待定"></textarea></div>
+    <div class="fld"><label>这批题目的解题项目（录入后可逐题调整）</label><select name="executor">${projectOptions()}</select></div>
     <div class="hint" name="preview"></div>
     <div class="fbtns"><button class="linkish" name="back">← 返回单题</button><span style="flex:1"></span><button class="btn acc" name="go">导入</button></div>`;
   const ta = f.querySelector('[name=bulk]');
@@ -810,7 +825,7 @@ function renderBulkForm(f, bid, b) {
     setFormBusy(f, true);
     try {
       for (const row of rows) {
-        try { await api('POST', '/api/challenges', { boardId: bid, title: row.title, desc: row.desc, url: row.url, extra: {} }); ok++; }
+        try { await api('POST', '/api/challenges', { boardId: bid, title: row.title, desc: row.desc, url: row.url, extra: {}, executor: f.querySelector('[name=executor]').value }); ok++; }
         catch (e) { remain.push(row.raw); }
       }
       if (ok) toast(`已导入 ${ok} 题` + (remain.length ? `，${remain.length} 行失败(重名？)已保留` : ''), remain.length ? '' : 'ok');
@@ -878,6 +893,8 @@ function buildCard(c) {
   card.append(flagbar);
 
   const body = el('div', 'card-b');
+  const project = el('div', 'fld');
+  project.innerHTML = '<label>解题项目</label><div class="row3"><select name="ex" aria-label="解题项目"></select><select name="eng" aria-label="引擎"></select></div><div class="hint project-path" style="overflow-wrap:anywhere"></div>';
   const detail = el('div', 'detail'); detail.style.display = 'none';
   detail.innerHTML = `
     <div class="fld"><label>所属板块</label><select name="board" aria-label="转移题目板块"></select></div>
@@ -886,12 +903,10 @@ function buildCard(c) {
     <div class="xflds"></div>
     <div class="fld"><label>附件 <span class="hint">图片关键信息请写入描述</span></label>
       <div class="dropzone">拖入文件 / ZIP 保存到本题目录 · Ctrl+V 粘贴截图</div><div class="attrow"></div></div>
-    <details class="adv"><summary>高级 · 模式 / 模型 / 执行器</summary>
+    <details class="adv"><summary>高级 · 模式 / 模型</summary>
       <div class="row3"><select name="mode" aria-label="Agent 模式"><option value="yolo">yolo 无人值守</option><option value="build">build 确认</option><option value="plan">plan 只读</option></select></div>
       <div class="row3"><select name="mp" aria-label="模型渠道"></select><input name="mm" aria-label="模型名称" list="mlist-${c.id}" placeholder="模型"><select name="mr" aria-label="推理等级"><option value="low">low</option><option value="high">high</option><option value="max">max</option></select></div>
       <datalist id="mlist-${c.id}"></datalist>
-      <div class="row3"><select name="ex" aria-label="执行器" title="本机 zcode 或远程服务器"></select><select name="eng" aria-label="引擎" title="远程执行器的 CLI 引擎"></select></div>
-      <div class="hint">远程执行器在设置 → 派发里配置；静态题可分流到 Linux 服务器（claude/codex）并发解。</div>
     </details>`;
   const disp = el('div', 'dispatchrow');
   disp.innerHTML = `<select class="vsel" aria-label="提示词变体"></select><button class="btn acc" name="go">▶ 派发</button>`;
@@ -907,7 +922,7 @@ function buildCard(c) {
   const feed = el('div', 'feedrow');
   feed.innerHTML = `<input aria-label="续喂指令" placeholder="续喂一句话: 靶机已开放 nc 1.2.3.4 9999 …"><button class="btn ghost" name="send">发送</button>`;
   const uploadState = el('div', 'upload-state attrow'); uploadState.setAttribute('role', 'status');
-  body.append(detail, uploadState, disp, term, logWarning, tline, feed);
+  body.append(project, detail, uploadState, disp, term, logWarning, tline, feed);
   card.append(body);
 
   /* --- 事件 --- */
@@ -931,8 +946,8 @@ function buildCard(c) {
   detail.querySelector('[name=desc]').onchange = e => saveField(c, { desc: e.target.value });
   detail.querySelector('[name=url]').onchange = e => saveField(c, { url: e.target.value });
   detail.querySelector('[name=mode]').onchange = e => saveField(c, { mode: e.target.value });
-  detail.querySelector('[name=ex]').onchange = e => saveField(c, { executor: e.target.value });
-  detail.querySelector('[name=eng]').onchange = e => saveField(c, { engine: e.target.value });
+  project.querySelector('[name=ex]').onchange = e => saveField(c, { executor: e.target.value });
+  project.querySelector('[name=eng]').onchange = e => saveField(c, { engine: e.target.value });
   for (const [k, name] of [['mp', 'mp'], ['mm', 'mm'], ['mr', 'mr']]) {
     detail.querySelector(`[name=${name}]`).onchange = () => saveModelOverride(c, detail);
   }
@@ -1145,13 +1160,12 @@ function refreshCardShell(c) {
   if (document.activeElement !== url) url.value = editedValue(c, 'url', c.url || '');
   if (document.activeElement !== detail.querySelector('[name=mode]')) detail.querySelector('[name=mode]').value = editedValue(c, 'mode', c.mode || 'yolo');
   // 执行器/引擎选择(远程执行器配置变化时重建选项;回合/排队中禁用)
-  const exSel = detail.querySelector('[name=ex]'), engSel = detail.querySelector('[name=eng]');
+  const exSel = card.querySelector('[name=ex]'), engSel = card.querySelector('[name=eng]');
   const exCfgs = ST.config.executors || [];
   const exOptions = JSON.stringify([['local', '本机 zcode'], ...exCfgs.map(e => [e.id, `${e.id}(${e.user}@${e.host})`])]);
   if (exSel.dataset.options !== exOptions) {
     exSel.dataset.options = exOptions;
-    exSel.innerHTML = exCfgs.map(e => `<option value="${esc(e.id)}">${esc(e.id)}(${esc(e.user)}@${esc(e.host)})</option>`).join('')
-      + '<option value="local">本机 zcode</option>';
+    exSel.innerHTML = projectOptions();
   }
   const curEx = editedValue(c, 'executor', c.executor || 'local');
   if (document.activeElement !== exSel) exSel.value = exCfgs.some(e => e.id === curEx) || curEx === 'local' ? curEx : 'local';
@@ -1161,16 +1175,18 @@ function refreshCardShell(c) {
     engSel.dataset.options = engOptions;
     engSel.innerHTML = exCfg ? exCfg.engines.map(x => `<option value="${esc(x)}">${esc(x)}</option>`).join('') : '';
   }
-  engSel.hidden = !exCfg;
+  engSel.hidden = !exCfg || exCfg.engines.length < 2;
   if (exCfg && document.activeElement !== engSel) engSel.value = exCfg.engines.includes(editedValue(c, 'engine', c.engine)) ? editedValue(c, 'engine', c.engine) : exCfg.engines[0];
   const exLocked = !!(c.turnActive || c.status === 'running' || c.status === 'queued' || card._dispatching);
   exSel.disabled = exLocked; engSel.disabled = exLocked;
+  const projectPath = card.querySelector('.project-path');
+  projectPath.textContent = c.projectPath ? '题目录：' + c.projectPath : '';
   // 远程执行徽标(非 local 时在派发行前显示执行器/引擎)
   const disp2 = card.querySelector('.dispatchrow');
-  const wantBadge = exCfg ? `@${exCfg.id}` : '';
+  const wantBadge = exCfg ? `@${exCfg.id}` : '@local-ctf';
   let badge = disp2.querySelector('.exbadge');
   if (wantBadge && !badge) { badge = el('span', 'exbadge'); disp2.insertBefore(badge, disp2.firstChild); }
-  if (badge) { badge.textContent = wantBadge || ''; badge.hidden = !wantBadge; badge.title = `远程执行器 ${exCfg?.id} · 引擎 ${engSel.value || ''}`; }
+  if (badge) { badge.textContent = wantBadge || ''; badge.hidden = !wantBadge; badge.title = exCfg ? `远程执行器 ${exCfg.id} · 引擎 ${engSel.value || ''}` : '本机 local-ctf · zcode'; }
   // 自定义字段
   const b = ST.boards.find(x => x.id === c.boardId);
   const xf = detail.querySelector('.xflds');
@@ -1785,7 +1801,7 @@ async function renderDispTab(body) {
 
   /* --- 远程执行器管理(SSH + claude/codex headless) --- */
   const s3 = el('div', 'sec');
-  s3.innerHTML = `<div class="sec-t">远程执行器 <span class="hint" style="margin-left:auto">SSH · claude / codex · 重启生效</span></div>
+  s3.innerHTML = `<div class="sec-t">远程执行器 <span class="hint" style="margin-left:auto">SSH · zcode / claude / codex · 重启生效</span></div>
     <div class="hint">远程 API 环境变量从 <code>~/.config/ctf-ops/env</code> 加载，修改后点击“重新检查”。</div>
     <div class="exrows"></div>
     <div class="row3"><button class="btn ghost" name="addex">+ 添加服务器</button><span class="hint">静态题分流到 Linux 服务器并发解;部署清单见 docs/remote-executors.md</span></div>`;
@@ -1798,7 +1814,7 @@ async function renderDispTab(body) {
       + mk('user', '用户', data.user)
       + mk('host', '主机（IP / 域名）', data.host)
       + mk('port', 'SSH 端口', data.port ?? 22, 'type="number" min="1" max="65535" step="1" required')
-      + `<div class="fld"><label>引擎（可多选）</label><select name="engines" multiple size="2"><option value="claude">claude</option><option value="codex">codex</option></select></div>`
+      + `<div class="fld"><label>引擎（可多选）</label><select name="engines" multiple size="3"><option value="zcode">zcode</option><option value="claude">claude</option><option value="codex">codex</option></select></div>`
       + mk('maxSlots', '槽位', data.maxSlots ?? 1, 'type="number" min="1" step="1"')
       + mk('keyPath', 'SSH 私钥路径（可选）', data.keyPath, 'class="mono" placeholder="留空使用 SSH 默认身份"', true)
       + mk('remoteRoot', '远程根目录', data.remoteRoot || '~/ctf', 'class="mono"', true)
@@ -1819,7 +1835,7 @@ async function renderDispTab(body) {
       const status = r.querySelector('[name=status]');
       const labels = { ready: '认证已配置', unauthenticated: '未配置认证', missing: '未安装', unknown: '未确认' };
       status.replaceChildren(el('span', '', `SSH：${!h ? '未检查' : h.ok ? '可达' : '不可达'}`));
-      for (const engine of ['claude', 'codex']) status.append(el('span', '', `${engine === 'claude' ? 'Claude' : 'Codex'}：${labels[h?.engineStatus?.[engine]] || labels.unknown}`));
+      for (const engine of saved.engines || []) status.append(el('span', '', `${engine}：${labels[h?.engineStatus?.[engine]] || labels.unknown}`));
       if (pending) status.append(el('span', 'ex-note', '已保存的配置需重启生效；以下检查使用当前运行配置。'));
       if (h?.error) status.append(el('span', 'ex-note', h.error));
       probe.hidden = !live;
@@ -1898,7 +1914,7 @@ function renderSysTab(body) {
     <div class="fld"><label>Flag 正则（疑似命中高亮）</label><input class="mono" name="fr" value="${esc(cfg.flagRegex)}"></div>
     <div class="fld"><label>环形缓冲 KB（每会话内存上限）</label><input name="rb" type="number" min="16" max="4096" value="${cfg.ringBufferKB}"></div>
     <div class="fld"><label>zcode CLI 路径（重启生效）</label><input class="mono" name="zc" value="${esc(cfg.zcodeCli)}"></div>
-    <div class="fld"><label>工作区（重启生效）</label><input class="mono" name="ws" value="${esc(cfg.workspace)}"></div>
+    <div class="fld"><label>本机项目根目录（用于新题；已有题保留原目录）</label><input class="mono" name="ws" value="${esc(cfg.workspace)}"></div>
     <div class="fld"><label>端口（重启生效）</label><input name="pt" type="number" value="${cfg.port}"></div>`;
   const save = el('button', 'btn acc', '保存系统设置');
   save.onclick = () => runAction(save, async () => {

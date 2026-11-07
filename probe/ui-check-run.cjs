@@ -67,6 +67,8 @@ async function run() {
     result = await runChecks(page);
     const audit = await require('./ui-audit-check.cjs')(page);
     result.checks += audit.checks; result.failures.push(...audit.failures);
+    const projects = await require('./ui-project-check.cjs')(page);
+    result.checks += projects.checks; result.failures.push(...projects.failures);
   }
   catch (error) { thrown = error; }
   await browser.close();

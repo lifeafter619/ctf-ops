@@ -1,6 +1,6 @@
 # 远程执行器（Remote Executors）
 
-> 把多台 Linux 服务器（Claude Code / Codex headless CLI）并入控制台调度：静态题分流到远程并发解，本机 zcode 继续跑 Web 等依赖本机工具链的题。
+> 把远端 zcode 项目及独立 Claude Code / Codex CLI 并入控制台调度。每题由操作者在前端选择解题项目。
 > 实现于 console.js 的 `RemoteCliExecutor` + 执行器路由层（M1-M4，2026-11-07）。
 
 ## 1. 架构
@@ -29,11 +29,23 @@ console.js
 
 并发闸**按执行器分池**：`maxConcurrent` 管 local，每台服务器自己的 `maxSlots`（4C8G 建议 1-2）；一台满载不影响其他池出队。
 
+### 远端 zcode 项目
+
+`remote-ctf` 使用 `engines: ["zcode"]`，`remoteRoot` 为已在 zcode 打开的项目绝对路径 `/opt/remote-ctf`。题目录为 `<remoteRoot>/tasks/<题名>`。`remote/zcode.py` 复用远端安装的 app-server 与登录配置；缺少独立 Node 时使用 zcode 自带的 Electron Node 运行时。每轮新进程，续喂通过 `session/resume` 恢复原生 `sess_*` 会话。
+
+设置 `ZCODE_DATA_BASE_DIR` 时，索引、提供方配置与缓存统一使用该目录；显式提供方配置、端点或测试环境设置优先，不回退到其他端点的缓存。
+
+此引擎在**远端**任务索引写入自己的会话；从现有 `projects/project_roots` 读取真实项目身份，不修改项目、主机、迁移表或主会话数据库。写前用 SQLite backup 包含 WAL 的一致快照，保留 4 份于 `<remoteRoot>/.ctf-ops/index-backups/`；schema 不兼容、项目不唯一、备份失败均停止写入。恢复与状态更新校验会话前缀、项目、主机和工作区，不能修改其他项目的会话。
+
+题目录内 `.ctf-ops-owner` 绑定控制台题目 ID；其他题占用的目录、无归属的已有文件和链接目录会被拒绝，避免同名题覆盖旧现场。此文件为保留名称，不能作为附件上传。
+
+2026-11-08 实机验证：本机和远端均完成创建、附件读取、两轮真实模型回复与同会话续喂；两端索引归属正确，`PRAGMA quick_check` 均为 `ok`，远端桌面模式恢复成功。桌面任务列表仍可能需要手动刷新，实时输出以控制台为准。
+
 ## 2. 安全边界
 
 - SSH 私钥只存路径（`data/config.json`），内容不读不回显；`data/` 已 gitignore。
 - API 凭据留在远端 `~/.config/ctf-ops/env`（目录 700、文件 600）。每次 SSH 命令自动加载并导出其中的变量，加载过程的输出不会混入 JSON / tar 数据流。文件只写 shell 变量赋值，不写交互命令。
-- 远程命令注入防线：题目录名与附件名必须匹配 `^[A-Za-z0-9_\-. ]{1,80}$`（`remoteSafeName`），不合法拒绝派发并提示改名；提示词一律经 stdin 传递，不进命令行。
+- 远程命令注入防线：题目录名与附件名允许中英文、数字、`_-.` 和空格，拒绝 `..`、引号等 shell 字符；不合法拒绝派发并提示改名。提示词一律经 stdin 传递，不进命令行。
 - executor 配置的 host/user 走字符白名单校验（`validateExecutors`），prompt 永不拼进远程 shell。
 - `AGENTS-REMOTE` 规则内置在 console.js（`REMOTE_AGENTS_MD`），随工作区推送到每题目录的 `AGENTS.md`——claude/codex 都会自动加载；含 `FLAG:`/`CANDIDATE:` 行协议与隔离规则。
 - 远程产物拉回排除 AGENTS.md 与推送的附件本体，落到本题 `artifacts/remote-<执行器>/`；后续回合会更新该目录中的同名产物，不覆盖题目录根的原始附件。解包前检查目标目录及全部已有子项，拒绝 junction / 符号链接、硬链接和特殊文件。
@@ -48,7 +60,7 @@ console.js
 
 ### 3.2 服务器（Linux）
 
-需要 `python3`、`tar`，以及所选的 `claude` / `codex` CLI。控制台会通过 SSH 传入 `remote/health.py` 和 `remote/run.py`，无需手动复制脚本。
+需要 `python3`、`tar`，以及所选的 zcode / Claude Code / Codex。zcode 需先在桌面端创建对应项目并配置模型。控制台会通过 SSH 传入 `remote/health.py`、`remote/run.py` 和所需的 `remote/zcode.py`，无需手动复制脚本。
 
 本机配置中的 `box-b` / `box-c` 已使用端口 2222、默认 SSH 身份、双引擎、每台 1 个槽位、工作根目录 `~/ctf`。两台已创建权限 600 的空模板 `~/.config/ctf-ops/env`，只含注释，不含 API 凭据。接入用户名仅保存在被忽略的本地配置中。
 
@@ -81,11 +93,11 @@ sudo apt install -y gdb binwalk foremost exiftool tshark
 
 ## 4. 使用流程
 
-1. 题目录入照旧（附件落本地 `tasks/<题名>/`）。
-2. 卡片「高级 · 模式 / 模型 / 执行器」选远程执行器（徽标 `@srv1` 显示当前归属），可再选引擎 claude/codex。
-3. 派发：控制台把附件 + AGENTS.md 推到服务器 `~/ctf/<题目录>/`，spawn 引擎进程，卡片终端实时流式输出（claude stream-json / codex exec --json → 统一翻译）。
+1. 录入时选择解题项目，附件先落在本机项目的 `tasks/<题名>/`。
+2. 卡片顶部「解题项目」可逐题调整，徽标显示当前归属；配置多个引擎时可再选择引擎。
+3. 派发：控制台把附件 + AGENTS.md 推到服务器题目录，启动引擎进程并在卡片终端显示流式输出。zcode 使用 `<remoteRoot>/tasks/<题目录>/`，其他引擎使用 `<remoteRoot>/<题目录>/`。
 4. flag 协议不变：`FLAG: <值>` 独占一行 = 已验旗 → solved；`CANDIDATE:` 仅疑似。
-5. 续喂照旧一句话；远程走 `--resume`，同引擎会话上下文延续。引擎 ID 连同执行器、引擎和题目录持久化，停止、终态缓存回收和控制台重启后仍可恢复。**重启后标为 interrupted 的远程题，只有已保存引擎 ID 才能续喂；旧版未保存 ID 的题需重新派发。** 本机 app-server 不可用不影响远程排队恢复；本机重连和无输出校正也不结束活跃远程回合。
+5. 续喂照旧一句话；远程通过各引擎的恢复接口延续同会话上下文。引擎 ID 连同执行器、引擎和题目录持久化，停止、终态缓存回收和控制台重启后仍可恢复。**重启后标为 interrupted 的远程题，只有已保存引擎 ID 才能续喂；旧版未保存 ID 的题需重新派发。** 本机 app-server 不可用不影响远程排队恢复；本机重连和无输出校正也不结束活跃远程回合。
    切换空闲题的执行器或引擎会保留日志、解除旧会话关联并回到草稿；改名导致远程工作目录变化时需要重新派发。回合或排队期间不能切换。删除执行器配置并重启后，相关卡片回落本机并解除远程会话关联，已记录的 flag 和现场文件保留。
 6. 回合结束自动拉回产物；也可随时看卡片「动态」时间线里的 `artifacts-pulled` / `artifacts-pull-failed`。回收期间不能改名、删除卡片或切换执行器；下一回合（含自动收尾）等待回收结束后启动，避免两轮同时修改同一批文件。
 7. 自动收尾等待附件上传结束；远程收尾进程异常退出会显示错误并记录 `remote-exit-error`，已确认的 flag 保留。
@@ -94,6 +106,7 @@ sudo apt install -y gdb binwalk foremost exiftool tshark
 
 | 引擎 | 流式 | 事件形状 | resume | 状态 |
 |---|---|---|---|---|
+| zcode | app-server JSON RPC | `model.streaming`、回合完成通知 | `session/resume` | 两轮真实模型与附件读取已验证 |
 | claude | `--print - --output-format stream-json --verbose` | `system/init`(session_id)、`assistant`(content[].text)、`result` | `--resume <id>` | 按官方文档实现，**待真机探针确认** |
 | codex | `exec --json --skip-git-repo-check --sandbox workspace-write -` | `thread.started`(thread_id)、`item.completed`(agent_message) | `exec --json --skip-git-repo-check --sandbox workspace-write resume <id> -` | 官方形状已核对，隔离回归通过；**仍需部署端真机探针** |
 
