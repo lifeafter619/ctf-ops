@@ -9,7 +9,7 @@
 // 用法:
 //   node probe/remote-cli-probe.cjs <executorId> [engine]
 //     executorId:data/config.json executors[].id(密钥/host 从配置读,不进命令行历史)
-//     engine:claude(默认) | codex | both
+//     engine:claude(默认) | codex | both | check(不调用模型)
 //
 // 检查项:
 //   1. ssh 探活 + 引擎版本
@@ -26,68 +26,80 @@ const ROOT = path.join(__dirname, '..');
 const args = process.argv.slice(2);
 const exId = args[0];
 const engineArg = args[1] || 'claude';
-if (!exId) { console.error('用法: node probe/remote-cli-probe.cjs <executorId> [claude|codex|both]'); process.exit(2); }
+if (!exId || !['claude', 'codex', 'both', 'check'].includes(engineArg)) { console.error('用法: node probe/remote-cli-probe.cjs <executorId> [claude|codex|both|check]'); process.exit(2); }
 
 const cfg = JSON.parse(fs.readFileSync(path.join(ROOT, 'data', 'config.json'), 'utf8'));
 const ex = (cfg.executors || []).find(e => e.id === exId);
 if (!ex) { console.error(`执行器 ${exId} 不在 data/config.json executors 里`); process.exit(2); }
 
+const quote = value => "'" + String(value).replace(/'/g, "'\\''") + "'";
+const remoteEnv = fs.readFileSync(path.join(ROOT, 'remote', 'env.sh'), 'utf8').replace(/\r/g, '');
+const runner = fs.readFileSync(path.join(ROOT, 'remote', 'run.py'), 'utf8');
 const ssh = (cmd, input) => new Promise((resolve, reject) => {
-  const p = spawn('ssh', ['-i', ex.keyPath, '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10',
-    '-o', 'StrictHostKeyChecking=accept-new', `${ex.user}@${ex.host}`, cmd],
+  const p = spawn('ssh', ['-T', '-p', String(ex.port ?? 22), ...(ex.keyPath ? ['-i', ex.keyPath] : []), '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10',
+    '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=2',
+    '-o', 'StrictHostKeyChecking=accept-new', `${ex.user}@${ex.host}`, remoteEnv + '\n' + cmd],
     { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
   let out = '', err = '';
-  p.stdout.setEncoding('utf8'); p.stdout.on('data', d => { out += d; });
-  p.stderr.setEncoding('utf8'); p.stderr.on('data', d => { err += d; });
-  p.on('error', e => reject(new Error('ssh 启动失败: ' + e.message)));
-  p.on('close', code => code === 0 ? resolve(out) : reject(new Error(`ssh 退出码 ${code}: ${err.trim().slice(-400)}`)));
-  if (input != null) p.stdin.end(input); else try { p.stdin.end(); } catch {}
+  const fail = error => { clearTimeout(timer); try { p.kill(); } catch {} reject(error); };
+  const timer = setTimeout(() => fail(new Error('远端探针超时')), input == null ? 30000 : 120000);
+  p.stdout.setEncoding('utf8'); p.stdout.on('data', d => { out = (out + d).slice(-1024 * 1024); });
+  p.stderr.setEncoding('utf8'); p.stderr.on('data', d => { err = (err + d).slice(-4000); });
+  for (const stream of [p.stdin, p.stdout, p.stderr]) stream.on('error', fail);
+  p.on('error', e => fail(new Error('ssh 启动失败: ' + e.message)));
+  p.on('close', code => { clearTimeout(timer); code === 0 ? resolve(out) : reject(new Error(`ssh 退出码 ${code}: ${err.trim().slice(-400)}`)); });
+  if (input != null) p.stdin.write(JSON.stringify(input) + '\n'); else p.stdin.end();
 });
 
 const summarize = (lines, label) => {
   const shapes = new Map();
   for (const line of lines) {
-    let j; try { j = JSON.parse(line); } catch { shapes.set('(非JSON)', (shapes.get('(非JSON)') || 0) + 1); continue; }
-    const key = j.type + (j.subtype ? '/' + j.subtype : '') + (j.item?.type ? '/item:' + j.item.type : '');
+    let j, key; try { j = JSON.parse(line); } catch { key = '(非JSON)'; }
+    key ||= j && typeof j === 'object' && typeof j.type === 'string'
+      ? j.type + (j.subtype ? '/' + j.subtype : '') + (j.item?.type ? '/item:' + j.item.type : '') : '(非事件JSON)';
     if (!shapes.has(key)) shapes.set(key, { count: 0, sample: line.slice(0, 300) });
     shapes.get(key).count++;
   }
   console.log(`\n=== ${label}: ${lines.length} 行 ===`);
   for (const [shape, info] of shapes) console.log(`  ${shape} × ${info.count}\n    样本: ${info.sample}`);
   const sid = lines.map(l => { try { return JSON.parse(l); } catch { return null; } })
-    .map(j => j && (j.session_id || j.sessionId)).find(Boolean);
+    .map(j => j && (j.thread_id || j.session_id || j.sessionId)).find(value => typeof value === 'string' && /^[A-Za-z0-9_-]{1,200}$/.test(value));
   return sid || null;
 };
 
 (async () => {
-  console.log(`[1] 探活 ${ex.user}@${ex.host} …`);
-  await ssh('true');
-  console.log('    OK');
+  console.log(`[1] 检查 ${exId} …`);
+  const health = JSON.parse((await ssh('python3 -c ' + quote(fs.readFileSync(path.join(ROOT, 'remote', 'health.py'), 'utf8')))).trim().split(/\r?\n/).at(-1));
+  console.log('    SSH OK; 认证配置: ' + JSON.stringify(health));
+  console.log('    此检查不验证 API 凭据有效性。');
+  if (engineArg === 'check') return;
   for (const eng of ex.engines) {
     try { console.log(`    ${eng}: ${(await ssh(`${eng} --version`)).trim()}`); }
     catch (e) { console.log(`    ${eng}: 版本检查失败 —— ${e.message}`); }
   }
 
   const engines = engineArg === 'both' ? ex.engines : [engineArg];
+  if (engines.some(engine => !['claude', 'codex'].includes(engine))) throw new Error('engine must be claude, codex or both');
+  if (!/^~?[A-Za-z0-9._/-]{0,120}$/.test(ex.remoteRoot) || ex.remoteRoot.includes('..')) throw new Error('invalid remoteRoot');
+  const dir = ex.remoteRoot.startsWith('~/') ? `"$HOME"/'${ex.remoteRoot.slice(2)}/probe'` : `'${ex.remoteRoot}/probe'`;
   for (const engine of engines) {
-    console.log(`\n[2] ${engine} 最小回合(工作目录 ${ex.remoteRoot}/probe-${Date.now().toString(36)})`);
-    await ssh(`mkdir -p '${ex.remoteRoot}/probe'`);
+    if (health[engine] !== 'ready') throw new Error(`${engine} 认证配置未就绪，请在远端配置后重试`);
+    console.log(`\n[2] ${engine} 最小回合(工作目录 ${ex.remoteRoot}/probe)`);
+    await ssh(`mkdir -p -- ${dir}`);
     const argv = engine === 'claude'
-      ? `cd '${ex.remoteRoot}/probe' && claude --print - --output-format stream-json --verbose --permission-mode bypassPermissions`
-      : `cd '${ex.remoteRoot}/probe' && codex exec --json -`;
+      ? `cd ${dir} && exec python3 -u -c ${quote(runner)} claude --print - --output-format stream-json --verbose --permission-mode bypassPermissions`
+      : `cd ${dir} && exec python3 -u -c ${quote(runner)} codex exec --json --skip-git-repo-check --sandbox workspace-write -`;
     const out = await ssh(argv, '只回复两个字:就绪');
     const sid = summarize(out.split('\n').filter(l => l.trim()), `${engine} 首回合`);
 
     if (sid) {
       console.log(`\n[3] ${engine} resume 续一轮(session ${sid})`);
       const argv2 = engine === 'claude'
-        ? `cd '${ex.remoteRoot}/probe' && claude --print - --output-format stream-json --verbose --permission-mode bypassPermissions --resume '${sid}'`
-        : `cd '${ex.remoteRoot}/probe' && codex exec resume '${sid}' --json -`;
-      try {
-        const out2 = await ssh(argv2, '只回复:续喂成功');
-        summarize(out2.split('\n').filter(l => l.trim()), `${engine} resume 回合`);
-      } catch (e) { console.log(`    resume 失败: ${e.message}\n    → 若 ${engine} 不支持该 resume 形态,需调整 feedRemote`); }
-    } else console.log(`\n[3] 未捕获到 session_id,resume 形态待确认`);
+        ? `cd ${dir} && exec python3 -u -c ${quote(runner)} claude --print - --output-format stream-json --verbose --permission-mode bypassPermissions --resume ${quote(sid)}`
+        : `cd ${dir} && exec python3 -u -c ${quote(runner)} codex exec --json --skip-git-repo-check --sandbox workspace-write resume ${quote(sid)} -`;
+      const out2 = await ssh(argv2, '只回复:续喂成功');
+      summarize(out2.split('\n').filter(l => l.trim()), `${engine} resume 回合`);
+    } else throw new Error('未捕获到 session_id，无法验证 resume');
     console.log(`\n对照 console.js parseCliStreamLine(${engine} 分支)检查上述形状是否覆盖。`);
   }
 })().catch(e => { console.error('[probe] 失败:', e.message); process.exit(1); });

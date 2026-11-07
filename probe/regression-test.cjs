@@ -13,6 +13,7 @@ const { DatabaseSync } = require('node:sqlite');
 // Run the real server code against temporary files and a local protocol stub.
 function harness(t, options = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ctf-console-test-'));
+  fs.cpSync(path.join(__dirname, '..', 'remote'), path.join(root, 'remote'), { recursive: true });
   const timers = new Set();
   const intervals = new Map();
   const output = [];     // console.log/error 输出,按调用顺序记录
@@ -1379,6 +1380,31 @@ test('late stop response cannot close a new desktop turn on the same session', a
   assert.equal(c.timeline.some(e => e.event === 'stopped'), false);
 });
 
+test('a late already-running send error cannot revive a successfully stopped turn', async t => {
+  const app = harness(t), c = app.add('stopped-feed-error');
+  await app.dispatchChallenge(c, true); app.turnCompleted(c);
+  const pending = deferred(), original = app.zc.req;
+  app.zc.req = (method, ...args) => method === 'session/send' ? pending.promise : original(method, ...args);
+  const feeding = app.feedChallenge(c, 'pending followup').catch(e => e);
+  await app.stopChallenge(c);
+  pending.resolve({ error: { code: -32010, message: 'already running' } });
+  assert.equal((await feeding).status, 409);
+  assert.equal(c.status, 'failed');
+  assert.equal(app.sessions.get(c.sessionId).turnOpen, false);
+});
+
+test('flag fragments cannot combine across a stopped turn boundary', async t => {
+  const app = harness(t), c = app.add('stopped-flag-fragments');
+  app.store.config.autoWriteup = false;
+  await app.dispatchChallenge(c, true);
+  app.appendDelta(c, 'FLAG: result{first');
+  await app.stopChallenge(c);
+  assert.equal(c.flag, null, 'stop must not confirm an incomplete line');
+  await app.feedChallenge(c, 'different followup');
+  app.appendDelta(c, 'second}\n');
+  assert.equal(c.flag, null, 'different turns are not a single FLAG protocol line');
+});
+
 for (const nextTurn of ['redispatch', 'continuation']) {
   test(`late continuation failure cannot interrupt a newer ${nextTurn}`, async t => {
     const app = harness(t), c = app.add('late-feed-' + nextTurn);
@@ -2289,6 +2315,56 @@ test('automatic writeup without delivery resets its latch and can retry', async 
   assert.equal(sends, 2); assert.equal(c.wpFed, true);
 });
 
+for (const executor of ['local', 'srv1']) {
+  test('automatic writeup waits for attachment uploads on ' + executor, async t => {
+    const app = executor === 'local' ? harness(t) : remoteHarness(t);
+    const c = app.add('writeup-upload-' + executor); c.executor = executor;
+    const dispatching = app.dispatchChallenge(c, true);
+    const run = executor === 'local' ? null : await app.drainUntilRun();
+    await dispatching;
+    if (run) run.proc.stdout.emit('data', JSON.stringify({ type: 'system', subtype: 'init', session_id: 'eng-upload' }) + '\n');
+    await api(app, 'GET', '/api/state');
+    const upload = delayedBody(app, 'PUT', `/api/challenges/${c.id}/attachments?name=extra.bin`, 'partial');
+    await tick(); await tick();
+    app.appendDelta(c, 'FLAG: result{upload}\n');
+    if (run) { run.proc.closed = true; run.proc.emit('close', 0, null); }
+    else app.turnCompleted(c);
+    await tick();
+    const startedDuringUpload = c.wpFed;
+    upload.request.end(' complete'); assert.equal(await upload.response, 200);
+    assert.equal(startedDuringUpload, false, 'cleanup must wait for all attachment bytes');
+    if (run) await app.drainUntilRun();
+    await tick();
+    assert.equal(c.wpFed, true); assert.equal(c.status, 'running');
+  });
+}
+
+test('automatic writeup restores its latch when continuation fails before a turn starts', async t => {
+  const app = harness(t), c = app.add('writeup-unavailable');
+  await app.dispatchChallenge(c, true);
+  app.appendDelta(c, 'FLAG: result{unavailable}\n');
+  app.zc.down = true;
+  app.turnCompleted(c);
+  app.zc.down = false;
+  c.executor = 'missing';
+  app.autoWriteup(c);
+  await tick();
+  assert.equal(c.wpFed, false);
+});
+
+test('finishing an upload cannot restart an explicitly stopped writeup', async t => {
+  const app = harness(t), c = app.add('stopped-upload-writeup');
+  await app.dispatchChallenge(c, true);
+  await api(app, 'GET', '/api/state');
+  const upload = delayedBody(app, 'PUT', `/api/challenges/${c.id}/attachments?name=extra.bin`, 'partial');
+  await tick(); await tick();
+  app.appendDelta(c, 'FLAG: result{stopped_upload}\n'); app.turnCompleted(c);
+  await app.stopChallenge(c);
+  upload.request.end(' complete'); assert.equal(await upload.response, 200);
+  await tick();
+  assert.equal(c.status, 'failed'); assert.equal(c.wpFed, false);
+});
+
 test('late automatic writeup failures cannot reset a newer same-session turn latch', async t => {
   const app = harness(t), c = app.add('same-session-writeup-latch'), original = app.zc.req, release = deferred();
   await app.dispatchChallenge(c, true);
@@ -2593,6 +2669,19 @@ test('restart folds stale executor ids back to local', t => {
   assert.equal(app.store.challenges.find(x => x.id === c.id)?.executor, 'local');
 });
 
+test('removing an executor leaves its saved cards editable and locally dispatchable', async t => {
+  const app = harness(t), c = app.add('removed-executor');
+  c.executor = 'removed'; c.engine = 'claude'; c.sessionId = 'r_previous'; c.status = 'solved';
+  c.flag = 'result{previous}'; c.remoteSession = { id: 'eng-previous', executor: 'removed', engine: 'claude', dir: c.dir };
+  app.store._save('challenges.json', app.store.challenges); app.store.load();
+  const restored = app.store.challenges.find(x => x.id === c.id);
+  assert.equal((await api(app, 'PUT', `/api/challenges/${c.id}`, { desc: 'updated' })).status, 200);
+  assert.equal(restored.sessionId, null); assert.equal(restored.remoteSession, null);
+  assert.equal(restored.flag, 'result{previous}', 'migration must preserve recorded results');
+  assert.equal((await api(app, 'POST', `/api/challenges/${c.id}/dispatch`, { force: true })).status, 200);
+  assert.ok(restored.sessionId.startsWith('sess_'));
+});
+
 test('dispatch rejects an unconfigured executor without queueing', async t => {
   const app = harness(t);
   const c = app.add('executor-ghost');
@@ -2620,7 +2709,8 @@ test('executor config validation rejects unsafe or duplicate entries', async t =
     [{ ...EXEC_CFG, type: 'shell' }],
     [{ ...EXEC_CFG, host: 'bad host;' }],
     [{ ...EXEC_CFG, user: 'u;rm' }],
-    [{ ...EXEC_CFG, keyPath: '' }],
+    [{ ...EXEC_CFG, keyPath: 'x'.repeat(301) }],
+    ...[0, 65536, 1.5, 'invalid'].map(port => [{ ...EXEC_CFG, port }]),
     [{ ...EXEC_CFG, maxSlots: 9 }],
     [{ ...EXEC_CFG, engines: ['nmap'] }],
     [{ ...EXEC_CFG, remoteRoot: '/etc/../root' }],
@@ -2634,6 +2724,96 @@ test('executor config validation rejects unsafe or duplicate entries', async t =
   assert.equal(ok.status, 200);
   assert.equal(app.store.config.executors.length, 1);
   assert.deepEqual([...app.store.config.executors[0].engines], ['claude', 'codex']); // vm realm 数组需展开到宿主再比
+});
+
+test('executors accept a custom SSH port and default authentication without a key file', async t => {
+  const app = harness(t);
+  const result = await api(app, 'PUT', '/api/config', { executors: [{ ...EXEC_CFG, port: 2222, keyPath: '' }] });
+  assert.equal(result.status, 200);
+  const saved = app.store.config.executors[0];
+  assert.equal(saved.port, 2222); assert.equal(saved.keyPath, '');
+  const ex = new app.RemoteCliExecutor(saved), args = [...ex.sshArgs('true')];
+  assert.equal(args[args.indexOf('-p') + 1], '2222');
+  assert.equal(args.includes('-i'), false);
+  assert.match(args.at(-1), /\.config\/ctf-ops\/env/);
+  assert.ok(args.at(-1).endsWith('\ntrue'));
+  const previous = new app.RemoteCliExecutor(EXEC_CFG), previousArgs = [...previous.sshArgs('true')];
+  assert.equal(previousArgs[previousArgs.indexOf('-p') + 1], '22');
+  assert.equal(previousArgs[previousArgs.indexOf('-i') + 1], EXEC_CFG.keyPath);
+});
+
+test('remote health distinguishes a working SSH connection from missing model login', async t => {
+  const app = remoteHarness(t);
+  app.ex.exec = async () => JSON.stringify({ claude: 'unauthenticated', codex: 'ready' });
+  await app.ex.probeAlive();
+  const response = await api(app, 'GET', '/api/state');
+  const remote = response.body.executors.find(e => e.id === 'srv1');
+  assert.equal(remote.ok, true);
+  assert.deepEqual(remote.engineStatus, { claude: 'unauthenticated', codex: 'ready' });
+  const c = app.add('missing-remote-login'); c.executor = 'srv1'; c.engine = 'claude';
+  await assert.rejects(app.dispatchChallenge(c, true), /登录|认证/);
+  assert.equal(c.status, 'draft'); assert.equal(app.spawned.length, 0);
+});
+
+test('explicit executor rechecks refresh login status and preserve SSH failures', async t => {
+  const app = remoteHarness(t);
+  app.ex.exec = async () => JSON.stringify({ claude: 'ready', codex: 'unauthenticated' });
+  let response = await api(app, 'POST', '/api/executors/srv1/probe', {});
+  assert.equal(response.status, 200); assert.equal(response.body.engineStatus.claude, 'ready');
+  app.ex.exec = async () => { throw new Error('fixture connection refused'); };
+  response = await api(app, 'POST', '/api/executors/srv1/probe', {});
+  assert.equal(response.status, 200); assert.equal(response.body.ok, false);
+  assert.match(response.body.error, /connection refused/);
+  assert.equal((await api(app, 'POST', '/api/executors/missing/probe', {})).status, 404);
+});
+
+test('remote health retries after a missing helper and coalesces simultaneous checks', async t => {
+  const app = remoteHarness(t), helper = path.join(app.root, 'remote', 'health.py');
+  const saved = fs.readFileSync(helper);
+  fs.unlinkSync(helper);
+  await app.ex.probeAlive();
+  assert.equal(app.ex.down, true);
+  fs.writeFileSync(helper, saved);
+  const gate = deferred(); let calls = 0;
+  app.ex.exec = async () => { calls++; await gate.promise; return '{"claude":"ready","codex":"ready"}'; };
+  const first = app.ex.probeAlive(), second = app.ex.probeAlive();
+  gate.resolve(); await Promise.all([first, second]);
+  assert.equal(calls, 1); assert.equal(app.ex.down, false);
+  await app.ex.probeAlive();
+  assert.equal(calls, 2, 'a completed check must not be cached forever');
+});
+
+test('remote health accepts API configuration without returning secrets or crashing on scalar JSON', () => {
+  const script = `import contextlib,io,os,runpy,sys
+from unittest.mock import patch
+from types import SimpleNamespace
+output=io.StringIO()
+with contextlib.redirect_stdout(output):
+ health=runpy.run_path(sys.argv[1])
+check=health['check']
+for engine,key in [('claude','ANTHROPIC_API_KEY'),('claude','ANTHROPIC_AUTH_TOKEN'),('codex','CODEX_API_KEY')]:
+ with patch.dict(os.environ,{key:'fixture-secret-value'},clear=True),patch('shutil.which',return_value='/bin/cli'),patch('subprocess.run',side_effect=AssertionError('API config should not need login lookup')):
+  assert check(engine)=='ready', (engine,key)
+with patch.dict(os.environ,{},clear=True),patch('shutil.which',return_value='/bin/cli'),patch('subprocess.run',return_value=SimpleNamespace(returncode=1,stdout='null',stderr='')):
+ assert check('claude')=='unknown'
+with patch.dict(os.environ,{},clear=True),patch('shutil.which',return_value='/bin/cli'),patch('subprocess.run',return_value=SimpleNamespace(returncode=1,stdout='{"loggedIn":false}',stderr='')):
+ assert check('claude')=='unauthenticated'
+assert 'fixture-secret-value' not in output.getvalue()
+`;
+  const result = require('node:child_process').spawnSync('python', ['-c', script, path.join(__dirname, '..', 'remote', 'health.py')], { encoding: 'utf8', timeout: 10000 });
+  assert.equal(result.status, 0, result.stderr || result.error?.message);
+});
+
+test('remote runner rejects malformed Unicode before starting an engine', () => {
+  const script = `import io,json,runpy,sys,unittest
+from unittest.mock import patch
+main=runpy.run_path(sys.argv[1])['main']
+stdin=io.TextIOWrapper(io.BytesIO(json.dumps(chr(0xd800)).encode()+bytes([10])))
+with patch.object(sys,'stdin',stdin),patch('subprocess.Popen',side_effect=AssertionError('invalid prompt must not start a child')):
+ with unittest.TestCase().assertRaises(UnicodeEncodeError): main()
+`;
+  const result = require('node:child_process').spawnSync('python', ['-c', script, path.join(__dirname, '..', 'remote', 'run.py')], { encoding: 'utf8', timeout: 10000 });
+  assert.equal(result.status, 0, result.stderr || result.error?.message);
 });
 
 test('state exposes per-executor health and slots', async t => {
@@ -2675,6 +2855,47 @@ test('editing a challenge can switch executors but not mid-turn', async t => {
   assert.equal(c.executor, 'srv1');
 });
 
+test('switching a remote session executor detaches its identity and preserves its log', async t => {
+  const app = remoteHarness(t);
+  const c = app.add('executor-reuse-edit'); c.executor = 'srv1'; c.engine = 'claude';
+  c.status = 'idle'; c.sessionId = 'r_saved';
+  c.remoteSession = { id: 'eng-saved', executor: 'srv1', engine: 'claude', dir: c.dir };
+  fs.writeFileSync(path.join(app.root, 'tasks', c.dir, 'session.log'), 'previous evidence');
+  const r = await api(app, 'PUT', '/api/challenges/' + c.id, { executor: 'local' });
+  assert.equal(r.status, 200);
+  assert.equal(c.executor, 'local');
+  assert.equal(c.sessionId, null);
+  assert.equal(c.remoteSession, null);
+  assert.equal(c.status, 'draft');
+  assert.equal(fs.readFileSync(path.join(app.root, 'tasks', c.dir, 'session.log'), 'utf8'), 'previous evidence');
+});
+
+test('invalid engine edits do not partially switch executors', async t => {
+  const app = remoteHarness(t), c = app.add('atomic-engine-edit');
+  const r = await api(app, 'PUT', '/api/challenges/' + c.id, { executor: 'srv1', engine: 'invalid' });
+  assert.equal(r.status, 400);
+  assert.equal(c.executor, 'local');
+});
+
+for (const action of ['edit', 'dispatch']) {
+  test('a busy remote task cannot change its engine through ' + action, async t => {
+    const app = remoteHarness(t), c = app.add('busy-engine-' + action);
+    c.executor = 'srv1'; c.engine = 'claude'; c.status = 'running'; c.sessionId = 'r_busy';
+    const r = await api(app, action === 'edit' ? 'PUT' : 'POST', '/api/challenges/' + c.id + (action === 'edit' ? '' : '/dispatch'), { engine: 'codex' });
+    assert.equal(r.status, 409);
+    assert.equal(c.engine, 'claude');
+  });
+}
+
+test('invalid executor edits do not rename the task first', async t => {
+  const app = remoteHarness(t), c = app.add('atomic-edit');
+  const r = await api(app, 'PUT', '/api/challenges/' + c.id, { title: 'renamed-first', executor: 'ghost' });
+  assert.equal(r.status, 400);
+  assert.equal(c.title, 'atomic-edit');
+  assert.ok(fs.existsSync(path.join(app.root, 'tasks', 'atomic-edit')));
+  assert.ok(!fs.existsSync(path.join(app.root, 'tasks', 'renamed-first')));
+});
+
 test('reconcile marks remote running cards interrupted after restart', async t => {
   const app = harness(t);
   app.store.config.executors = [{ ...EXEC_CFG }];
@@ -2687,6 +2908,34 @@ test('reconcile marks remote running cards interrupted after restart', async t =
   assert.equal(local.status, 'idle');         // local 走正常 subscribe 对账
 });
 
+test('remote restart recovery does not wait for the local app server', t => {
+  const app = remoteHarness(t), c = app.add('remote-startup-recover');
+  c.executor = 'srv1'; c.status = 'running'; c.sessionId = 'r_old';
+  app.zc.down = true;
+  app.ex.probeAlive = async () => {};
+  app.startupRemoteExecutors();
+  assert.equal(c.status, 'interrupted');
+});
+
+test('remote startup restores queued jobs while the local server is down', t => {
+  const app = remoteHarness(t), c = app.add('remote-startup-queue');
+  c.executor = 'srv1'; c.status = 'queued';
+  app.zc.down = true; app.ex.probeAlive = async () => {};
+  app.startupRemoteExecutors();
+  assert.deepEqual([...app.queue], [c.id]);
+});
+
+test('saved executor settings leave runtime routing and advertised capacity consistent until restart', async t => {
+  const app = remoteHarness(t);
+  const changed = { ...app.store.config.executors[0], host: '192.0.2.20', engines: ['codex'], maxSlots: 8 };
+  assert.equal((await api(app, 'PUT', '/api/config', { executors: [changed] })).status, 200);
+  const state = (await api(app, 'GET', '/api/state')).body;
+  assert.equal(state.executors.find(x => x.id === 'srv1').slots, 2);
+  assert.equal(state.config.executors.find(x => x.id === 'srv1').host, '192.0.2.10');
+  assert.equal(state.config.savedExecutors[0].host, '192.0.2.20');
+  assert.equal((await api(app, 'GET', '/api/config')).body.executors[0].host, '192.0.2.20');
+});
+
 // --- 远程执行器(M2):假 ssh/tar 桩覆盖派发→流式→收尾→续喂→停止 ---
 const tick = () => new Promise(r => setImmediate(r));
 
@@ -2697,6 +2946,7 @@ function remoteHarness(t) {
       const proc = childFixture();
       proc.command = cmd; proc.args = args; proc.closed = false;
       spawned.push(proc);
+      setImmediate(() => { if (!proc.killed) proc.emit('spawn'); });
       return proc;
     },
   });
@@ -2740,6 +2990,12 @@ async function remoteDispatch(app, title) {
   return { c, dispatching, run };
 }
 
+async function remoteFeed(app, c, text) {
+  const feeding = app.feedChallenge(c, text);
+  await app.drainUntilRun();
+  await feeding;
+}
+
 test('remote dispatch streams claude events, catches the flag and pulls artifacts', async t => {
   const app = remoteHarness(t);
   app.store.config.autoWriteup = false; // WP 自动续喂有独立测试,这里聚焦派发链路
@@ -2767,6 +3023,18 @@ test('remote dispatch streams claude events, catches the flag and pulls artifact
   assert.ok((c.timeline || []).some(e => e.event === 'artifacts-pulled'), JSON.stringify(c.timeline.slice(-4)));
 });
 
+test('remote turns frame the full prompt and keep the cancellation channel open', async t => {
+  const app = remoteHarness(t), { c, dispatching, run } = await remoteDispatch(app, 'remote-prompt-control');
+  await dispatching;
+  const input = run.proc.stdin.read().toString('utf8');
+  const prompt = JSON.parse(input);
+  assert.equal(typeof prompt, 'string'); assert.ok(prompt.includes(c.title));
+  assert.equal(run.proc.stdin.writableEnded, false);
+  assert.match(run.proc.args.at(-1), /exec python3 -u -c/);
+  await app.stopChallenge(c);
+  assert.equal(run.proc.killed, true);
+});
+
 test('remote feed resumes the engine session in a new process', async t => {
   const app = remoteHarness(t);
   const { c, dispatching, run } = await remoteDispatch(app, 'remote-resume');
@@ -2776,7 +3044,7 @@ test('remote feed resumes the engine session in a new process', async t => {
   await tick(); await tick();
   assert.equal(c.status, 'idle');
   await app.drain(); await dispatching;
-  await app.feedChallenge(c, '靶机已上线: http://10.0.0.9/');
+  await remoteFeed(app, c, '靶机已上线: http://10.0.0.9/');
   const run2 = app.ex.runs.get(c.id);
   assert.ok(run2, '续喂应启动新回合进程');
   assert.match(run2.proc.args.join(' '), /'--resume' 'eng-sid-2'/);
@@ -2838,6 +3106,420 @@ test('remote engine selection reaches the command line', async t => {
   await dispatching;
 });
 
+test('codex captures thread.started ids and puts resume before its stdin prompt', async t => {
+  const app = remoteHarness(t);
+  const c = app.add('remote-codex-resume');
+  c.executor = 'srv1'; c.engine = 'codex';
+  const dispatching = app.dispatchChallenge(c);
+  const run = await app.drainUntilRun();
+  run.proc.stdout.emit('data', JSON.stringify({ type: 'thread.started', thread_id: 'thread-1' }) + '\n');
+  await tick();
+  run.proc.closed = true; run.proc.emit('close', 0, null);
+  await tick(); await tick(); await app.drain(); await dispatching;
+  assert.equal(app.sessions.get(c.sessionId).remoteSid, 'thread-1');
+
+  await remoteFeed(app, c, '继续');
+  const resumed = app.ex.runs.get(c.id);
+  assert.ok(resumed);
+  const command = resumed.proc.args[resumed.proc.args.length - 1];
+  assert.match(command, /codex 'exec' '--json'.*'resume' 'thread-1' '-'/);
+  assert.ok(command.indexOf("'resume'") < command.indexOf("'-'"));
+  resumed.proc.closed = true; resumed.proc.emit('close', 0, null);
+  await tick();
+});
+
+test('remote sessions interrupted by restart can resume with their saved engine id', async t => {
+  const app = remoteHarness(t);
+  const { c, dispatching, run } = await remoteDispatch(app, 'remote-restart-resume');
+  run.proc.stdout.emit('data', JSON.stringify({ type: 'system', subtype: 'init', session_id: 'eng-sid-restart' }) + '\n');
+  await tick();
+  run.proc.closed = true; run.proc.emit('close', 0, null);
+  await tick(); await tick(); await app.drain(); await dispatching;
+  c.status = 'running';
+  await app.reconcile();
+  assert.equal(c.status, 'interrupted');
+  await remoteFeed(app, c, '重启后继续');
+  const resumed = app.ex.runs.get(c.id);
+  assert.ok(resumed);
+  assert.match(resumed.proc.args.join(' '), /'--resume' 'eng-sid-restart'/);
+  resumed.proc.closed = true; resumed.proc.emit('close', 0, null);
+  await tick();
+});
+
+test('remote resume identity survives stopping, tracker release and a real store reload', async t => {
+  const app = remoteHarness(t);
+  const { c, dispatching, run } = await remoteDispatch(app, 'remote-durable-id');
+  await dispatching;
+  run.proc.stdout.emit('data', JSON.stringify({ type: 'system', subtype: 'init', session_id: 'eng-durable' }) + '\n');
+  await app.stopChallenge(c);
+  app.flushAllLogs(); app.flushAllLogs();
+  app.flushState(); app.sessions.clear(); app.store.load();
+  const restored = app.store.challenges.find(x => x.id === c.id);
+  await remoteFeed(app, restored, 'resume after restart');
+  assert.match(app.ex.runs.get(c.id).proc.args.join(' '), /'--resume' 'eng-durable'/);
+});
+
+for (const event of ['local-death', 'reconcile', 'stale-check']) {
+  test('a live remote run remains active during ' + event, async t => {
+    const app = remoteHarness(t);
+    const { c, dispatching, run } = await remoteDispatch(app, 'remote-isolation-' + event);
+    await dispatching;
+    const tracked = app.sessions.get(c.sessionId);
+    if (event === 'local-death') app.zc.onDeath();
+    if (event === 'reconcile') await app.reconcile();
+    if (event === 'stale-check') {
+      app.store._reconciledAt = Date.now() - 300000;
+      tracked.seenEventAt = Date.now() - 300000;
+      app.correctStaleRunning();
+    }
+    assert.equal(c.status, 'running');
+    assert.equal(app.sessions.get(c.sessionId), tracked);
+    assert.equal(tracked.turnOpen, true);
+    assert.equal(app.ex.runs.get(c.id), run);
+  });
+}
+
+for (const engine of ['claude', 'codex']) {
+  test('remote complete messages preserve flag line boundaries for ' + engine, async t => {
+    const app = remoteHarness(t); app.store.config.autoWriteup = false;
+    const c = app.add('remote-message-boundary-' + engine); c.executor = 'srv1'; c.engine = engine;
+    const dispatching = app.dispatchChallenge(c), run = await app.drainUntilRun();
+    await dispatching;
+    for (const text of ['analysis completed', 'FLAG: result{message-boundary}']) {
+      const message = engine === 'claude' ? { type: 'assistant', message: { content: [{ type: 'text', text }] } }
+        : { type: 'item.completed', item: { type: 'agent_message', text } };
+      run.proc.stdout.emit('data', JSON.stringify(message) + '\n');
+    }
+    assert.equal(c.flag, 'result{message-boundary}');
+  });
+}
+
+test('remote transfer never replaces an uploaded AGENTS.md attachment', async t => {
+  const app = remoteHarness(t), c = app.add('remote-rules-attachment'); c.executor = 'srv1';
+  const file = path.join(app.root, 'tasks', c.dir, 'AGENTS.md');
+  fs.writeFileSync(file, 'original attachment');
+  c.attachments.push({ origName: 'AGENTS.md', diskPath: 'tasks/' + c.dir + '/AGENTS.md', size: 19 });
+  const result = app.dispatchChallenge(c).then(() => null, e => e);
+  await app.drain();
+  assert.equal((await result)?.status, 400);
+  assert.equal(fs.readFileSync(file, 'utf8'), 'original attachment');
+});
+
+test('remote transfer rejects linked rule files before modifying their target', async t => {
+  const app = remoteHarness(t), c = app.add('remote-rules-link'); c.executor = 'srv1';
+  const outside = path.join(app.root, 'outside.txt'); fs.writeFileSync(outside, 'keep');
+  fs.linkSync(outside, path.join(app.root, 'tasks', c.dir, 'AGENTS.md'));
+  const result = app.dispatchChallenge(c).then(() => null, e => e);
+  await app.drain();
+  assert.equal((await result)?.status, 403);
+  assert.equal(fs.readFileSync(outside, 'utf8'), 'keep');
+});
+
+test('remote transfer sends replacement attachments even when their size is unchanged', async t => {
+  const app = remoteHarness(t), c = app.add('remote-same-size'); c.executor = 'srv1';
+  const file = path.join(app.root, 'tasks', c.dir, 'input.bin'); fs.writeFileSync(file, 'first');
+  c.attachments.push({ origName: 'input.bin', diskPath: 'tasks/' + c.dir + '/input.bin', size: 5 });
+  const first = app.ex.prepareWorkspace(c); await app.drain(); await first;
+  const before = app.spawned.length;
+  fs.writeFileSync(file, 'other');
+  const second = app.ex.prepareWorkspace(c); await app.drain(); await second;
+  assert.ok(app.spawned.length > before, 'updated bytes must be transferred');
+});
+
+test('remote continuation transfers newly uploaded bytes before starting the engine', async t => {
+  const app = remoteHarness(t), c = app.add('remote-feed-attachment');
+  c.executor = 'srv1'; c.status = 'idle'; c.sessionId = 'r_resume';
+  c.remoteSession = { id: 'eng-resume', executor: 'srv1', engine: 'claude', dir: c.dir };
+  assert.equal((await api(app, 'PUT', `/api/challenges/${c.id}/attachments?name=input.bin`, 'new bytes')).status, 200);
+  let pushed = null;
+  app.ex.exec = async () => {};
+  app.ex.transfer = async (cmd, args) => {
+    assert.equal(cmd, 'tar');
+    assert.ok(args.includes('input.bin'));
+    pushed = fs.readFileSync(path.join(args[1], 'input.bin'), 'utf8');
+  };
+  await app.feedChallenge(c, 'analyze the new attachment');
+  assert.equal(pushed, 'new bytes', 'continuation must see current local attachments');
+  assert.ok(app.ex.runs.has(c.id));
+});
+
+test('remote continuation rejects an unfinished attachment upload', async t => {
+  const app = remoteHarness(t), c = app.add('remote-feed-uploading');
+  c.executor = 'srv1'; c.status = 'idle'; c.sessionId = 'r_resume';
+  c.remoteSession = { id: 'eng-resume', executor: 'srv1', engine: 'claude', dir: c.dir };
+  await api(app, 'GET', '/api/state');
+  const upload = delayedBody(app, 'PUT', `/api/challenges/${c.id}/attachments?name=input.bin`, 'partial');
+  await tick(); await tick();
+  const result = app.feedChallenge(c, 'continue').then(() => null, e => e);
+  upload.request.end(' remainder');
+  assert.equal(await upload.response, 200);
+  assert.equal((await result)?.status, 409);
+  assert.equal(c.status, 'idle');
+});
+
+test('remote attachment synchronization survives reconciliation and blocks edits until a stop settles', async t => {
+  const app = remoteHarness(t), c = app.add('remote-feed-sync-stop');
+  c.executor = 'srv1'; c.status = 'idle'; c.sessionId = 'r_resume';
+  c.remoteSession = { id: 'eng-resume', executor: 'srv1', engine: 'claude', dir: c.dir };
+  await api(app, 'PUT', `/api/challenges/${c.id}/attachments?name=input.bin`, 'original');
+  const pending = deferred(); app.ex.prepareWorkspace = () => pending.promise;
+  const feeding = app.feedChallenge(c, 'continue');
+  await app.reconcile();
+  assert.equal(c.status, 'running');
+  assert.equal((await api(app, 'PUT', `/api/challenges/${c.id}/attachments?name=input.bin`, 'replacement')).status, 409);
+  assert.equal((await api(app, 'DELETE', `/api/challenges/${c.id}/attachments/0`)).status, 409);
+  await app.stopChallenge(c);
+  pending.resolve(); await feeding;
+  assert.equal(c.status, 'failed'); assert.equal(app.ex.runs.size, 0);
+  assert.equal(fs.readFileSync(path.join(app.root, 'tasks', c.dir, 'input.bin'), 'utf8'), 'original');
+});
+
+test('failed continuation attachment synchronization preserves the resumable session', async t => {
+  const app = remoteHarness(t), c = app.add('remote-feed-sync-failure');
+  c.executor = 'srv1'; c.status = 'idle'; c.sessionId = 'r_resume';
+  c.remoteSession = { id: 'eng-resume', executor: 'srv1', engine: 'claude', dir: c.dir };
+  app.ex.prepareWorkspace = async () => { throw new Error('fixture upload failure'); };
+  await assert.rejects(app.feedChallenge(c, 'continue'), /fixture upload failure/);
+  assert.equal(c.status, 'idle'); assert.equal(c.remoteSession.id, 'eng-resume');
+  assert.equal(app.sessions.get(c.sessionId).turnOpen, false);
+  assert.equal(app.spawned.length, 0);
+});
+
+test('artifact pull cannot overwrite a file through a nested directory junction', async t => {
+  const app = harness(t), c = app.add('remote-nested-link');
+  const ex = new app.RemoteCliExecutor(EXEC_CFG);
+  const source = path.join(app.root, 'source'), outside = path.join(app.root, 'outside');
+  const target = path.join(app.root, 'tasks', c.dir, 'artifacts', 'remote-' + ex.id);
+  fs.mkdirSync(path.join(source, 'sub'), { recursive: true });
+  fs.mkdirSync(outside); fs.mkdirSync(target, { recursive: true });
+  fs.writeFileSync(path.join(source, 'sub', 'keep.txt'), 'remote artifact');
+  fs.writeFileSync(path.join(outside, 'keep.txt'), 'original outside');
+  fs.symlinkSync(outside, path.join(target, 'sub'), 'junction');
+  const archive = path.join(app.root, 'fixture.tar');
+  const packed = require('node:child_process').spawnSync('tar', ['-C', source, '-cf', archive, '.'], { windowsHide: true });
+  assert.equal(packed.status, 0, String(packed.stderr));
+  const transfer = ex.transfer.bind(ex);
+  ex.transfer = (cmd, args, dest, destArgs) => transfer(process.execPath,
+    ['-e', "process.stdout.end(require('fs').readFileSync(process.argv[1]))", archive], dest, destArgs);
+  const error = await ex.pullArtifacts(c).then(() => null, e => e);
+  assert.equal(fs.readFileSync(path.join(outside, 'keep.txt'), 'utf8'), 'original outside');
+  assert.equal(error?.status, 403);
+});
+
+for (const action of ['rename', 'delete', 'executor', 'feed', 'redispatch']) {
+  test('artifact pull is serialized with ' + action, async t => {
+    const app = remoteHarness(t), { c, dispatching, run } = await remoteDispatch(app, 'remote-pull-' + action);
+    await dispatching;
+    run.proc.stdout.emit('data', JSON.stringify({ type: 'system', subtype: 'init', session_id: 'eng-pull' }) + '\n');
+    const pending = deferred(); app.ex.pullArtifacts = () => pending.promise;
+    run.proc.closed = true; run.proc.emit('close', 0, null);
+    if (action === 'rename') {
+      const result = await api(app, 'PUT', `/api/challenges/${c.id}`, { title: 'renamed' });
+      assert.equal(result.status, 409);
+    } else if (action === 'delete') {
+      const result = await api(app, 'DELETE', `/api/challenges/${c.id}?purgeDir=1`);
+      assert.equal(result.status, 409);
+    } else if (action === 'executor') {
+      const result = await api(app, 'PUT', `/api/challenges/${c.id}`, { executor: 'local' });
+      assert.equal(result.status, 409);
+    } else {
+      const feeding = action === 'feed' ? app.feedChallenge(c, 'continue') : app.dispatchChallenge(c, true);
+      await tick(); await tick();
+      assert.equal(app.ex.runs.size, 0, 'next engine must wait for artifact transfer');
+      pending.resolve();
+      await app.drainUntilRun(); await feeding;
+      assert.ok(app.ex.runs.has(c.id));
+    }
+    pending.resolve(); await tick();
+  });
+}
+
+test('remote artifact pull rejects a junction outside the task directory', async t => {
+  const app = remoteHarness(t), c = app.add('remote-artifact-link');
+  const outside = path.join(app.root, 'outside'); fs.mkdirSync(outside);
+  fs.symlinkSync(outside, path.join(app.root, 'tasks', c.dir, 'artifacts'), 'junction');
+  const result = app.ex.pullArtifacts(c).then(() => null, e => e);
+  await app.drain();
+  assert.equal((await result)?.status, 403);
+  assert.deepEqual(fs.readdirSync(outside), []);
+});
+
+test('remote ssh stdin failures interrupt one run without an uncaught exception', async t => {
+  const app = remoteHarness(t), { c, dispatching, run } = await remoteDispatch(app, 'remote-epipe');
+  await dispatching;
+  assert.doesNotThrow(() => run.proc.stdin.emit('error', new Error('fixture EPIPE')));
+  assert.equal(c.status, 'interrupted');
+  assert.ok(run.proc.killed);
+});
+
+test('remote paths expand the home directory and codex can write in a non-git task', async t => {
+  const app = remoteHarness(t), c = app.add('remote path'); c.engine = 'codex';
+  const { proc } = await app.ex.spawnTurn(c, 'fixture');
+  const command = proc.args.at(-1);
+  assert.ok(command.includes('\ncd "$HOME"/\'ctf/remote path\' &&'), command);
+  assert.match(command, /'--skip-git-repo-check'/);
+  assert.match(command, /'--sandbox' 'workspace-write'/);
+});
+
+for (const direction of ['push', 'pull']) {
+  test('remote ' + direction + ' waits for both processes and reports an upstream failure', async t => {
+    const app = remoteHarness(t), c = app.add('remote-transfer-' + direction);
+    let settled = false;
+    const result = (direction === 'push' ? app.ex.prepareWorkspace(c) : app.ex.pullArtifacts(c))
+      .then(() => { settled = true; return null; }, e => { settled = true; return e; });
+    if (direction === 'push') {
+      app.spawned[0].emit('close', 0, null);
+      await tick();
+    }
+    const [source, destination] = app.spawned.slice(-2);
+    destination.emit('close', 0, null);
+    await tick();
+    assert.equal(settled, false, 'destination exit alone cannot prove transfer success');
+    source.emit('close', 1, null);
+    assert.ok(await result, 'source failure must reject the transfer');
+  });
+}
+
+test('remote exec handles stdin errors without leaking a live child', async t => {
+  const app = remoteHarness(t);
+  const pending = app.ex.exec('true', 12000, 'fixture').then(() => null, e => e);
+  const proc = app.spawned[0];
+  assert.doesNotThrow(() => proc.stdin.emit('error', new Error('fixture pipe error')));
+  assert.ok(await pending);
+  assert.ok(proc.killed);
+});
+
+test('remote spawn failures roll back the new tracker and preserve the previous resume id', async t => {
+  const app = remoteHarness(t), c = app.add('remote-spawn-failure'); c.executor = 'srv1';
+  c.sessionId = 'r_previous'; c.status = 'idle';
+  c.remoteSession = { id: 'previous-id', executor: 'srv1', engine: 'claude', dir: c.dir };
+  app.ex.spawnTurn = () => { throw new Error('fixture spawn failure'); };
+  const result = app.dispatchChallenge(c).then(() => null, e => e);
+  await app.drain();
+  assert.match((await result).message, /fixture spawn failure/);
+  assert.equal(c.sessionId, 'r_previous');
+  assert.equal(c.remoteSession.id, 'previous-id');
+  assert.equal([...app.sessions.keys()].filter(sid => sid !== 'r_previous').length, 0);
+});
+
+test('asynchronous remote spawn failures preserve the previous resumable session', async t => {
+  const app = remoteHarness(t), c = app.add('remote-async-spawn-failure'); c.executor = 'srv1';
+  c.sessionId = 'r_previous'; c.status = 'idle';
+  c.remoteSession = { id: 'previous-id', executor: 'srv1', engine: 'claude', dir: c.dir };
+  app.ex.prepareWorkspace = async () => {};
+  app.ex.spawn = () => {
+    const child = childFixture();
+    setImmediate(() => child.emit('error', new Error('fixture async spawn failure')));
+    return child;
+  };
+  const result = app.dispatchChallenge(c).then(() => null, e => e);
+  await tick(); await tick();
+  assert.match((await result)?.message || '', /fixture async spawn failure/);
+  assert.equal(c.sessionId, 'r_previous');
+  assert.equal(c.remoteSession.id, 'previous-id');
+});
+
+test('stopping a remote continuation before spawn acknowledgement cannot revive it', async t => {
+  const app = remoteHarness(t), c = app.add('remote-feed-stop-race');
+  c.executor = 'srv1'; c.engine = 'claude'; c.status = 'idle'; c.sessionId = 'r_resume';
+  c.remoteSession = { id: 'eng-resume', executor: 'srv1', engine: 'claude', dir: c.dir };
+  const pending = deferred(), ready = deferred(), proc = childFixture();
+  app.ex.prepareWorkspace = async () => {};
+  app.ex.spawnTurn = () => { ready.resolve(); return pending.promise; };
+  const feeding = app.feedChallenge(c, 'continue');
+  await ready.promise;
+  await app.stopChallenge(c);
+  pending.resolve({ proc, engine: 'claude', prompt: 'continue' });
+  await feeding;
+  assert.equal(c.status, 'failed');
+  assert.equal(app.ex.runs.size, 0);
+  assert.ok(proc.killed);
+});
+
+for (const event of ['SIGINT', 'SIGTERM', 'uncaughtException']) {
+  test('shutdown terminates remote runs on ' + event, async t => {
+    const app = remoteHarness(t), { dispatching, run } = await remoteDispatch(app, 'remote-shutdown-' + event);
+    await dispatching;
+    app.handlers.get(event)(new Error('fixture shutdown'));
+    assert.ok(run.proc.killed);
+    assert.equal(app.ex.runs.size, 0);
+  });
+}
+
+test('remote task failures are interrupted instead of reported idle', async t => {
+  const app = remoteHarness(t), { c, dispatching, run } = await remoteDispatch(app, 'remote-exit-error');
+  await dispatching;
+  run.proc.stderr.emit('data', 'fixture authentication failed');
+  run.proc.closed = true; run.proc.emit('close', 1, null);
+  assert.equal(c.status, 'interrupted');
+  assert.equal(app.sessions.get(c.sessionId).turnOpen, false);
+});
+
+test('a failed remote writeup reports its error while preserving the verified result', async t => {
+  const app = remoteHarness(t), { c, dispatching, run } = await remoteDispatch(app, 'remote-writeup-failure');
+  await dispatching;
+  run.proc.stdout.emit('data', JSON.stringify({ type: 'system', subtype: 'init', session_id: 'eng-writeup' }) + '\n');
+  run.proc.stdout.emit('data', JSON.stringify({ type: 'assistant', message: { content: [{ type: 'text', text: 'FLAG: result{solved}' }] } }) + '\n');
+  run.proc.closed = true; run.proc.emit('close', 0, null);
+  const writeup = await app.drainUntilRun();
+  assert.equal(c.wpFed, true);
+  writeup.proc.stderr.emit('data', 'fixture authentication failed');
+  writeup.proc.closed = true; writeup.proc.emit('close', 1, null);
+  assert.equal(c.flag, 'result{solved}'); assert.equal(c.status, 'solved');
+  assert.match(app.sessions.get(c.sessionId).rb.tail(4000), /fixture authentication failed/);
+  assert.ok(c.timeline.some(e => e.event === 'remote-exit-error'));
+});
+
+test('the transfer pipeline preserves binary bytes using real local child processes', async t => {
+  const app = harness(t), ex = new app.RemoteCliExecutor(EXEC_CFG);
+  const input = path.join(app.root, 'input.bin'), output = path.join(app.root, 'output.bin');
+  const bytes = Buffer.alloc(256 * 1024); for (let i = 0; i < bytes.length; i++) bytes[i] = i % 251;
+  fs.writeFileSync(input, bytes);
+  await ex.transfer(process.execPath, ['-e', "process.stdout.end(require('fs').readFileSync(process.argv[1]))", input],
+    process.execPath, ['-e', "process.stdin.pipe(require('fs').createWriteStream(process.argv[1]))", output]);
+  assert.deepEqual(fs.readFileSync(output), bytes);
+});
+
+for (const mode of ['codex', 'check']) test(`the remote protocol probe supports ${mode} without real SSH`, async t => {
+  const commands = [], inputs = [], output = [];
+  const source = fs.readFileSync(path.join(__dirname, 'remote-cli-probe.cjs'), 'utf8');
+  await vm.runInNewContext(source, {
+    __dirname, setTimeout, clearTimeout, console: { log: value => output.push(value), error() {} },
+    process: { argv: ['node', 'probe', 'srv1', mode], exit: code => { throw new Error('probe exit ' + code); } },
+    require: name => name === 'fs' ? { ...fs, readFileSync: (file, encoding) => file === path.join(__dirname, '..', 'data', 'config.json')
+      ? JSON.stringify({ executors: [{ ...EXEC_CFG, engines: ['codex'] }] }) : fs.readFileSync(file, encoding) }
+      : name === 'child_process' ? { spawn: (cmd, args) => {
+        assert.equal(cmd, 'ssh'); commands.push(args.at(-1));
+        const child = childFixture();
+        child.stdin.on('data', value => inputs.push({ command: args.at(-1), text: value.toString(), closed: () => child.stdin.writableEnded }));
+        setImmediate(() => {
+          child.stdout.emit('data', args.at(-1).includes('def check(engine)')
+            ? '{"claude":"ready","codex":"ready"}\n' : 'non-json fixture\nnull\n' + JSON.stringify({ type: 'thread.started', thread_id: 'probe-thread' }) + '\n');
+          child.emit('close', 0);
+        });
+        return child;
+      } } : require(name),
+  });
+  assert.ok(commands.every(command => command.includes('.config/ctf-ops/env')));
+  assert.ok(output.every(value => !String(value).includes(EXEC_CFG.user + '@')));
+  if (mode === 'check') {
+    assert.equal(inputs.length, 0);
+    assert.ok(commands.every(command => !command.includes('codex exec')));
+    return;
+  }
+  assert.ok(commands.some(command => command.includes("resume 'probe-thread' -")));
+  assert.ok(commands.some(command => command.includes('cd "$HOME"/\'ctf/probe\'')));
+  assert.ok(commands.filter(command => command.includes('codex exec')).every(command => command.includes('--skip-git-repo-check --sandbox workspace-write')));
+  assert.equal(inputs.length, 2);
+  for (const input of inputs) {
+    assert.match(input.command, /start_new_session=True/);
+    assert.equal(typeof JSON.parse(input.text), 'string');
+    assert.equal(input.closed(), false);
+  }
+  assert.ok(output.some(value => String(value).includes('(非JSON) × 1')));
+  assert.ok(output.every(value => !String(value).includes('undefined')));
+});
+
 test('a down remote executor parks its queued items without blocking local', async t => {
   const app = remoteHarness(t);
   app.ex.down = true; // 探活失败
@@ -2850,4 +3532,115 @@ test('a down remote executor parks its queued items without blocking local', asy
   assert.equal(local.status, 'running');
   assert.deepEqual([...app.queue], [remote.id]); // 远程项仍留在队列
   await tick(); await tick();
+});
+
+test('live remote transport and process cleanup', { skip: !process.env.CTF_LIVE_EXECUTORS }, async t => {
+  const config = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'data', 'config.json'), 'utf8'));
+  const quote = value => "'" + String(value).replace(/'/g, "'\\''") + "'";
+  for (const id of process.env.CTF_LIVE_EXECUTORS.split(',')) await t.test(id, async t => {
+    const cfg = config.executors.find(e => e.id === id);
+    assert.ok(cfg, 'requested executor must be configured');
+    let cleanupLocal, cleanupRemote;
+    const app = harness({ after: fn => { cleanupLocal = fn; } }), c = app.add('console-probe-' + require('node:crypto').randomBytes(12).toString('hex'));
+    c.executor = id; c.engine = 'claude'; app.store.config.executors = [cfg];
+    const ex = new app.RemoteCliExecutor(cfg); app.remoteExecutors.set(id, ex);
+    const originalArgs = ex.sshArgs.bind(ex);
+    ex.sshArgs = (cmd, extra = []) => originalArgs(cmd, ['-o', 'UserKnownHostsFile=' + path.join(app.root, 'known-hosts'), ...extra]);
+    t.after(async () => {
+      try { await cleanupRemote?.(); }
+      finally { ex.stop(); await cleanupLocal(); }
+    });
+    await ex.probeAlive();
+    assert.equal(ex.down, false, ex.error);
+    t.diagnostic('SSH reachable; engine login states: ' + JSON.stringify(ex.engineStatus));
+    const remoteDir = ex.remoteShellDir(c);
+    const python = code => ex.exec('python3 -c ' + quote(code) + ' ' + remoteDir, 20000);
+    const cleanup = `import os,pathlib,shutil,signal,sys
+p=pathlib.Path(sys.argv[1])
+assert p.name==${JSON.stringify(c.dir)} and not p.is_symlink()
+if (p/'pids.json').exists():
+ import json
+ for pid in json.loads((p/'pids.json').read_text()):
+  try:
+   if str(p).encode() in pathlib.Path('/proc',str(pid),'cmdline').read_bytes(): os.kill(pid,signal.SIGKILL)
+  except (FileNotFoundError,ProcessLookupError): pass
+if p.exists(): shutil.rmtree(p)
+`;
+    cleanupRemote = () => python(cleanup);
+    await ex.exec(`mkdir -p -- ${remoteDir}`, 20000);
+    await python(`import pathlib,sys
+p=pathlib.Path(sys.argv[1])/'env-home'/'.config'/'ctf-ops'; p.mkdir(parents=True)
+(p/'env').write_text("CTF_OPS_ENV_PROBE='fixture-env-value'\\nprintf 'fixture-do-not-leak'\\n")`);
+    const configuredArgs = ex.sshArgs.bind(ex);
+    ex.sshArgs = (cmd, extra) => {
+      const args = configuredArgs(cmd, extra);
+      args[args.length - 1] = 'HOME=' + remoteDir + '/env-home\n' + args.at(-1);
+      return args;
+    };
+    try {
+      const envResult = await ex.exec('python3 -c ' + quote("import os; assert os.environ.get('CTF_OPS_ENV_PROBE') == 'fixture-env-value'; print('environment-loaded')"), 20000);
+      assert.equal(envResult.trim(), 'environment-loaded', 'sourced config must export values without contaminating transport stdout');
+    } finally { ex.sshArgs = configuredArgs; }
+    t.diagnostic('noninteractive remote environment loading verified');
+    const bytes = require('node:crypto').randomBytes(256 * 1024);
+    const localFile = path.join(app.root, 'tasks', c.dir, 'input.bin'); fs.writeFileSync(localFile, bytes);
+    c.attachments.push({ origName: 'input.bin', diskPath: 'tasks/' + c.dir + '/input.bin', size: bytes.length });
+    await ex.prepareWorkspace(c);
+    const hash = await python(`import hashlib,pathlib,sys
+p=pathlib.Path(sys.argv[1]); data=(p/'input.bin').read_bytes()
+(p/'artifacts').mkdir(exist_ok=True); (p/'artifacts'/'copy.bin').write_bytes(data)
+print(hashlib.sha256(data).hexdigest())`);
+    assert.equal(hash.trim(), require('node:crypto').createHash('sha256').update(bytes).digest('hex'));
+    await ex.pullArtifacts(c);
+    assert.deepEqual(fs.readFileSync(path.join(app.root, 'tasks', c.dir, 'artifacts', 'remote-' + id, 'artifacts', 'copy.bin')), bytes);
+    t.diagnostic('256 KiB binary upload/download verified byte-for-byte');
+
+    const childScript = 'import time\ntime.sleep(120)\n';
+    const engineScript = `#!/usr/bin/env python3
+import json,os,pathlib,signal,subprocess,sys,time
+p=pathlib.Path.cwd()
+if (p/'blocked').exists(): signal.signal(signal.SIGTERM,signal.SIG_IGN)
+else: sys.stdin.read()
+child=subprocess.Popen([sys.executable,str(p/'child.py')])
+(p/'pids.json').write_text(json.dumps([os.getpid(),child.pid]))
+print(json.dumps({'type':'system','subtype':'init','session_id':'fixture-session'}),flush=True)
+time.sleep(120)
+`;
+    await python(`import pathlib,sys
+p=pathlib.Path(sys.argv[1]); (p/'bin').mkdir()
+(p/'bin'/'claude').write_text(${JSON.stringify(engineScript)}); (p/'bin'/'claude').chmod(0o700)
+(p/'child.py').write_text(${JSON.stringify(childScript)})`);
+    const testArgs = ex.sshArgs.bind(ex);
+    ex.sshArgs = (cmd, extra) => testArgs('export PATH=' + remoteDir + '/bin:"$PATH"; ' + cmd, extra);
+    ex.engineStatus = {}; // Only this connection uses the isolated dummy CLI; no model is invoked.
+    await app.dispatchChallenge(c, true);
+    await python(`import pathlib,sys,time
+p=pathlib.Path(sys.argv[1])/'pids.json'
+end=time.monotonic()+8
+while not p.exists() and time.monotonic()<end: time.sleep(.05)
+assert p.exists(), 'dummy engine did not start'`);
+    await app.stopChallenge(c);
+    const checkStopped = () => python(`import json,pathlib,sys,time
+p=pathlib.Path(sys.argv[1]); pids=json.loads((p/'pids.json').read_text())
+def alive(pid):
+ try: return pathlib.Path('/proc',str(pid),'stat').read_text().split(') ')[1].split()[0] != 'Z'
+ except FileNotFoundError: return False
+end=time.monotonic()+8
+while any(alive(pid) for pid in pids) and time.monotonic()<end: time.sleep(.1)
+print(json.dumps([pid for pid in pids if alive(pid)]))`);
+    assert.deepEqual(JSON.parse((await checkStopped()).trim()), [], 'stopping must terminate the remote engine and its child');
+    t.diagnostic('remote engine and child termination verified');
+    await python(`import pathlib,sys
+p=pathlib.Path(sys.argv[1]); (p/'pids.json').unlink(); (p/'blocked').touch()`);
+    const blocked = await ex.spawnTurn(c, 'x'.repeat(512 * 1024));
+    blocked.proc.stdout.resume(); blocked.proc.stderr.resume();
+    blocked.proc.stdin.write(JSON.stringify(blocked.prompt) + '\n');
+    await python(`import pathlib,sys,time
+p=pathlib.Path(sys.argv[1])/'pids.json'; end=time.monotonic()+8
+while not p.exists() and time.monotonic()<end: time.sleep(.05)
+assert p.exists()`);
+    blocked.proc.kill();
+    assert.deepEqual(JSON.parse((await checkStopped()).trim()), [], 'cancellation must force-kill a TERM-resistant engine even when prompt delivery is blocked');
+    t.diagnostic('blocked stdin and TERM-resistant process cleanup verified');
+  });
 });

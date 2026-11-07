@@ -154,7 +154,13 @@ const store = {
     // 在 reconcile 完成前按上次运行的时间戳误判卡片停滞(重启后必须重新对账计时)
     for (const c of this.challenges) for (const k of Object.keys(c)) if (k.startsWith('_')) delete c[k];
     // 老数据回填执行器归属:未标或指向已删除执行器配置的统一回落 local(派发时会再校验)
-    for (const c of this.challenges) if (c.executor !== 'local' && !this.config.executors.some(e => e.id === c.executor)) c.executor = 'local';
+    for (const c of this.challenges) if (c.executor !== 'local' && !this.config.executors.some(e => e.id === c.executor)) {
+      if (c.executor) {
+        c.engine = null; c.sessionId = null; c.remoteSession = null;
+        c.status = c.flag ? 'solved' : 'draft';
+      }
+      c.executor = 'local';
+    }
     this.templates = readJson('templates.json', null) || DEFAULT_TEMPLATES();
     if (!Array.isArray(this.boards) || !Array.isArray(this.challenges) || !this.templates.byBoard)
       throw new Error('data/ 中的板块、题目或模板格式非法，请修复后重启');
@@ -501,21 +507,41 @@ function remoteSafeName(name) {
   if (!REMOTE_SAFE_NAME.test(s) || s.includes('..')) throw httpError(400, `「${name}」含远程执行器不允许的字符(允许:字母数字 _-. 空格)，请改名后派发`);
   return s;
 }
+const shellQuote = value => "'" + String(value).replace(/'/g, "'\\''") + "'";
 
 class RemoteCliExecutor {
   constructor(cfg) {
     this.cfg = cfg;          // 已过 validateExecutors 的配置项
     this.down = true;        // ssh 探活失败标记(pump 跳过该池)
     this.runs = new Map();   // challengeId → { proc, remoteSid, engine, buf }
-    this._wsHash = new Map();// dir → 工作区内容 hash(未变不重推)
+    this.children = new Set();
+    this.engineStatus = {};
+    this.error = '';
   }
   get id() { return this.cfg.id; }
+  spawn(cmd, args) {
+    const proc = spawn(cmd, args, { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+    this.children.add(proc);
+    proc.once('close', () => this.children.delete(proc));
+    return proc;
+  }
+  stop() {
+    this.runs.clear();
+    for (const proc of this.children) try { proc.kill(); } catch {}
+    this.children.clear();
+  }
   sshArgs(remoteCmd, extra = []) {
-    return ['-i', this.cfg.keyPath, '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10',
+    const env = fs.readFileSync(path.join(__dirname, 'remote', 'env.sh'), 'utf8').replace(/\r/g, '');
+    return ['-T', '-p', String(this.cfg.port ?? 22), ...(this.cfg.keyPath ? ['-i', this.cfg.keyPath] : []),
+      '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=2',
       '-o', 'StrictHostKeyChecking=accept-new',
-      ...extra, `${this.cfg.user}@${this.cfg.host}`, remoteCmd];
+      ...extra, `${this.cfg.user}@${this.cfg.host}`, env + '\n' + remoteCmd];
   }
   remoteDir(c) { return `${this.cfg.remoteRoot}/${remoteSafeName(c.dir)}`; }
+  remoteShellDir(c) {
+    const dir = this.remoteDir(c);
+    return dir.startsWith('~/') ? `"$HOME"/'${dir.slice(2)}'` : `'${dir}'`;
+  }
   engineOf(c) {
     const e = c.engine && this.cfg.engines.includes(c.engine) ? c.engine : this.cfg.engines[0];
     if (!e) throw httpError(503, `执行器 ${this.id} 未配置任何引擎`);
@@ -523,107 +549,140 @@ class RemoteCliExecutor {
   }
   // ssh 探活:通则 down=false;60s 定时巡检(设置页健康徽标共用)
   async probeAlive() {
-    try {
-      await this.exec('true', 12000);
-      if (this.down) { this.down = false; sseSend({ type: 'refresh' }); pump(); }
-    } catch {
-      if (!this.down) { this.down = true; sseSend({ type: 'refresh' }); }
-    }
+    if (this.probing) return this.probing;
+    this.probing = Promise.resolve().then(async () => {
+      try {
+        const script = fs.readFileSync(path.join(__dirname, 'remote', 'health.py'), 'utf8');
+        const output = await this.exec('python3 -c ' + shellQuote(script), 30000);
+        this.down = false; this.error = '';
+        let status; try { status = JSON.parse(output.trim().split(/\r?\n/).at(-1)); } catch {}
+        this.engineStatus = Object.fromEntries(this.cfg.engines.map(engine => [engine,
+          ['ready', 'unauthenticated', 'missing', 'unknown'].includes(status?.[engine]) ? status[engine] : 'unknown']));
+      } catch (e) {
+        this.down = true; this.error = String(e.message || e.code || e).slice(0, 300);
+        this.engineStatus = {};
+      } finally { this.probing = null; sseSend({ type: 'refresh' }); pump(); }
+    });
+    return this.probing;
+  }
+  checkEngine(c) {
+    const engine = this.engineOf(c), status = this.engineStatus[engine];
+    if (status === 'unauthenticated') throw httpError(503, `执行器 ${this.id} 的 ${engine} 未配置认证，请在远端配置后重新检测`);
+    if (status === 'missing') throw httpError(503, `执行器 ${this.id} 未安装 ${engine}`);
   }
   exec(remoteCmd, timeoutMs, input) {
     // 一次性 ssh 命令(工作区准备/探活/拉回);行输出不解析,只看退出码
     return new Promise((resolve, reject) => {
       let p;
-      try { p = spawn('ssh', this.sshArgs(remoteCmd), { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true }); }
+      try { p = this.spawn('ssh', this.sshArgs(remoteCmd)); }
       catch (e) { return reject({ code: 'SPAWN', message: 'ssh 启动失败: ' + e.message }); }
-      let err = '';
+      let err = '', output = '';
       p.stderr.setEncoding('utf8'); p.stderr.on('data', d => { err += d; if (err.length > 4000) err = err.slice(-4000); });
-      const timer = setTimeout(() => { try { p.kill(); } catch {} reject({ code: 'TIMEOUT', message: `ssh ${timeoutMs}ms 超时` }); }, timeoutMs);
-      p.on('error', e => { clearTimeout(timer); reject({ code: 'SPAWN', message: 'ssh 启动失败(未安装或不在 PATH): ' + e.message }); });
+      const fail = e => { clearTimeout(timer); try { p.kill(); } catch {} reject(e); };
+      const timer = setTimeout(() => fail({ code: 'TIMEOUT', message: `ssh ${timeoutMs}ms 超时` }), timeoutMs);
+      p.on('error', e => fail({ code: 'SPAWN', message: 'ssh 启动失败(未安装或不在 PATH): ' + e.message }));
+      for (const stream of [p.stdin, p.stdout, p.stderr]) stream.on('error', fail);
+      p.stdout.setEncoding('utf8'); p.stdout.on('data', d => { output = (output + d).slice(-16384); });
       p.on('close', (code, sig) => {
         clearTimeout(timer);
-        if (code === 0) return resolve();
+        if (code === 0) return resolve(output);
         reject({ code: 'SSH', message: `ssh 退出码 ${code ?? sig}` + (err.trim() ? `: ${err.trim().split('\n').slice(-3).join(' | ')}` : '') });
       });
-      if (input != null) { p.stdin.end(input); } else { try { p.stdin.end(); } catch {} }
+      try { p.stdin.end(input); } catch (e) { fail(e); }
     });
   }
-  // 工作区准备:mkdir + tar-over-ssh 推附件与 AGENTS.md(内容 hash 未变跳过)
+  transfer(sourceCmd, sourceArgs, destCmd, destArgs) {
+    return new Promise((resolve, reject) => {
+      const children = [];
+      let err = '', closed = 0, settled = false;
+      const fail = e => {
+        if (settled) return;
+        settled = true; clearTimeout(timer);
+        for (const p of children) try { p.kill(); } catch {}
+        reject(e);
+      };
+      const timer = setTimeout(() => fail(new Error('附件传输超过 10 分钟')), 600000);
+      try {
+        for (const [cmd, args] of [[sourceCmd, sourceArgs], [destCmd, destArgs]]) {
+          const p = this.spawn(cmd, args);
+          children.push(p);
+          p.on('error', fail);
+          for (const stream of [p.stdin, p.stdout, p.stderr]) stream.on('error', fail);
+          p.stderr.setEncoding('utf8'); p.stderr.on('data', d => { err = (err + d).slice(-4000); });
+          p.on('close', code => {
+            if (settled) return;
+            if (code !== 0) return fail(new Error(`${cmd} 传输失败(退出码 ${code}): ${err.trim().slice(-500)}`));
+            if (p === children[0]) children[1].stdin.end();
+            if (++closed === 2) { settled = true; clearTimeout(timer); resolve(); }
+          });
+        }
+        children[0].stdin.end();
+        children[1].stdout.resume();
+        children[0].stdout.pipe(children[1].stdin);
+      } catch (e) { fail(e); }
+    });
+  }
+  // 每次派发/续喂重新推附件；文件名和大小相同不代表内容相同。
   async prepareWorkspace(c) {
-    const dir = remoteSafeName(c.dir);
+    const dir = this.remoteShellDir(c);
     const localDir = checkedTaskDir(c);
-    const agentsPath = path.join(localDir, 'AGENTS.md');
+    if (c.attachments.some(a => path.basename(a.diskPath).toLowerCase() === 'agents.md'))
+      throw httpError(400, 'AGENTS.md 为远程规则保留名称，请将附件改名后派发');
+    for (const a of c.attachments) {
+      remoteSafeName(path.basename(a.diskPath));
+      checkedTaskFile(c, path.resolve(ROOT, a.diskPath));
+    }
+    const agentsPath = checkedTaskWrite(c, 'AGENTS.md');
     fs.writeFileSync(agentsPath, REMOTE_AGENTS_MD); // 本地副本留档(每次刷新,远程版本一致)
     const files = ['AGENTS.md', ...c.attachments.map(a => path.basename(a.diskPath))];
-    const hash = crypto.createHash('sha256')
-      .update(REMOTE_AGENTS_MD)
-      .update(JSON.stringify(c.attachments.map(a => [path.basename(a.diskPath), a.size])))
-      .digest('hex');
-    if (this._wsHash.get(c.dir) === hash) return;
-    await this.exec(`mkdir -p '${this.cfg.remoteRoot}/${dir}'`, 20000);
+    await this.exec(`mkdir -p -- ${dir}`, 20000);
     // tar 管道:本地 tar -cf - files → ssh "tar -xf -";一次连接推全部附件
-    await new Promise((resolve, reject) => {
-      let tar, ssh;
-      try {
-        tar = spawn('tar', ['-C', localDir, '-cf', '-', ...files], { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
-        ssh = spawn('ssh', this.sshArgs(`tar -C '${this.cfg.remoteRoot}/${dir}' -xf -`), { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
-      } catch (e) { return reject({ code: 'SPAWN', message: 'tar/ssh 启动失败: ' + e.message }); }
-      let err = '';
-      const fail = e => { for (const p of [tar, ssh]) try { p.kill(); } catch {} reject(e); };
-      tar.on('error', fail); ssh.on('error', fail);
-      ssh.stderr.setEncoding('utf8'); ssh.stderr.on('data', d => { err += d; });
-      tar.stderr.setEncoding('utf8'); tar.stderr.on('data', d => { err += d; });
-      tar.stdout.on('data', d => { try { ssh.stdin.write(d); } catch {} });
-      tar.on('close', code => { try { ssh.stdin.end(); } catch {} if (code !== 0) fail({ code: 'TAR', message: '本地 tar 打包失败' }); });
-      ssh.on('close', code => {
-        if (code === 0) return resolve();
-        reject({ code: 'SSH', message: `推送附件失败(ssh 退出码 ${code})` + (err.trim() ? `: ${err.trim().split('\n').slice(-2).join(' | ')}` : '') });
-      });
-    });
-    this._wsHash.set(c.dir, hash);
+    await this.transfer('tar', ['-C', localDir, '-cf', '-', '--', ...files],
+      'ssh', this.sshArgs(`tar -C ${dir} -xf -`));
   }
   // 回合结束后拉回产物(排除我们推上去的 AGENTS.md 与附件本体,只收新增现场)
   async pullArtifacts(c) {
-    const dir = remoteSafeName(c.dir);
-    const target = path.join(challengeDir(c), 'artifacts', 'remote-' + this.id);
-    fs.mkdirSync(target, { recursive: true });
+    const dir = this.remoteShellDir(c);
+    let target = checkedTaskDir(c);
+    for (const name of ['artifacts', 'remote-' + this.id]) {
+      target = path.join(target, name);
+      const entry = fs.lstatSync(target, { throwIfNoEntry: false });
+      if (entry && (!entry.isDirectory() || entry.isSymbolicLink())) throw httpError(403, '产物目录不能是链接或普通文件');
+      if (!entry) fs.mkdirSync(target);
+    }
+    // Windows tar follows existing nested junctions, even without -P.
+    const pending = [target];
+    while (pending.length) {
+      const disk = pending.pop(), entry = fs.lstatSync(disk);
+      if (entry.isSymbolicLink() || (!entry.isDirectory() && (!entry.isFile() || entry.nlink > 1)))
+        throw httpError(403, '产物目录内部不能包含链接或特殊文件');
+      if (entry.isDirectory()) for (const name of fs.readdirSync(disk)) pending.push(path.join(disk, name));
+    }
     const excludes = ['AGENTS.md', 'notes.md', ...c.attachments.map(a => remoteSafeName(path.basename(a.diskPath)))]
       .map(f => `--exclude='./${f}'`).join(' ');
     // ssh tar -cf - | 本地 tar -xf -:拉回流必须双进程管道(exec 只看退出码拿不到 stdout)
-    await new Promise((resolve, reject) => {
-      let ssh, tar;
-      try {
-        ssh = spawn('ssh', this.sshArgs(`tar -C '${this.cfg.remoteRoot}/${dir}' ${excludes} -cf - .`),
-          { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
-        tar = spawn('tar', ['-C', target, '-xf', '-'], { stdio: ['pipe', 'ignore', 'pipe'], windowsHide: true });
-      } catch (e) { return reject({ code: 'SPAWN', message: 'ssh/tar 启动失败: ' + e.message }); }
-      let err = '';
-      const fail = e => { for (const p of [ssh, tar]) try { p.kill(); } catch {} reject(e); };
-      ssh.on('error', fail); tar.on('error', fail);
-      ssh.stderr.setEncoding('utf8'); ssh.stderr.on('data', d => { err += d; });
-      tar.stderr.setEncoding('utf8'); tar.stderr.on('data', d => { err += d; });
-      ssh.stdout.on('data', d => { try { tar.stdin.write(d); } catch {} });
-      ssh.on('close', code => { try { tar.stdin.end(); } catch {} if (code !== 0) fail({ code: 'SSH', message: `拉回失败(ssh 退出码 ${code})` }); });
-      tar.on('close', code => {
-        if (code === 0) return resolve();
-        reject({ code: 'TAR', message: `本地解包失败(退出码 ${code})` + (err.trim() ? `: ${err.trim().split('\n').slice(-2).join(' | ')}` : '') });
-      });
-    });
+    await this.transfer('ssh', this.sshArgs(`tar -C ${dir} ${excludes} -cf - .`),
+      'tar', ['-C', target, '-xf', '-']);
   }
   // 启动一个引擎回合进程(派发与续喂共用):返回 { proc } 由调用方挂解析
-  spawnTurn(c, prompt, resumeSid) {
+  async spawnTurn(c, prompt, resumeSid) {
     const engine = this.engineOf(c);
-    const dir = this.remoteDir(c);
+    const dir = this.remoteShellDir(c);
     // prompt 经 stdin 传递,不进命令行(防 ps 泄漏+注入);claude -p - 从 stdin 读
     const argsByEngine = {
       claude: ['--print', '-', '--output-format', 'stream-json', '--verbose', '--permission-mode', 'bypassPermissions',
         ...(resumeSid ? ['--resume', resumeSid] : [])],
-      codex: ['exec', '--json', '-', ...(resumeSid ? ['resume', resumeSid] : [])],
+      codex: ['exec', '--json', '--skip-git-repo-check', '--sandbox', 'workspace-write', ...(resumeSid ? ['resume', resumeSid] : []), '-'],
     };
-    const remoteCmd = `cd '${dir}' && ${engine} ${argsByEngine[engine].map(a => `'${a}'`).join(' ')}`;
-    const proc = spawn('ssh', this.sshArgs(remoteCmd), { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
-    proc.stdin.end(prompt);
-    return { proc, engine };
+    const runner = fs.readFileSync(path.join(__dirname, 'remote', 'run.py'), 'utf8');
+    const remoteCmd = `cd ${dir} && exec python3 -u -c ${shellQuote(runner)} ${engine} ${argsByEngine[engine].map(shellQuote).join(' ')}`;
+    const proc = this.spawn('ssh', this.sshArgs(remoteCmd));
+    await new Promise((resolve, reject) => {
+      const fail = e => { try { proc.kill(); } catch {} reject(e); };
+      proc.once('spawn', resolve); proc.once('error', fail);
+      for (const stream of [proc.stdin, proc.stdout, proc.stderr]) stream.once('error', fail);
+    });
+    return { proc, engine, prompt };
   }
   killRun(c) {
     const run = this.runs.get(c.id);
@@ -636,10 +695,11 @@ class RemoteCliExecutor {
 function startupRemoteExecutors() {
   const wanted = new Map((store.config.executors || []).map(e => [e.id, e]));
   for (const [id, ex] of remoteExecutors) {
-    if (!wanted.has(id)) { ex.runs?.clear?.(); remoteExecutors.delete(id); continue; }
+    if (!wanted.has(id)) { ex.stop(); remoteExecutors.delete(id); continue; }
     ex.cfg = wanted.get(id);
   }
   for (const [id, cfg] of wanted) if (!remoteExecutors.has(id)) remoteExecutors.set(id, new RemoteCliExecutor(cfg));
+  reconcileRemote();
   for (const ex of remoteExecutors.values()) ex.probeAlive();
 }
 setInterval(() => { for (const ex of remoteExecutors.values()) ex.probeAlive(); }, 60000);
@@ -826,6 +886,7 @@ function makeFlagWindow(regexStr) {
     return re2;
   };
   return {
+    reset() { win = ''; atLineStart = true; },
     feed(delta) {
       win += delta;
       const out = [];
@@ -863,7 +924,8 @@ function trackSession(sessionId, challenge) {
   let s = sessions.get(sessionId);
   if (!s) {
     s = { challengeId: challenge.id, rb: new RingBuf(store.config.ringBufferKB * 1024),
-      flagwin: makeFlagWindow(store.config.flagRegex), turnOpen: false, seenEventAt: now(), streamId: rid(12) };
+      flagwin: makeFlagWindow(store.config.flagRegex), turnOpen: false, seenEventAt: now(), streamId: rid(12),
+      remoteSid: challenge.remoteSession?.id || null, executorId: executorIdOf(challenge) };
     try { s.rb.push(diskLogTail(challenge)); }
     catch (e) { s.logError = '日志读取失败: ' + e.message; console.error('[log]', challenge.id, s.logError); }
     sessions.set(sessionId, s);
@@ -883,13 +945,14 @@ function captureTurnGuard(c) {
 // --- flag 后自动收尾:写 WP + 整理脚本 ---
 // Cleanup is an explicit separate follow-up; the solving turn always returns the verified flag first.
 function autoWriteup(c) {
-  if (c.wpFed || !c.flag || !store.config.autoWriteup || (executorIdOf(c) === 'local' && zc.down) || turnActive(c) || dispatches.has(c.id)) return;
+  if (c.status !== 'solved' || !c.sessionId || c.wpFed || !c.flag || !store.config.autoWriteup
+    || (executorIdOf(c) === 'local' && zc.down) || turnActive(c) || dispatches.has(c.id) || uploads.has(c.id)) return;
   const sid = c.sessionId, s = trackSession(sid, c);
   const generation = (s.turnGeneration || 0) + 1, eventCount = s.eventCount || 0;
   // Completion signals have no turn ID; require new-turn evidence before accepting another end.
   s.awaitingWriteupStart = generation;
-  const current = () => challengeById(c.id) === c && c.sessionId === sid
-    && sessions.get(sid) === s && s.turnGeneration === generation;
+  const current = (unstarted = false) => challengeById(c.id) === c && c.sessionId === sid
+    && sessions.get(sid) === s && (s.turnGeneration === generation || (unstarted && (s.turnGeneration || 0) === generation - 1));
   c.wpFed = true;
   saveChallenges();
   const remote = executorIdOf(c) !== 'local';
@@ -905,7 +968,7 @@ function autoWriteup(c) {
 3. 不再输出 FLAG: 协议行，不派生子 Agent；最后返回 writeup 路径和一句技术总结。`)
     .then(() => { if (current()) { addTimeline(c, 'auto-wp', '已自动派发收尾指令'); saveChallenges(); } })
     .catch(e => {
-      if (current() && !(e?.code === 'TIMEOUT' && (s.eventCount || 0) > eventCount)) {
+      if (current(true) && !(e?.code === 'TIMEOUT' && (s.eventCount || 0) > eventCount)) {
         c.wpFed = false; saveChallenges();
       }
     });
@@ -1141,16 +1204,44 @@ const dispatches = new Set();
 const starting = new Set();
 const stopping = new Set();
 const uploads = new Map();
+const artifactPulls = new Map();
 const turnActive = c => starting.has(c.id) || stopping.has(c.id) || c.status === 'running' || !!sessions.get(c.sessionId)?.turnOpen;
 
 // --- 执行器路由(local = 本机 zcode app-server;ssh = 远程 CLI 引擎) ---
 // local 即全局 zc 单例;远程实例由 RemoteCliExecutor 注册进 remoteExecutors(M2)。
 // M1 只立路由与分池结构,全部题目仍走 zc,行为不变。
 const executorIdOf = c => (c.executor && String(c.executor)) || 'local';
-const executorConfig = id => (store.config.executors || []).find(e => e.id === id);
+const executorConfigs = () => [...new Map([
+  ...(store.config.executors || []).map(e => [e.id, e]),
+  ...[...remoteExecutors].map(([id, ex]) => [id, ex.cfg]),
+]).values()];
+const executorConfig = id => remoteExecutors.get(id)?.cfg || (store.config.executors || []).find(e => e.id === id);
 const executorExists = id => id === 'local' || !!executorConfig(id);
 function assertExecutor(id) {
   if (!executorExists(id)) throw httpError(400, `执行器 ${id} 未配置`);
+}
+function validateExecutorSelection(c, body) {
+  const executor = body.executor === undefined ? executorIdOf(c) : String(body.executor);
+  assertExecutor(executor);
+  const changedExecutor = executor !== executorIdOf(c);
+  const engine = body.engine === undefined ? (changedExecutor ? null : c.engine || null)
+    : body.engine == null || body.engine === '' ? null : String(body.engine);
+  if (engine && !executorConfig(executor)?.engines.includes(engine)) throw httpError(400, `引擎 ${engine} 不在执行器 ${executor} 的引擎列表内`);
+  const changed = changedExecutor || engine !== (c.engine || null);
+  if (changed && (turnActive(c) || dispatches.has(c.id) || artifactPulls.has(c.id) || c.status === 'queued'))
+    throw httpError(409, '回合、派发、产物回收或排队进行中，请结束后切换执行器或引擎');
+  return { executor, engine, changed };
+}
+function applyExecutorSelection(c, selection) {
+  if (selection.changed && c.sessionId) {
+    const sid = c.sessionId;
+    flushLogBuf(c, sid, true);
+    if (!sessions.get(sid)?.logBuf) sessions.delete(sid);
+    sidIndex.delete(sid);
+    c.sessionId = null; c.remoteSession = null; c.status = 'draft'; c.flag = null; c.wpFed = false;
+    addTimeline(c, 'executor-changed', '执行器或引擎已改变，请重新派发');
+  }
+  c.executor = selection.executor; c.engine = selection.engine;
 }
 const remoteExecutors = new Map(); // id → RemoteCliExecutor(M2 起)
 function resolveExecutor(c) {
@@ -1180,14 +1271,16 @@ function validateExecutors(list) {
     const user = String(e.user || '').trim();
     if (!/^[A-Za-z0-9._-]{1,64}$/.test(user)) throw httpError(400, `执行器 ${id}: user 非法`);
     const keyPath = String(e.keyPath || '').trim();
-    if (!keyPath || keyPath.length > 300) throw httpError(400, `执行器 ${id}: keyPath 必填(SSH 私钥路径)`);
+    if (keyPath.length > 300) throw httpError(400, `执行器 ${id}: keyPath 过长`);
+    const port = Number(e.port ?? 22);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) throw httpError(400, `执行器 ${id}: port 非法(1-65535)`);
     const engines = [...new Set(Array.isArray(e.engines) ? e.engines.map(String) : ['claude'])].filter(x => x === 'claude' || x === 'codex');
     if (!engines.length) throw httpError(400, `执行器 ${id}: engines 仅支持 claude/codex`);
     const maxSlots = Number(e.maxSlots);
     if (!Number.isInteger(maxSlots) || maxSlots < 1 || maxSlots > 8) throw httpError(400, `执行器 ${id}: maxSlots 非法(1-8)`);
     const remoteRoot = String(e.remoteRoot || '~/ctf').trim() || '~/ctf';
     if (!/^~?[A-Za-z0-9._/-]{0,120}$/.test(remoteRoot) || remoteRoot.includes('..')) throw httpError(400, `执行器 ${id}: remoteRoot 非法`);
-    out.push({ id, type: 'ssh', host, user, keyPath, engines, maxSlots, remoteRoot });
+    out.push({ id, type: 'ssh', host, port, user, keyPath, engines, maxSlots, remoteRoot });
   }
   return out;
 }
@@ -1209,6 +1302,7 @@ function pump() {
     if (!c || c.status !== 'queued') { const i = queue.indexOf(id); if (i >= 0) queue.splice(i, 1); continue; }
     const exId = executorIdOf(c);
     if (exId === 'local' ? zc.down : (remoteExecutors.get(exId)?.down ?? true)) continue;
+    if (exId !== 'local' && ['unauthenticated', 'missing'].includes(remoteExecutors.get(exId).engineStatus[remoteExecutors.get(exId).engineOf(c)])) continue;
     if (poolFull(c)) continue; // 其他执行器的排队项不受影响,不 break
     if (starting.has(id)) continue; // Keep initialization entries in FIFO order until creation succeeds.
     startSession(c).catch(e => {
@@ -1397,19 +1491,26 @@ function parseCliStreamLine(run, c, line) {
   let j; try { j = JSON.parse(line); } catch { return; }
   if (!j || typeof j !== 'object' || Array.isArray(j)) return;
   if (run.engine === 'claude') {
-    if (j.type === 'system' && j.subtype === 'init' && typeof j.session_id === 'string') { run.remoteSid = j.session_id; return; }
+    if (j.type === 'system' && j.subtype === 'init' && typeof j.session_id === 'string') run.remoteSid = j.session_id;
     if (j.type === 'assistant' && j.message && Array.isArray(j.message.content)) {
       for (const part of j.message.content) {
-        if (part && part.type === 'text' && typeof part.text === 'string' && part.text) appendDelta(c, part.text);
+        if (part && part.type === 'text' && typeof part.text === 'string' && part.text) appendDelta(c, part.text + '\n');
       }
     }
     // result 事件的 result 字段是末条 assistant 的重复,不追加;session_id 兜底捕获
     if (j.type === 'result' && typeof j.session_id === 'string') run.remoteSid = j.session_id;
   } else if (run.engine === 'codex') {
+    if (j.type === 'thread.started' && typeof j.thread_id === 'string') run.remoteSid = j.thread_id;
     // 事件形状以 M3 探针实测为准,先按公开形状兜底:item.completed(agent_message)
     if (j.type === 'item.completed' && j.item && j.item.type === 'agent_message' && typeof j.item.text === 'string' && j.item.text)
-      appendDelta(c, j.item.text);
+      appendDelta(c, j.item.text + '\n');
     if (typeof j.session_id === 'string') run.remoteSid = j.session_id;
+  }
+  if (run.remoteSid && c.remoteSession?.id !== run.remoteSid) {
+    c.remoteSession.id = run.remoteSid;
+    const s = sessions.get(c.sessionId);
+    if (s) s.remoteSid = run.remoteSid;
+    saveChallenges();
   }
 }
 
@@ -1433,28 +1534,40 @@ function watchRemoteRun(c, ex, run) {
   const fail = (msg) => {
     if (ex.runs.get(c.id) !== run) return;
     ex.runs.delete(c.id);
+    try { run.proc.kill(); } catch {}
     const s = sessions.get(c.sessionId);
     if (s) s.turnOpen = false;
     pushLine(c, `\n⚠ 远程回合进程失败: ${msg}\n`);
-    setStatus(c, 'interrupted', 'remote-proc-error', msg.slice(0, 160));
+    appendDelta(c, '\n');
+    setStatus(c, c.flag ? 'solved' : 'interrupted', 'remote-proc-error', msg.slice(0, 160));
     flushLogBuf(c); pump();
   };
   run.proc.on('error', e => fail('ssh 启动失败: ' + (e.message || e)));
+  for (const stream of [run.proc.stdin, run.proc.stdout, run.proc.stderr])
+    stream.on('error', e => fail('ssh 流错误: ' + (e.message || e)));
   run.proc.on('close', (code, sig) => {
     if (ex.runs.get(c.id) !== run) return; // stop/重派发已接管,不重复收尾
     ex.runs.delete(c.id);
     if (run.buf.trim()) { touchSession(c.sessionId); parseCliStreamLine(run, c, run.buf); } // 末行无换行兜底
     const s = sessions.get(c.sessionId);
-    if (s && run.remoteSid) s.remoteSid = run.remoteSid;
-    if ((code !== 0 || sig) && !c.flag)
+    if (s && run.remoteSid) {
+      s.remoteSid = run.remoteSid;
+    }
+    if (code !== 0 || sig) {
       pushLine(c, `\n⚠ 引擎进程退出(码 ${code ?? sig})${errTail.trim() ? ': ' + errTail.trim().split('\n').slice(-2).join(' | ') : ''}\n`);
-    turnCompleted(c, null);
-    // 产物拉回:不阻塞状态机,失败只记时间线
+      setStatus(c, c.flag ? 'solved' : 'interrupted', 'remote-exit-error', errTail.trim().slice(-160));
+    }
+    // Reserve the pull before turnCompleted can start an automatic follow-up.
     const sid = c.sessionId;
-    ex.pullArtifacts(c)
+    const pulling = ex.pullArtifacts(c)
       .then(() => { if (c.sessionId === sid) { addTimeline(c, 'artifacts-pulled', ex.id); saveChallenges(); } })
-      .catch(e => { if (c.sessionId === sid) { addTimeline(c, 'artifacts-pull-failed', String(e.message || e.code || e).slice(0, 160)); saveChallenges(); } });
+      .catch(e => { if (c.sessionId === sid) { addTimeline(c, 'artifacts-pull-failed', String(e.message || e.code || e).slice(0, 160)); saveChallenges(); } })
+      .finally(() => { if (artifactPulls.get(c.id) === pulling) artifactPulls.delete(c.id); });
+    artifactPulls.set(c.id, pulling);
+    turnCompleted(c, null);
   });
+  // Keep stdin open: the supervisor treats its EOF as cancellation, while the CLI receives a complete prompt.
+  try { run.proc.stdin.write(JSON.stringify(run.prompt) + '\n'); } catch (e) { fail(e.message); throw e; }
 }
 
 const REMOTE_PROMPT_APPENDIX = `
@@ -1466,7 +1579,8 @@ const REMOTE_PROMPT_APPENDIX = `
 缺工具时优先换已有工具或 pip install --user,不为环境问题阻塞主线。`;
 
 async function startRemoteSession(c, ex) {
-  const previous = { sessionId: c.sessionId, status: c.status, flag: c.flag, dispatchedAt: c.dispatchedAt, wpFed: c.wpFed, engine: c.engine };
+  ex.checkEngine(c);
+  const previous = { sessionId: c.sessionId, status: c.status, flag: c.flag, dispatchedAt: c.dispatchedAt, wpFed: c.wpFed, engine: c.engine, remoteSession: c.remoteSession };
   const unchanged = captureTurnGuard(c);
   dispatches.add(c.id);
   starting.add(c.id);
@@ -1474,13 +1588,13 @@ async function startRemoteSession(c, ex) {
   try {
     checkedTaskDir(c, true);
     const engine = ex.engineOf(c);
-    remoteSafeName(c.dir); // 目录名与附件名先过远程白名单(后续远程 shell 拼接的安全前提)
-    for (const a of c.attachments || []) remoteSafeName(path.basename(a.diskPath));
+    if (artifactPulls.has(c.id)) await artifactPulls.get(c.id);
     await ex.prepareWorkspace(c); // ssh/tar 失败直接 throw(工作区没就绪不建会话)
     if (!unchanged()) throw httpError(409, '原会话已出现新回合，取消重新派发');
     const sid = 'r_' + rid(12);
     const prompt = renderPrompt(c, remotePromptCtx(ex, c)) + REMOTE_PROMPT_APPENDIX;
     c.sessionId = sid; c.flag = null; c.wpFed = false; c.engine = engine;
+    c.remoteSession = { id: null, executor: ex.id, engine, dir: c.dir };
     const s = trackSession(sid, c);
     s.remoteSid = null; s.executorId = ex.id;
     s.turnGeneration = (s.turnGeneration || 0) + 1;
@@ -1488,8 +1602,8 @@ async function startRemoteSession(c, ex) {
     const qi = queue.indexOf(c.id); if (qi >= 0) queue.splice(qi, 1);
     setStatus(c, 'running');
     pushLine(c, (previous.sessionId ? '\n↻ 重新派发' : '\n⏳') + ` 远程执行器 ${ex.id}(${engine})回合进程启动中…\n`);
-    const spawned = ex.spawnTurn(c, prompt);
-    watchRemoteRun(c, ex, { proc: spawned.proc, engine, remoteSid: null });
+    const spawned = await ex.spawnTurn(c, prompt);
+    watchRemoteRun(c, ex, { ...spawned, engine, remoteSid: null });
     turnStarted(c);
     c.dispatchedAt = now();
     const old = previous.sessionId;
@@ -1500,6 +1614,14 @@ async function startRemoteSession(c, ex) {
     log(`[dispatch] ${c.title} → ${ex.id}/${engine} (远程回合 ${sid})`);
   } catch (e) {
     const keepExternal = c.sessionId === previous.sessionId && !unchanged();
+    if (c.sessionId !== previous.sessionId) {
+      ex.killRun(c);
+      const failed = sessions.get(c.sessionId);
+      if (failed) failed.turnOpen = false;
+      flushLogBuf(c, c.sessionId, true);
+      if (!failed?.logBuf) sessions.delete(c.sessionId);
+      sidIndex.delete(c.sessionId);
+    }
     if (!keepExternal) Object.assign(c, previous);
     setStatus(c, c.status === 'queued' ? 'draft' : c.status, 'dispatch-failed', String(e.message || e.code || e));
     throw e;
@@ -1513,19 +1635,28 @@ async function startRemoteSession(c, ex) {
 }
 
 async function feedRemote(c, ex, text) {
+  ex.checkEngine(c);
+  const saved = c.remoteSession;
+  if (saved && (saved.executor !== ex.id || saved.engine !== ex.engineOf(c) || saved.dir !== c.dir))
+    throw httpError(409, '执行器、引擎或题目录已变化，请重新派发');
   let s = sessions.get(c.sessionId) || trackSession(c.sessionId, c);
   const sid = c.sessionId, generation = (s.turnGeneration || 0) + 1;
   s.turnGeneration = generation;
-  const sameTurn = () => challengeById(c.id) === c && c.sessionId === sid && sessions.get(sid) === s && s.turnGeneration === generation;
+  const sameTurn = () => challengeById(c.id) === c && c.sessionId === sid && sessions.get(sid) === s && s.turnGeneration === generation && s.turnOpen;
   const previousStatus = c.status;
   if (!s.remoteSid || !/^[A-Za-z0-9][A-Za-z0-9-]{0,63}$/.test(s.remoteSid))
     throw { status: 409, message: '远程会话缺少可恢复的引擎会话 id，请重新派发' };
   s.turnOpen = true;
+  starting.add(c.id);
   setStatus(c, 'running');
   try {
-    const spawned = ex.spawnTurn(c, text, s.remoteSid); // --resume 新进程;resume 失败表现为非零退出+stderr 横幅
+    if (artifactPulls.has(c.id)) await artifactPulls.get(c.id);
+    if (!sameTurn()) return;
+    await ex.prepareWorkspace(c);
+    if (!sameTurn()) return;
+    const spawned = await ex.spawnTurn(c, text, s.remoteSid); // --resume 新进程;resume 失败表现为非零退出+stderr 横幅
     if (!sameTurn()) { try { spawned.proc.kill(); } catch {} return; }
-    watchRemoteRun(c, ex, { proc: spawned.proc, engine: spawned.engine, remoteSid: s.remoteSid });
+    watchRemoteRun(c, ex, { ...spawned, remoteSid: s.remoteSid });
     turnStarted(c);
     addTimeline(c, 'manual-message', text.slice(0, 120));
     pushLine(c, `\n▶ 续喂(远程 ${ex.id}): ${text}\n`);
@@ -1535,7 +1666,7 @@ async function feedRemote(c, ex, text) {
     s.turnOpen = false;
     setStatus(c, previousStatus);
     throw e;
-  } finally { pump(); }
+  } finally { starting.delete(c.id); pump(); }
 }
 
 async function dispatchChallenge(c, force) {
@@ -1564,8 +1695,10 @@ async function dispatchChallenge(c, force) {
 
 async function feedChallenge(c, text) {
   if (turnActive(c) || dispatches.has(c.id)) throw httpError(409, '回合进行中，等本轮结束后再续喂');
+  if (uploads.has(c.id)) throw httpError(409, '附件仍在上传，请上传完成后续喂');
   if (!c.sessionId) throw { status: 409, message: '尚未派发过' };
-  if (c.status === 'interrupted') throw { status: 409, message: '原会话已中断，请重新派发' };
+  if (c.status === 'interrupted' && !(executorIdOf(c) !== 'local' && c.remoteSession?.id))
+    throw { status: 409, message: '原会话已中断，请重新派发' };
   if (c.status === 'draft' || c.status === 'queued') throw { status: 409, message: '卡片未在会话中' };
   const ex = resolveExecutor(c);
   if (ex !== zc) return feedRemote(c, ex, text);
@@ -1625,14 +1758,14 @@ async function stopChallenge(c) {
     return;
   }
   const ex = resolveExecutor(c);
-  if (ex !== zc) { // 远程停止:kill 本地 ssh 进程(远程 CLI 随连接断开收 HUP 退出)
+  if (ex !== zc) { // 断开控制输入；远端 supervisor 终止本回合的进程组。
     stopping.add(c.id);
     try {
       ex.killRun(c);
       if (c.sessionId) {
         const s = sessions.get(c.sessionId);
-        if (s) s.turnOpen = false;
-        setStatus(c, 'failed', 'stopped', '远程回合进程已终止');
+        if (s) { s.turnOpen = false; s.turnGeneration = (s.turnGeneration || 0) + 1; s.flagwin.reset(); }
+        setStatus(c, 'failed', 'stopped', 'SSH 已断开，远端监督进程将清理本回合进程组');
         pushLine(c, '\n■ 已手动停止\n');
         flushLogBuf(c);
       } else setStatus(c, 'failed', 'stopped');
@@ -1654,12 +1787,21 @@ async function stopChallenge(c) {
     }
     if (c.sessionId !== sid || (sessions.get(sid)?.turnGeneration || 0) !== generation) return;
     const s = sessions.get(sid);
-    if (s) s.turnOpen = false;
+    if (s) { s.turnOpen = false; s.turnGeneration = (s.turnGeneration || 0) + 1; s.flagwin.reset(); }
     setStatus(c, 'failed', 'stopped', procDown ? 'app-server 未运行，本地停止' : '');
     if (s) { pushLine(c, '\n■ 已手动停止\n'); flushLogBuf(c); }
   } finally { stopping.delete(c.id); pump(); }
 }
 
+// Remote recovery must also run when the local app-server is unavailable.
+function reconcileRemote() {
+  for (const c of store.challenges) {
+    if (executorIdOf(c) === 'local' || remoteExecutors.get(executorIdOf(c))?.runs.has(c.id) || starting.has(c.id)) continue;
+    if (c.status === 'queued' && !queue.includes(c.id)) queue.push(c.id);
+    if ((c.status === 'running' || c.status === 'idle') && c.sessionId)
+      setStatus(c, 'interrupted', 'reconcile-restart', '控制台重启，远程连接已断开（有会话 ID 时可续喂恢复）');
+  }
+}
 // --- 启动对账与自愈 ---
 async function reconcile() {
   log('[reconcile] 开始对账', store.challenges.filter(c => c.sessionId).length, '张有会话的卡片');
@@ -1670,10 +1812,7 @@ async function reconcile() {
   // (重启必杀孤儿 app-server,全会话皆死,若纳入对账会把已解出的题回退成「已中断」)
   // 远程执行器的回合进程随控制台退出而死亡(ssh 子进程被杀,远程 CLI 收 SIGHUP):
   // 重启后统一标 interrupted;远程引擎支持 resume,续喂即可带着上下文恢复
-  for (const c of store.challenges) {
-    if (executorIdOf(c) === 'local') continue;
-    if ((c.status === 'running' || c.status === 'idle') && c.sessionId) setStatus(c, 'interrupted', 'reconcile-restart', '控制台重启，远程回合已终止（可续喂恢复上下文）');
-  }
+  reconcileRemote();
   const jobs = store.challenges.filter(c => (c.status === 'running' || c.status === 'idle') && c.sessionId && executorIdOf(c) === 'local');
   // 对账开始即计时:死会话最坏 3×15s 重试,任务多时单卡对账开始可能晚于 correctStaleRunning
   // 的 30s 首轮;不先盖章会被它按"对账后 120s 无事件"提前降级
@@ -1722,6 +1861,7 @@ function correctStaleRunning() {
   if (!store._reconciledAt) return;
   for (const c of store.challenges) {
     if (c.status !== 'running') continue;
+    if (executorIdOf(c) !== 'local') continue; // Remote process close is authoritative, even during long silent tools.
     const s = sessions.get(c.sessionId);
     if (s && now() - s.seenEventAt <= 120000) continue;
     if (c._reconciledAt && now() - c._reconciledAt <= 120000) continue;
@@ -1739,7 +1879,10 @@ zc.onDeath = () => {
     if (c.status === 'running' || c.status === 'idle') setStatus(c, 'interrupted', 'proc-dead', 'app-server 进程退出');
   }
   flushAllLogs(true);
-  for (const [sid, s] of sessions) { if (s.logBuf) s.turnOpen = false; else sessions.delete(sid); }
+  for (const [sid, s] of sessions) {
+    if (s.executorId && s.executorId !== 'local') continue;
+    if (s.logBuf) s.turnOpen = false; else sessions.delete(sid);
+  }
   precheckCache.key = ''; precheckCache.epoch++; precheckCache.pending.clear();
   // _spawnProc resumes the queue directly after recovery.
 };
@@ -1912,11 +2055,12 @@ route('GET', /^\/api\/state$/, async (req, res) => {
     boards: store.boards, challenges, variants,
     config: { port: cfg.port, zcodeCli: cfg.zcodeCli, workspace: cfg.workspace, defaultModel: cfg.defaultModel,
       defaultMode: cfg.defaultMode, maxConcurrent: cfg.maxConcurrent, flagRegex: cfg.flagRegex, ringBufferKB: cfg.ringBufferKB,
-      autoWriteup: cfg.autoWriteup, executors: cfg.executors || [],
+      autoWriteup: cfg.autoWriteup, executors: executorConfigs(), savedExecutors: cfg.executors || [],
       tokenMasked: cfg.token.slice(0, 4) + '…' + cfg.token.slice(-4) },
     executors: [
       { id: 'local', name: '本机 zcode', ok: !zc.down, slots: cfg.maxConcurrent },
-      ...(cfg.executors || []).map(e => { const ex = remoteExecutors.get(e.id); return { id: e.id, name: `${e.user}@${e.host}`, engines: e.engines, ok: !!ex && !ex.down, slots: Math.max(1, Number(e.maxSlots) || 1) }; }),
+      ...executorConfigs().map(e => { const ex = remoteExecutors.get(e.id); return { id: e.id, name: `${e.user}@${e.host}:${e.port ?? 22}`, engines: e.engines,
+        ok: !!ex && !ex.down, engineStatus: ex?.engineStatus || {}, error: ex?.error || '', slots: Math.max(1, Number(e.maxSlots) || 1) }; }),
     ],
     stats: {
       total: store.challenges.length,
@@ -1926,6 +2070,12 @@ route('GET', /^\/api\/state$/, async (req, res) => {
     serverOk: !zc.down,
     persistenceErrors: Object.values(store._errors),
   });
+});
+
+route('POST', /^\/api\/executors\/([A-Za-z0-9_-]{1,32})\/probe$/, async (req, res, m) => {
+  const ex = remoteExecutors.get(m[1]); if (!ex) throw httpError(404, '执行器未启用，请保存配置并重启后检测');
+  await ex.probeAlive();
+  json(res, 200, { ok: !ex.down, engineStatus: ex.engineStatus, error: ex.error });
 });
 
 route('POST', /^\/api\/challenges$/, async (req, res) => {
@@ -1965,12 +2115,13 @@ route('PUT', /^\/api\/challenges\/(c_[0-9a-f]+)$/, async (req, res, m) => {
   if (body.mode !== undefined && !['yolo', 'build', 'plan'].includes(body.mode)) throw httpError(400, 'mode 非法');
   if (body.model != null && (typeof body.model !== 'object' || typeof body.model.providerId !== 'string' || !body.model.providerId.trim() || typeof body.model.modelId !== 'string' || !body.model.modelId.trim()))
     throw httpError(400, 'model 需 providerId/modelId');
+  const selection = validateExecutorSelection(c, body);
   if (body.title !== undefined) {
     const title = String(body.title).trim();
     if (!title) throw httpError(400, '题名不能为空');
     const newDir = sanitizeTitle(title);
     if (newDir !== c.dir && !(process.platform === 'win32' && newDir.toLowerCase() === c.dir.toLowerCase())) {
-      if (turnActive(c) || uploads.has(c.id)) throw httpError(409, '回合或上传进行中，请结束后改名');
+      if (turnActive(c) || uploads.has(c.id) || artifactPulls.has(c.id)) throw httpError(409, '回合、上传或产物回收进行中，请结束后改名');
       const newPath = path.join(TASKS_DIR, newDir);
       if (fs.existsSync(newPath)) throw httpError(409, `目录 tasks/${newDir}/ 已存在`);
       const exists = fs.existsSync(challengeDir(c));
@@ -1988,19 +2139,7 @@ route('PUT', /^\/api\/challenges\/(c_[0-9a-f]+)$/, async (req, res, m) => {
   if (moving) { c.boardId = board.id; c.variantId = null; addTimeline(c, 'moved', board.name); }
   if (body.mode !== undefined) c.mode = body.mode;
   if (body.model !== undefined) c.model = body.model || null;
-  if (body.executor !== undefined) {
-    const ex = body.executor === 'local' ? 'local' : String(body.executor);
-    assertExecutor(ex);
-    if (ex !== c.executor && (turnActive(c) || c.status === 'queued')) throw httpError(409, '回合或排队进行中，请结束后切换执行器');
-    c.executor = ex;
-  }
-  if (body.engine !== undefined) {
-    const exCfg = executorConfig(c.executor);
-    const engine = body.engine == null || body.engine === '' ? null : String(body.engine);
-    if (engine && exCfg && !exCfg.engines.includes(engine)) throw httpError(400, `引擎 ${engine} 不在执行器 ${c.executor} 的引擎列表内`);
-    if (engine && !exCfg) throw httpError(400, '引擎选择仅对远程执行器有效');
-    c.engine = engine;
-  }
+  applyExecutorSelection(c, selection);
   if (body.variantId !== undefined && !moving) c.variantId = body.variantId || null;
   indexer.updateTask(c);
   mirrorMeta(c); saveChallenges();
@@ -2034,7 +2173,7 @@ function purgeTaskDir(c) {
 }
 route('DELETE', /^\/api\/challenges\/(c_[0-9a-f]+)$/, async (req, res, m, urlObj) => {
   const c = challengeById(m[1]); if (!c) throw httpError(404, '题目不存在');
-  if (turnActive(c) || dispatches.has(c.id) || uploads.has(c.id)) throw httpError(409, '派发、回合或上传进行中，请结束后删除');
+  if (turnActive(c) || dispatches.has(c.id) || uploads.has(c.id) || artifactPulls.has(c.id)) throw httpError(409, '派发、回合、上传或产物回收进行中，请结束后删除');
   for (const [sid, s] of sessions) if (s.challengeId === c.id) {
     flushLogBuf(c, sid);
     if (s.logBuf) throw httpError(503, '日志尚未保存，请修复磁盘写入后再删除');
@@ -2054,7 +2193,7 @@ route('DELETE', /^\/api\/challenges\/(c_[0-9a-f]+)$/, async (req, res, m, urlObj
 // 附件上传(流式落盘)
 route('PUT', /^\/api\/challenges\/(c_[0-9a-f]+)\/attachments$/, async (req, res, m, urlObj) => {
   const c = challengeById(m[1]); if (!c) throw httpError(404, '题目不存在');
-  if (dispatches.has(c.id) || c.status === 'queued') throw httpError(409, '派发或排队中，请取消排队或初始化完成后上传');
+  if (dispatches.has(c.id) || starting.has(c.id) || c.status === 'queued') throw httpError(409, '派发、附件同步或排队中，请初始化完成后上传');
   const queryName = urlObj.searchParams.get('name');
   let rawName = queryName;
   if (rawName == null) {
@@ -2088,7 +2227,11 @@ route('PUT', /^\/api\/challenges\/(c_[0-9a-f]+)\/attachments$/, async (req, res,
   } finally {
     try { fs.unlinkSync(temporary); } catch {}
     const remaining = uploads.get(c.id) - 1;
-    if (remaining) uploads.set(c.id, remaining); else uploads.delete(c.id);
+    if (remaining) uploads.set(c.id, remaining);
+    else {
+      uploads.delete(c.id);
+      Promise.resolve().then(() => autoWriteup(c)); // Run after a successful upload updates the attachment list.
+    }
   }
   const existing = c.attachments.find(a => a.origName.toLowerCase() === name.toLowerCase());
   let size = 0; try { size = fs.statSync(disk).size; } catch {}
@@ -2103,7 +2246,7 @@ route('DELETE', /^\/api\/challenges\/(c_[0-9a-f]+)\/attachments\/(\d+)$/, async 
   const c = challengeById(m[1]); if (!c) throw httpError(404, '题目不存在');
   const idx = Number(m[2]);
   if (uploads.has(c.id)) throw httpError(409, '附件上传进行中，请稍后删除');
-  if (dispatches.has(c.id) || c.status === 'queued') throw httpError(409, '派发或排队中，请结束后删除附件');
+  if (dispatches.has(c.id) || starting.has(c.id) || c.status === 'queued') throw httpError(409, '派发、附件同步或排队中，请结束后删除附件');
   const a = c.attachments[idx];
   if (!a) throw httpError(404, '附件不存在');
   if (urlObj.searchParams.has('name') && urlObj.searchParams.get('name') !== a.origName) throw httpError(409, '附件列表已变化，请刷新后重试');
@@ -2119,18 +2262,8 @@ route('POST', /^\/api\/challenges\/(c_[0-9a-f]+)\/dispatch$/, async (req, res, m
   const c = challengeById(m[1]); if (!c) throw httpError(404, '题目不存在');
   const body = await readJsonBody(req);
   if (challengeById(c.id) !== c) throw httpError(404, '题目已删除');
-  if (body.executor !== undefined) {
-    const ex = body.executor === 'local' ? 'local' : String(body.executor);
-    assertExecutor(ex);
-    if (ex !== c.executor && turnActive(c)) throw httpError(409, '回合进行中，请结束后切换执行器');
-    c.executor = ex; // 执行器选择持久化在题上:并发池/模板渲染/续喂路由都读它
-  }
-  if (body.engine !== undefined) {
-    const cfgEx = executorConfig(c.executor);
-    const engine = String(body.engine);
-    if (cfgEx && !cfgEx.engines.includes(engine)) throw httpError(400, `引擎 ${engine} 不在执行器 ${c.executor} 的引擎列表内`);
-    c.engine = engine; // local 执行器忽略该字段(zcode 会话不区分引擎)
-  }
+  applyExecutorSelection(c, validateExecutorSelection(c, body));
+  saveChallenges();
   const r = await dispatchChallenge(c, !!(body && body.force));
   json(res, 200, r);
 });
@@ -2348,7 +2481,7 @@ startupRemoteExecutors(); // config.executors → RemoteCliExecutor 实例(含�
 server.on('error', e => {
   console.error('[fatal] 监听失败:', e.message);
   if (e.code === 'EADDRINUSE') console.error(`端口 ${store.config.port} 已被占用 —— 可能已有一份控制台在运行;改 data/config.json 的 port 或结束占用进程后重启`);
-  try { zc.stop(); flushState(); } catch {}
+  try { stopExecutors(); flushState(); } catch {}
   process.exit(1);
 });
 server.listen(store.config.port, '0.0.0.0', () => {
@@ -2362,9 +2495,13 @@ function flushState() {
   store._save('templates.json', store.templates);
   store._save('config.json', store.config);
 }
+function stopExecutors() {
+  for (const ex of remoteExecutors.values()) ex.stop();
+  zc.stop();
+}
 process.on('SIGINT', () => {
   log('退出中...');
-  zc.stop();
+  stopExecutors();
   flushAllLogs(true);
   flushState();
   process.exit(0);
@@ -2372,7 +2509,7 @@ process.on('SIGINT', () => {
 // systemd/容器/进程管理器发的都是 SIGTERM;Windows 下部分工具链也用它,漏掉会走 uncaughtException 兜底误报
 process.on('SIGTERM', () => {
   log('收到 SIGTERM，退出中...');
-  zc.stop();
+  stopExecutors();
   flushAllLogs(true);
   flushState();
   process.exit(0);
@@ -2381,7 +2518,7 @@ process.on('SIGTERM', () => {
 // 未处理的 rejection 只记录不退出——单点失败不该带走整场 CTF 的控制台
 process.on('uncaughtException', e => {
   console.error('[fatal] 未捕获异常:', e && e.stack || e);
-  try { zc.stop(); flushAllLogs(true); flushState(); } catch {}
+  try { stopExecutors(); flushAllLogs(true); flushState(); } catch {}
   process.exit(1);
 });
 process.on('unhandledRejection', e => {

@@ -225,6 +225,16 @@ details.tline summary:hover{color:var(--dim)}
 .fieldrow{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.2fr) auto;gap:6px;align-items:center;padding:8px 0;border-bottom:1px solid var(--line)}
 .fieldrow input:nth-child(4){grid-column:1 / 3}
 .fieldrow input{font-size:12px;padding:4px 6px}
+.exrow{min-width:0;border-top:1px solid var(--line);padding:10px 0;display:flex;flex-direction:column;gap:8px}
+.ex-head,.ex-actions{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.ex-head [name=del]{margin-left:auto}
+.ex-fields{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+.ex-fields .fld{min-width:0}
+.ex-fields input,.ex-fields select{width:100%;min-width:0}
+.ex-wide{grid-column:1 / -1}
+.ex-status{display:flex;flex-wrap:wrap;gap:4px 12px;overflow-wrap:anywhere}
+.ex-status .ex-note{flex-basis:100%}
+.ex-actions .hint{flex:1;min-width:140px;overflow-wrap:anywhere}
 .x{color:var(--faint);padding:3px 7px;border-radius:4px}
 .x:hover{color:var(--c-failed);background:var(--bg3)}
 .linkish{color:var(--c-idle);text-decoration:underline;cursor:pointer}
@@ -992,17 +1002,20 @@ function attachmentsPending(c) {
 async function writeField(c, patch, submitted) {
   if (challengesById.get(c.id) !== c) return false;
   try {
+    const requestRevision = liveRevision;
     const r = await api('PUT', '/api/challenges/' + c.id, patch);
     if (challengesById.get(c.id) !== c) return false;
-    const live = {
+    const live = (liveRevisions.get(c.id) || 0) > requestRevision ? {
       status: c.status, flag: c.flag, turnActive: c.turnActive, sessionId: c.sessionId,
       queuePos: c.queuePos, streamId: c.streamId, logOffset: c.logOffset,
-    };
+    } : null;
     Object.assign(c, r.challenge, live);
     const edits = savedEdits.get(c.id) || new Map(), revision = ++liveRevision;
     const keys = new Set(Object.keys(patch));
     if (keys.has('title')) { keys.add('dir'); keys.add('attachments'); }
     if (keys.has('boardId')) keys.add('variantId');
+    if (keys.has('executor') || keys.has('engine'))
+      for (const key of ['engine', 'status', 'sessionId', 'remoteSession', 'flag', 'wpFed']) keys.add(key);
     for (const key of keys) edits.set(key, { revision, value: c[key] });
     savedEdits.set(c.id, edits);
     const drafts = unsavedEdits.get(c.id);
@@ -1068,12 +1081,18 @@ async function doDispatch(c) {
     if (go) { go.disabled = false; refreshCardShell(c); }
   }
 }
+const canFeed = c => !c.turnActive && !['draft', 'queued', 'running'].includes(c.status)
+  && (c.status !== 'interrupted' || !!(c.executor && c.executor !== 'local' && c.remoteSession?.id));
 async function doFeed(c) {
   if (els.get(c.id)?._feeding) return;
   const inp = els.get(c.id)?.querySelector('.feedrow input');
   const text = inp?.value.trim(); if (!text || inp.disabled) return;
   const card = els.get(c.id); card._feeding = true; refreshCardShell(c);
-  try { await api('POST', `/api/challenges/${c.id}/message`, { text }); inp.value = ''; }
+  try {
+    await waitForEdits(c);
+    if (!canFeed(c)) throw new Error('会话状态已变化，请等待回合结束或重新派发');
+    await api('POST', `/api/challenges/${c.id}/message`, { text }); inp.value = '';
+  }
   catch (e) { toast(e.message, 'err'); }
   finally { card._feeding = false; refreshCardShell(c); await fetchState(true).catch(e => toast(e.message, 'err')); }
 }
@@ -1264,8 +1283,9 @@ function refreshCardShell(c) {
   const stopBtn = ensureStopBtn(card);
   stopBtn.style.display = (running || queued) ? '' : 'none';
   stopBtn.textContent = queued ? '取消排队' : '■ 停止';
-  feedInp.disabled = running || queued || card._feeding || c.status === 'draft' || c.status === 'interrupted';
-  feedInp.placeholder = running ? '回合进行中…' : queued ? '排队中…' : c.status === 'interrupted' ? '会话已中断 · 请重新派发' :
+  const interrupted = c.status === 'interrupted' && !(c.executor && c.executor !== 'local' && c.remoteSession?.id);
+  feedInp.disabled = !canFeed(c) || card._feeding || attachmentsPending(c);
+  feedInp.placeholder = running ? '回合进行中…' : queued ? '排队中…' : interrupted ? '会话已中断 · 请重新派发' :
     c.status === 'draft' ? '派发后可在此续喂' : '续喂一句话: 靶机已开放 nc 1.2.3.4 9999 …';
   card.querySelector('[name=send]').disabled = feedInp.disabled;
 
@@ -1692,7 +1712,8 @@ function renderBoardTab(body) {
     s.append(h, orderRow);
     s.append(el('div', 'hint', '数字 = 首页快速录入框数量(0-8) · 隐藏后可在此恢复显示 · 自定义字段渲染为 {{key}} 占位符'));
     const fl = el('div'); fl.style.display = 'flex'; fl.style.flexDirection = 'column'; fl.style.gap = '5px';
-    const renderFields = (fields) => {
+    const fields = b.fields || [];
+    const renderFields = () => {
       fl.innerHTML = '';
       fields.forEach((f, i) => {
         const r = el('div', 'fieldrow');
@@ -1704,21 +1725,24 @@ function renderBoardTab(body) {
         // 本地数组已被就地改动,失败时必须回拉服务端并重渲染,否则非法值残留到后续提交
         const commit = () => api('PUT', '/api/boards/' + b.id, { fields }).then(() => fetchStateSoon())
           .catch(e => { toast(e.message, 'err'); fetchState(true).then(renderCurrent).catch(() => {}); });
-        rq.onclick = () => { fields[i].required = !fields[i].required; commit(); renderFields(fields); };
+        rq.onclick = () => { fields[i].required = !fields[i].required; commit(); renderFields(); };
         k.onchange = () => { fields[i].key = k.value.trim(); commit(); };
         lb.onchange = () => { fields[i].label = lb.value; commit(); };
         ph.onchange = () => { fields[i].placeholder = ph.value; commit(); };
-        rm.onclick = () => { fields.splice(i, 1); commit(); renderFields(fields); };
+        rm.onclick = () => { fields.splice(i, 1); commit(); renderFields(); };
         r.append(k, lb, rq, ph, rm);
         fl.append(r);
       });
     };
-    renderFields(b.fields || []);
+    renderFields();
     const addf = el('button', 'btn ghost', '+ 字段');
-    addf.onclick = () => {
-      const fields = (b.fields || []).concat([{ key: 'field' + (b.fields.length + 1), label: '新字段', required: false, placeholder: '' }]);
-      api('PUT', '/api/boards/' + b.id, { fields }).then(() => fetchStateSoon()).catch(e => toast(e.message, 'err'));
-    };
+    addf.onclick = () => runAction(addf, async () => {
+      let number = fields.length + 1;
+      while (fields.some(field => field.key === 'field' + number)) number++;
+      const next = fields.concat([{ key: 'field' + number, label: '新字段', required: false, placeholder: '' }]);
+      await api('PUT', '/api/boards/' + b.id, { fields: next });
+      await fetchState(true); renderCurrent();
+    });
     s.append(fl, addf);
     body.append(s);
   }
@@ -1733,7 +1757,7 @@ function renderBoardTab(body) {
 /* ---- 派发 tab ---- */
 async function renderDispTab(body) {
   if (!MODELS.length) await loadModels();
-  const cfg = ST.config;
+  const cfg = { ...ST.config, executors: ST.config.savedExecutors || ST.config.executors };
   const s = el('div', 'sec');
   s.innerHTML = `<div class="sec-t">默认模型 <span class="hint" style="margin-left:auto">卡片可覆盖</span></div>
     <div class="row3"><select name="dp" aria-label="默认模型渠道"></select></div>
@@ -1741,6 +1765,7 @@ async function renderDispTab(body) {
     <datalist id="dl-dm"></datalist>`;
   const dp = s.querySelector('[name=dp]'), dm = s.querySelector('[name=dm]'), dr = s.querySelector('[name=dr]');
   dp.innerHTML = MODELS.map(p => `<option value="${esc(p.providerId)}">${esc(p.providerId)} (${p.models.length})</option>`).join('');
+  if (!MODELS.some(p => p.providerId === cfg.defaultModel.providerId)) dp.add(new Option(cfg.defaultModel.providerId, cfg.defaultModel.providerId));
   dp.value = cfg.defaultModel.providerId;
   dm.value = cfg.defaultModel.modelId; dr.value = cfg.defaultModel.reasoningLevel || 'high';
   const fillDl = () => {
@@ -1761,29 +1786,51 @@ async function renderDispTab(body) {
   /* --- 远程执行器管理(SSH + claude/codex headless) --- */
   const s3 = el('div', 'sec');
   s3.innerHTML = `<div class="sec-t">远程执行器 <span class="hint" style="margin-left:auto">SSH · claude / codex · 重启生效</span></div>
+    <div class="hint">远程 API 环境变量从 <code>~/.config/ctf-ops/env</code> 加载，修改后点击“重新检查”。</div>
     <div class="exrows"></div>
     <div class="row3"><button class="btn ghost" name="addex">+ 添加服务器</button><span class="hint">静态题分流到 Linux 服务器并发解;部署清单见 docs/remote-executors.md</span></div>`;
   const rows = s3.querySelector('.exrows');
-  const health = new Map((ST.executors || []).map(e => [e.id, e]));
   const addExRow = (data = {}) => {
     const r = el('div', 'exrow');
-    r.style.cssText = 'display:grid;grid-template-columns:70px 1fr 80px 1.4fr 110px 52px 100px 30px;gap:6px;align-items:center;margin:4px 0';
-    const mk = (name, ph, val, mono) => `<input name="${name}" placeholder="${ph}" aria-label="${ph}" ${mono ? 'class="mono"' : ''} value="${esc(val ?? '')}" style="min-width:0">`;
-    r.innerHTML = `<span class="hint" name="hth" title="连接状态"></span>`
-      + mk('id', 'id(如 srv1)', data.id)
+    const mk = (name, label, val, attrs = '', wide = false) => `<div class="fld${wide ? ' ex-wide' : ''}"><label>${label}</label><input name="${name}" value="${esc(val ?? '')}" ${attrs}></div>`;
+    r.innerHTML = `<div class="ex-head"><span class="hint" name="hth" title="连接状态"></span><span>SSH 执行器</span><button class="iconbtn" name="del" title="删除该执行器" aria-label="删除执行器">🗑</button></div><div class="ex-fields">`
+      + mk('id', 'ID', data.id, 'placeholder="如 srv1"')
       + mk('user', '用户', data.user)
-      + mk('host', '主机(IP/域名)', data.host)
-      + mk('keyPath', 'SSH 私钥路径(如 data/id_ctfops)', data.keyPath, true)
-      + `<select name="engines" multiple size="2" aria-label="引擎" style="min-width:0"><option value="claude">claude</option><option value="codex">codex</option></select>`
-      + mk('maxSlots', '槽位', data.maxSlots ?? 1)
-      + mk('remoteRoot', '远程根目录', data.remoteRoot || '~/ctf')
-      + `<button class="iconbtn" name="del" title="删除该执行器" aria-label="删除执行器">🗑</button>`;
+      + mk('host', '主机（IP / 域名）', data.host)
+      + mk('port', 'SSH 端口', data.port ?? 22, 'type="number" min="1" max="65535" step="1" required')
+      + `<div class="fld"><label>引擎（可多选）</label><select name="engines" multiple size="2"><option value="claude">claude</option><option value="codex">codex</option></select></div>`
+      + mk('maxSlots', '槽位', data.maxSlots ?? 1, 'type="number" min="1" step="1"')
+      + mk('keyPath', 'SSH 私钥路径（可选）', data.keyPath, 'class="mono" placeholder="留空使用 SSH 默认身份"', true)
+      + mk('remoteRoot', '远程根目录', data.remoteRoot || '~/ctf', 'class="mono"', true)
+      + `</div><div class="ex-status hint" name="status" role="status" aria-live="polite"></div><div class="ex-actions"><button class="btn ghost" name="probe">重新检查</button><span class="hint" name="probeHint"></span></div>`;
     for (const eng of data.engines || ['claude']) for (const o of r.querySelectorAll('[name=engines] option')) if (o.value === eng) o.selected = true;
     r.querySelector('[name=del]').onclick = () => r.remove();
-    const h = health.get(String(data.id || ''));
     const dot = r.querySelector('[name=hth]');
-    if (h && data.id) { dot.textContent = h.ok ? '●' : '○'; dot.title = h.ok ? `连接正常 · ${h.slots} 槽` : '连接失败(探活 60s 重试)'; dot.style.color = h.ok ? 'var(--c-run, #4a7)' : 'var(--c-fail, #c55)'; }
-    else { dot.textContent = '·'; dot.title = '未连接'; }
+    const probe = r.querySelector('[name=probe]');
+    const renderExHealth = () => {
+      const h = (ST.executors || []).find(e => e.id === data.id);
+      const live = (ST.config.executors || []).find(e => e.id === data.id);
+      const saved = (ST.config.savedExecutors || ST.config.executors || []).find(e => e.id === data.id) || data;
+      const pending = data.id && (['host', 'user', 'keyPath', 'remoteRoot', 'maxSlots', 'engines'].some(k => JSON.stringify(live?.[k]) !== JSON.stringify(saved[k]))
+        || Number(live?.port ?? 22) !== Number(saved.port ?? 22));
+      dot.textContent = pending || !h ? '·' : h.ok ? '●' : '○';
+      dot.title = pending ? '已保存，重启后生效' : !h ? '未检查' : h.ok ? `SSH 可达 · ${h.slots} 槽` : 'SSH 不可达';
+      dot.style.color = h ? (h.ok ? 'var(--c-running)' : 'var(--c-failed)') : '';
+      const status = r.querySelector('[name=status]');
+      const labels = { ready: '认证已配置', unauthenticated: '未配置认证', missing: '未安装', unknown: '未确认' };
+      status.replaceChildren(el('span', '', `SSH：${!h ? '未检查' : h.ok ? '可达' : '不可达'}`));
+      for (const engine of ['claude', 'codex']) status.append(el('span', '', `${engine === 'claude' ? 'Claude' : 'Codex'}：${labels[h?.engineStatus?.[engine]] || labels.unknown}`));
+      if (pending) status.append(el('span', 'ex-note', '已保存的配置需重启生效；以下检查使用当前运行配置。'));
+      if (h?.error) status.append(el('span', 'ex-note', h.error));
+      probe.hidden = !live;
+      r.querySelector('[name=probeHint]').textContent = live ? '仅检查认证配置，未验证 API 调用。' : '保存并重启后可检查连接。';
+    };
+    probe.onclick = () => runAction(probe, async () => {
+      await api('POST', '/api/executors/' + encodeURIComponent(data.id) + '/probe');
+      await fetchState(true);
+      renderExHealth();
+    });
+    renderExHealth();
     rows.append(r);
     labelFields(r);
     return r;
@@ -1792,9 +1839,11 @@ async function renderDispTab(body) {
   s3.querySelector('[name=addex]').onclick = () => addExRow({ engines: ['claude'] });
 
   const collectExecutors = () => [...rows.querySelectorAll('.exrow')].map(r => ({
+    type: 'ssh',
     id: r.querySelector('[name=id]').value.trim(),
     user: r.querySelector('[name=user]').value.trim(),
     host: r.querySelector('[name=host]').value.trim(),
+    port: Number(r.querySelector('[name=port]').value),
     keyPath: r.querySelector('[name=keyPath]').value.trim(),
     engines: [...r.querySelectorAll('[name=engines] option')].filter(o => o.selected).map(o => o.value),
     maxSlots: Number(r.querySelector('[name=maxSlots]').value) || 1,
@@ -1804,6 +1853,7 @@ async function renderDispTab(body) {
   const save = el('button', 'btn acc', '保存派发设置');
   save.onclick = () => runAction(save, async () => {
     try {
+      for (const port of rows.querySelectorAll('[name=port]')) if (!port.reportValidity()) return;
       await api('PUT', '/api/config', {
         defaultModel: { providerId: dp.value, modelId: dm.value.trim(), reasoningLevel: dr.value },
         maxConcurrent: Number(s2.querySelector('[name=mc]').value),

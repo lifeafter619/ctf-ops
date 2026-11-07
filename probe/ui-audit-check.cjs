@@ -387,6 +387,256 @@ module.exports = async page => {
     check(lateAttachments.variantGuarded, 'an attachment arriving while a variant is saved must block the subsequent dispatch');
     check(lateAttachments.forceGuarded, 'an attachment arriving during precheck must block forced dispatch too');
 
+    await current.evaluate(() => fetchState(true));
+    const remoteControls = await current.evaluate(async () => {
+      const c = ST.challenges[0], previous = { ...c }, previousExecutors = ST.config.executors, previousSaved = ST.config.savedExecutors, original = window.fetch;
+      const executor = { id: 'srv1', type: 'ssh', host: '192.0.2.10', user: 'ctf', keyPath: 'fixture-key', engines: ['claude', 'codex'], maxSlots: 1, remoteRoot: '~/ctf' };
+      let payload;
+      window.fetch = (url, options) => {
+        if (url === '/api/config' && options.method === 'PUT') { payload = JSON.parse(options.body); return Promise.resolve(new Response('{"ok":true}')); }
+        return original(url, options);
+      };
+      try {
+        ST.config.executors = [executor];
+        ST.config.savedExecutors = [{ ...executor, host: '192.0.2.20' }];
+        const body = document.createElement('div'); await renderDispTab(body);
+        await body.querySelector('.btn.acc').onclick();
+        const savedHost = payload?.executors?.[0]?.host;
+        const pendingRestart = body.querySelector('[name=hth]').title.includes('重启');
+        Object.assign(c, { status: 'interrupted', executor: executor.id, engine: 'claude', sessionId: 'r_fixture', turnActive: false,
+          remoteSession: { id: 'engine-fixture', executor: executor.id, engine: 'claude', dir: c.dir } });
+        refreshCardShell(c);
+        const card = els.get(c.id), input = card.querySelector('.feedrow input'), send = card.querySelector('[name=send]');
+        const canResume = !input.disabled && !send.disabled;
+        c.remoteSession = null; refreshCardShell(c);
+        const missingBlocked = input.disabled && send.disabled;
+        c.executor = 'local'; c.remoteSession = { id: 'engine-fixture' }; refreshCardShell(c);
+        return { type: payload?.executors?.[0]?.type, savedHost, pendingRestart, canResume, missingBlocked, localBlocked: input.disabled && send.disabled };
+      } finally {
+        window.fetch = original; ST.config.executors = previousExecutors; ST.config.savedExecutors = previousSaved;
+        for (const key of Object.keys(c)) if (!Object.hasOwn(previous, key)) delete c[key];
+        Object.assign(c, previous); refreshCardShell(c);
+      }
+    });
+    check(remoteControls.type === 'ssh', 'remote executor settings must include the required ssh type in the saved payload');
+    check(remoteControls.savedHost === '192.0.2.20' && remoteControls.pendingRestart,
+      'settings must retain pending executor changes and distinguish them from the running connection');
+    check(remoteControls.canResume, 'an interrupted remote session with a saved engine id must permit continuation');
+    check(remoteControls.missingBlocked && remoteControls.localBlocked, 'interrupted sessions without a reusable remote id must still require redispatch');
+
+    await current.evaluate(() => fetchState(true));
+    const sshSettings = await current.evaluate(async () => {
+      const original = window.fetch, previousConfig = ST.config, previousHealth = ST.executors;
+      const executor = { id: 'probe-fixture', type: 'ssh', host: '192.0.2.10', user: 'fixture', port: 22, keyPath: '', engines: ['claude', 'codex'], maxSlots: 1, remoteRoot: '~/ctf' };
+      let health = { id: executor.id, ok: true, slots: 1, engineStatus: { claude: 'ready', codex: 'unauthenticated' } };
+      let saved, releaseProbe, probes = 0, probePath;
+      const body = document.createElement('div'); body.style.width = '340px'; document.body.append(body);
+      window.fetch = (url, options) => {
+        if (url === '/api/config' && options.method === 'PUT') { saved = JSON.parse(options.body); return Promise.resolve(new Response('{"ok":true}')); }
+        if (/^\/api\/executors\/[^/]+\/probe$/.test(url) && options.method === 'POST') {
+          probes++; probePath = url; return new Promise(resolve => releaseProbe = resolve);
+        }
+        if (url === '/api/state') return Promise.resolve(new Response(JSON.stringify({ ...ST, executors: [health] })));
+        return original(url, options);
+      };
+      try {
+        ST.config = { ...ST.config, executors: [executor], savedExecutors: [{ ...executor, port: undefined }] }; ST.executors = [health];
+        await renderDispTab(body);
+        const row = body.querySelector('.exrow'), port = row.querySelector('[name=port]');
+        const defaultPort = port?.value === '22' && port.type === 'number' && port.min === '1' && port.max === '65535';
+        const legacyPort = !row.querySelector('[name=hth]').title.includes('重启');
+        const text = row.textContent;
+        const independentStatus = /SSH.*可达/.test(text) && /Claude.*认证已配置/i.test(text) && /Codex.*未配置认证/i.test(text)
+          && body.textContent.includes('~/.config/ctf-ops/env') && /修改后.*重新检查/.test(body.textContent)
+          && row.querySelector('[name=probeHint]').textContent.includes('未验证 API 调用');
+        const fits = row.scrollWidth <= row.clientWidth + 1;
+        if (port) port.value = '2222';
+        row.querySelector('[name=keyPath]').value = '';
+        await body.querySelector('.btn.acc').onclick();
+        const numericPort = saved?.executors?.[0]?.port === 2222 && saved.executors[0].keyPath === '';
+        let invalidPorts = !!port;
+        if (port) {
+          for (const value of ['', '0', '65536', '22.5']) {
+            port.value = value; saved = undefined;
+            await body.querySelector('.btn.acc').onclick();
+            invalidPorts &&= saved === undefined;
+          }
+          port.value = '2222';
+        }
+        row.querySelector('[name=host]').value = 'unsaved-host.example';
+        row.querySelector('[name=id]').value = 'unsaved-id';
+        const probe = row.querySelector('[name=probe]');
+        let rechecked = false;
+        if (probe) {
+          const pending = probe.onclick(); probe.onclick();
+          const busy = probe.disabled && probes === 1;
+          health = { ...health, engineStatus: { claude: 'ready', codex: 'ready' } };
+          releaseProbe(new Response(JSON.stringify({ ok: true, engineStatus: health.engineStatus }))); await pending;
+          rechecked = busy && probePath === '/api/executors/probe-fixture/probe' && !probe.disabled
+            && row.querySelector('[name=host]').value === 'unsaved-host.example' && row.querySelector('[name=id]').value === 'unsaved-id'
+            && /Codex.*认证已配置/i.test(row.textContent);
+        }
+        ST.config.savedExecutors = [{ ...executor, port: 2200 }];
+        body.replaceChildren(); await renderDispTab(body);
+        const changedPort = body.querySelector('[name=hth]').title.includes('重启');
+        health = { ...health, ok: false, error: 'Fixture SSH failure', engineStatus: { claude: 'missing', codex: 'unknown' } }; ST.executors = [health];
+        body.replaceChildren(); await renderDispTab(body);
+        const failedStatus = /Claude.*未安装/i.test(body.textContent) && /Codex.*未确认/i.test(body.textContent) && body.textContent.includes('Fixture SSH failure');
+        return { defaultPort, legacyPort, independentStatus, fits, numericPort, invalidPorts, rechecked, changedPort, failedStatus };
+      } finally { window.fetch = original; ST.config = previousConfig; ST.executors = previousHealth; body.remove(); }
+    });
+    check(sshSettings.defaultPort && sshSettings.numericPort && sshSettings.invalidPorts, 'SSH settings must default to numeric port 22, constrain its range, and save a custom port with an optional key');
+    check(sshSettings.legacyPort && sshSettings.changedPort, 'pending restart comparison must normalize omitted port to 22 and detect custom port changes');
+    check(sshSettings.independentStatus && sshSettings.failedStatus, 'SSH reachability and both engine authentication states must be readable independently, with remote environment guidance and no claim of API validity');
+    check(sshSettings.rechecked, 'executor recheck must run once, await refreshed health, and preserve unsaved settings');
+    check(sshSettings.fits, 'executor settings must fit a narrow settings panel without horizontal overflow');
+
+    await current.evaluate(() => fetchState(true));
+    const detachedSession = await current.evaluate(async () => {
+      const c = ST.challenges[0], previous = { ...c }, original = window.fetch;
+      Object.assign(c, { status: 'idle', executor: 'srv1', engine: 'claude', sessionId: 'r_previous', turnActive: false, flag: 'previous-result',
+        remoteSession: { id: 'engine-previous', executor: 'srv1', engine: 'claude', dir: c.dir } });
+      const snapshot = JSON.stringify(ST);
+      let releaseSnapshot;
+      window.fetch = (url, options) => {
+        if (url === '/api/state') return new Promise(resolve => releaseSnapshot = resolve);
+        if (url === '/api/challenges/' + c.id && options.method === 'PUT') return Promise.resolve(new Response(JSON.stringify({ challenge: {
+          ...c, ...JSON.parse(options.body), status: 'draft', sessionId: null, remoteSession: null, flag: null, wpFed: false,
+        } })));
+        return original(url, options);
+      };
+      try {
+        const stale = fetchState(true);
+        while (!releaseSnapshot) await new Promise(resolve => setTimeout(resolve, 0));
+        await saveField(c, { executor: 'srv2' });
+        const applied = c.status === 'draft' && c.sessionId === null && c.flag === null && c.remoteSession === null;
+        releaseSnapshot(new Response(snapshot)); await stale;
+        return { applied, retained: c.status === 'draft' && c.sessionId === null && c.flag === null && c.remoteSession === null };
+      } finally {
+        window.fetch = original; savedEdits.delete(c.id);
+        for (const key of Object.keys(c)) if (!Object.hasOwn(previous, key)) delete c[key];
+        Object.assign(c, previous); refreshCardShell(c);
+      }
+    });
+    check(detachedSession.applied, 'changing executors must apply the server response that detaches the previous session');
+    check(detachedSession.retained, 'an older state snapshot must not restore the session detached by a completed edit');
+
+    const missingDefaultProvider = await current.evaluate(async () => {
+      const original = window.fetch, previousModels = MODELS, results = [];
+      let providers, saved;
+      window.fetch = (url, options) => url === '/api/models' ? Promise.resolve(new Response(JSON.stringify({ providers })))
+        : url === '/api/config' && options.method === 'PUT' ? (saved = JSON.parse(options.body), Promise.resolve(new Response('{"ok":true}')))
+          : original(url, options);
+      try {
+        for (providers of [[], [{ providerId: 'other-provider', models: ['other-model'] }]]) {
+          MODELS = providers;
+          const body = document.createElement('div'); await renderDispTab(body);
+          await body.querySelector('.btn.acc').onclick();
+          results.push(saved.defaultModel.providerId === ST.config.defaultModel.providerId);
+        }
+        return results.every(Boolean);
+      } finally { window.fetch = original; MODELS = previousModels; }
+    });
+    check(missingDefaultProvider, 'dispatch settings must retain the saved provider when discovery is empty or omits it');
+
+    await current.evaluate(() => fetchState(true));
+    const feedEdits = await current.evaluate(async () => {
+      const c = ST.challenges[0], previous = { ...c }, original = window.fetch;
+      const input = els.get(c.id).querySelector('.feedrow input');
+      let release, messages = 0;
+      window.fetch = (url, options) => url === '/api/challenges/' + c.id && options.method === 'PUT' ? new Promise(resolve => release = resolve)
+        : url === '/api/challenges/' + c.id + '/message' ? (messages++, Promise.resolve(new Response('{"ok":true}')))
+          : url === '/api/state' ? Promise.resolve(new Response(JSON.stringify(ST))) : original(url, options);
+      const idle = () => { Object.assign(c, { status: 'idle', executor: 'local', engine: null, sessionId: 'sess_feed_fixture', turnActive: false }); refreshCardShell(c); input.value = 'keep this continuation'; };
+      try {
+        idle();
+        const selection = saveField(c, { executor: 'srv1' }), feed = doFeed(c);
+        await new Promise(resolve => setTimeout(resolve, 0));
+        const waits = messages === 0;
+        release(new Response(JSON.stringify({ challenge: { ...c, executor: 'srv1', status: 'draft', sessionId: null, remoteSession: null } })));
+        await Promise.all([selection, feed]);
+        const detachedBlocked = messages === 0 && input.value === 'keep this continuation';
+        idle();
+        const edit = saveField(c, { desc: 'saved clue' }), continued = doFeed(c);
+        await new Promise(resolve => setTimeout(resolve, 0));
+        const waitsForClue = messages === 0;
+        release(new Response(JSON.stringify({ challenge: { ...c, desc: 'saved clue' } })));
+        await Promise.all([edit, continued]);
+        const savedContinues = messages === 1 && input.value === '';
+        idle(); pendingUploads.set(c.id, Promise.resolve()); await doFeed(c);
+        const uploadBlocked = messages === 1 && input.value === 'keep this continuation';
+        pendingUploads.delete(c.id); failedUploads.set(c.id, [new File(['pending'], 'pending.txt')]); await doFeed(c);
+        return { waits, detachedBlocked, waitsForClue, savedContinues, uploadBlocked, failedUploadBlocked: messages === 1 && input.value === 'keep this continuation' };
+      } finally {
+        window.fetch = original; pendingUploads.delete(c.id); failedUploads.delete(c.id); savedEdits.delete(c.id); unsavedEdits.delete(c.id);
+        for (const key of Object.keys(c)) if (!Object.hasOwn(previous, key)) delete c[key];
+        Object.assign(c, previous); refreshCardShell(c);
+      }
+    });
+    check(feedEdits.waits && feedEdits.detachedBlocked, 'continuation must wait for an executor edit and preserve text when it detaches the session');
+    check(feedEdits.waitsForClue && feedEdits.savedContinues, 'continuation must send once an ordinary pending edit is saved');
+    check(feedEdits.uploadBlocked && feedEdits.failedUploadBlocked, 'pending or failed attachments must block continuation without losing its text');
+
+    const addedField = await current.evaluate(async () => {
+      await openDrawer(); await renderDrawer('board');
+      const original = window.fetch, board = ST.boards[0], previousFields = board.fields;
+      let saved = JSON.parse(JSON.stringify(board.fields));
+      window.fetch = (url, options) => {
+        if (url === '/api/boards/' + board.id && options.method === 'PUT') {
+          saved = JSON.parse(options.body).fields;
+          return Promise.resolve(new Response(JSON.stringify({ board: { ...board, fields: saved } })));
+        }
+        if (url === '/api/state') {
+          const snapshot = JSON.parse(JSON.stringify(ST)); snapshot.boards.find(b => b.id === board.id).fields = saved;
+          return Promise.resolve(new Response(JSON.stringify(snapshot)));
+        }
+        return original(url, options);
+      };
+      try {
+        const before = document.querySelectorAll('#d-body .sec:first-child .fieldrow').length;
+        await [...document.querySelectorAll('#d-body button')].find(button => button.textContent === '+ 字段').onclick();
+        await fetchState(true);
+        const visible = document.querySelectorAll('#d-body .sec:first-child .fieldrow').length === before + 1;
+        const label = document.querySelector('#d-body [aria-label="字段标签"]'); label.value = 'Updated target label'; label.onchange();
+        await fetchState(true);
+        return { visible, retained: saved.length === previousFields.length + 1 && saved[0].label === 'Updated target label' };
+      } finally { window.fetch = original; board.fields = previousFields; closeDrawer(); }
+    });
+    check(addedField.visible && addedField.retained, 'adding a board field must render it and preserve it when another field is edited');
+
+    const generatedFields = await current.evaluate(async () => {
+      await openDrawer();
+      const original = window.fetch, board = ST.boards[0], previousFields = board.fields;
+      board.fields = ['target', 'field2', 'field3'].map(key => ({ key, label: key }));
+      let saved = JSON.parse(JSON.stringify(board.fields));
+      window.fetch = (url, options) => {
+        if (url === '/api/boards/' + board.id && options.method === 'PUT') {
+          const fields = JSON.parse(options.body).fields;
+          if (new Set(fields.map(f => f.key)).size !== fields.length) return Promise.resolve(new Response('{"error":"duplicate field"}', { status: 400 }));
+          saved = fields;
+          return Promise.resolve(new Response(JSON.stringify({ board: { ...board, fields } })));
+        }
+        if (url === '/api/state') {
+          const snapshot = JSON.parse(JSON.stringify(ST)); snapshot.boards.find(b => b.id === board.id).fields = saved;
+          return Promise.resolve(new Response(JSON.stringify(snapshot)));
+        }
+        return original(url, options);
+      };
+      const add = () => [...document.querySelectorAll('#d-body button')].find(button => button.textContent === '+ 字段').onclick();
+      try {
+        await renderDrawer('board');
+        const row = [...document.querySelectorAll('#d-body .fieldrow')].find(row => row.querySelector('input').value === 'field2');
+        row.querySelector('[aria-label="删除字段"]').onclick(); await fetchState(true); await add();
+        const afterDelete = saved.length === 3 && !saved.some(f => f.key === 'field2');
+        await fetchState(true);
+        const key = [...document.querySelectorAll('#d-body [aria-label="字段标识"]')].find(input => input.value === 'field3');
+        key.value = 'field5'; key.onchange(); await add();
+        return { afterDelete, afterRename: saved.length === 4 && saved.some(f => f.key === 'field5') && !saved.some(f => f.key === 'field3') };
+      } finally { window.fetch = original; board.fields = previousFields; closeDrawer(); }
+    });
+    check(generatedFields.afterDelete, 'adding a field after deleting a generated key must choose an unused key');
+    check(generatedFields.afterRename, 'adding a field immediately after renaming a key must preserve that current edit');
+
     const drawer = await current.evaluate(async () => {
       await openDrawer(); await renderDrawer('board');
       const original = window.fetch;
