@@ -19,7 +19,7 @@ console.js（Node ≥ 24，零 npm 依赖，监听 0.0.0.0:7891）
 - 并发闸分池：`runningCount(executorId)` + `slotsOf(c)`（local 用 `maxConcurrent`，远程用各自 `maxSlots`）；`pump()` 只跳过引擎 down 的池。
 - 事件翻译层：local 的 `zc.notifyHandler` 与远程的 `parseCliStreamLine`（claude stream-json / codex exec --json）等价，下游 appendDelta/flag 窗口/落盘/SSE 完全复用。
 - 远程回合：spawn ssh（prompt 走 stdin）→ 退出码即回合边界；续喂 = 新进程 `--resume <remoteSid>`；控制台会话号自生成 `r_*`（indexer 的 `sess_` 红线天然隔离）。
-- reconcile：local 走 subscribe 三连试；远程题重启后统一标 interrupted（ssh 进程已死，续喂可恢复）。
+- reconcile：local 走 subscribe 三连试；远程运行中的题重启后标 interrupted（ssh 进程已死，续喂可恢复），空闲远程题保持 idle。
 - 细节见 [remote-executors.md](remote-executors.md)。
 
 - app-server 崩溃自动重启，队列自动续派；Windows 上 console.js 被强杀产生的孤儿子进程，下次启动按 `data/appserver.pid` 清理（校验命令行防误杀）。
@@ -36,8 +36,8 @@ console.js（Node ≥ 24，零 npm 依赖，监听 0.0.0.0:7891）
 - 停止与续喂响应只更新自己所属的会话及回合；桌面端或本地已开始新回合时，旧响应不会误标中断、关闭新回合或向新会话追加旧指令。
 - 本地开放回合超过两分钟无事件时先查询 CLI 快照；只有明确 idle、无活动回合/工具/权限请求才补记结束。查询失败或期间有新事件、回合切换时保留运行状态。
 - 已验旗但回合仍开放的卡片也参与上述检查；修正关闭状态后立即推动等待队列。手动续喂重新计时，并在新回合开始、输出或工具证据到达前忽略上一回合迟到的结束通知。
-- 排队派发在建会话、订阅或模型/模式初始化阶段遇到进程退出时保留队列，恢复后重试；一旦尝试发送提示词，不自动重发以免重复执行。
-- 自动写 WP 期间本地进程退出会记录错误，但保留已确认的 flag 和 solved 状态。
+- 排队派发在建会话、订阅或模型/模式初始化阶段遇到进程退出时保留队列，恢复后重试；一旦尝试发送提示词，不自动重发以免重复执行。已有会话的题重新派发进入排队后，取消排队或派发失败都恢复排队前的状态与原会话。
+- 自动写 WP 或续喂期间本地进程退出、重启对账发现会话消失、续喂收到会话失效（含 `-32004` 未加载）时都会记录错误，但保留已确认的 flag 和 solved 状态；会话失效后不再自动重试收尾。
 
 ## 3. 状态持久化
 

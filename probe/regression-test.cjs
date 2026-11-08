@@ -734,11 +734,15 @@ test('reconciliation keeps terminal statuses when sessions are dead', async t =>
   app.zc.subscribe = async () => { throw new Error('no such session'); };
   const solved = app.add('won-then-restart'); solved.sessionId = 'sess_won'; solved.status = 'solved'; solved.flag = 'flag{won}';
   const running = app.add('lost-mid-turn'); running.sessionId = 'sess_lost'; running.status = 'running';
+  const writing = app.add('writeup-mid-turn'); writing.sessionId = 'sess_wp'; writing.status = 'running'; writing.flag = 'flag{wp}';
   await app.reconcile();
   assert.equal(solved.status, 'solved');
   assert.equal(solved.flag, 'flag{won}');
   assert.ok(!solved.timeline.some(e => e.event === 'reconcile-dead'));
   assert.equal(running.status, 'interrupted');
+  assert.equal(writing.status, 'solved', 'a dead follow-up turn must not discard a verified flag');
+  assert.equal(writing.flag, 'flag{wp}');
+  assert.equal(app.sessions.get('sess_wp').turnOpen, false);
 });
 
 test('duplicate dispatch is rejected during model precheck', async t => {
@@ -3201,8 +3205,14 @@ test('reconcile marks remote running cards interrupted after restart', async t =
   local.status = 'idle'; local.sessionId = 'sess_l';
   const remote = app.add('rec-remote');
   remote.status = 'running'; remote.sessionId = 'sess_r'; remote.executor = 'srv1';
+  const writing = app.add('rec-remote-writeup');
+  writing.status = 'running'; writing.sessionId = 'r_wp'; writing.executor = 'srv1'; writing.flag = 'flag{remote}';
+  const idle = app.add('rec-remote-idle');
+  idle.status = 'idle'; idle.sessionId = 'r_idle'; idle.executor = 'srv1';
   await app.reconcile();
   assert.equal(remote.status, 'interrupted'); // ssh 回合进程随控制台退出死亡
+  assert.equal(writing.status, 'solved');     // 已验旗的收尾回合中断不丢 solved
+  assert.equal(idle.status, 'idle');          // 空闲远程会话没有进程,重启不影响
   assert.equal(local.status, 'idle');         // local 走正常 subscribe 对账
 });
 
@@ -3594,14 +3604,77 @@ test('artifact pull cannot overwrite a file through a nested directory junction'
   fs.writeFileSync(path.join(outside, 'keep.txt'), 'original outside');
   fs.symlinkSync(outside, path.join(target, 'sub'), 'junction');
   const archive = path.join(app.root, 'fixture.tar');
-  const packed = require('node:child_process').spawnSync('tar', ['-C', source, '-cf', archive, '.'], { windowsHide: true });
+  // Stream to stdout: GNU tar (Git Bash PATH) reads "C:\..." archive names as a remote host.
+  const packed = require('node:child_process').spawnSync('tar', ['-C', source, '-cf', '-', '.'], { windowsHide: true });
   assert.equal(packed.status, 0, String(packed.stderr));
+  fs.writeFileSync(archive, packed.stdout);
   const transfer = ex.transfer.bind(ex);
   ex.transfer = (cmd, args, dest, destArgs) => transfer(process.execPath,
     ['-e', "process.stdout.end(require('fs').readFileSync(process.argv[1]))", archive], dest, destArgs);
   const error = await ex.pullArtifacts(c).then(() => null, e => e);
   assert.equal(fs.readFileSync(path.join(outside, 'keep.txt'), 'utf8'), 'original outside');
   assert.equal(error?.status, 403);
+});
+
+test('artifact pull extracts into a Windows task path with whichever tar is first on PATH', async t => {
+  const app = harness(t), c = app.add('remote-pull-path');
+  const ex = new app.RemoteCliExecutor(EXEC_CFG);
+  const source = path.join(app.root, 'source'), archive = path.join(app.root, 'fixture.tar');
+  fs.mkdirSync(path.join(source, 'sub'), { recursive: true });
+  fs.writeFileSync(path.join(source, 'sub', 'keep.txt'), 'remote artifact');
+  const packed = require('node:child_process').spawnSync('tar', ['-C', source, '-cf', '-', '.'], { windowsHide: true });
+  assert.equal(packed.status, 0, String(packed.stderr));
+  fs.writeFileSync(archive, packed.stdout);
+  const transfer = ex.transfer.bind(ex);
+  // The real local tar receives "...\tasks\...\artifacts\remote-srv1", which GNU tar would unescape.
+  ex.transfer = (cmd, args, dest, destArgs) => transfer(process.execPath,
+    ['-e', "process.stdout.end(require('fs').readFileSync(process.argv[1]))", archive], dest, destArgs);
+  await ex.pullArtifacts(c);
+  assert.equal(fs.readFileSync(path.join(app.root, 'tasks', c.dir, 'artifacts', 'remote-' + ex.id, 'sub', 'keep.txt'), 'utf8'), 'remote artifact');
+});
+
+test('an expired session keeps a verified flag solved and does not retry its writeup', async t => {
+  const app = harness(t), c = app.add('expired-solved');
+  await app.dispatchChallenge(c, true);
+  app.appendDelta(c, 'FLAG: flag{expired}\n');
+  app.zc.req = async () => ({ error: { message: 'Session is not active: ' + c.sessionId } });
+  app.turnCompleted(c); // Automatic writeup reaches the dead session.
+  await tick(); await tick();
+  assert.equal(c.status, 'solved'); assert.equal(c.flag, 'flag{expired}');
+  assert.equal(c.wpFed, true, 'a dead session must not be retried after every upload');
+  assert.equal(app.sessions.get(c.sessionId).turnOpen, false);
+  await assert.rejects(app.feedChallenge(c, 'continue'), e => e.status === 410 && e.message.includes('已保留 flag'));
+  assert.equal(c.status, 'solved');
+  assert.equal(app.sessions.get(c.sessionId).turnOpen, false);
+  assert.equal((await api(app, 'GET', '/api/state')).body.stats.solved, 1);
+});
+
+test('a session unloaded from the app-server is reported as expired instead of a server error', async t => {
+  const app = harness(t), c = app.add('unloaded-feed');
+  await app.dispatchChallenge(c, true); app.turnCompleted(c);
+  // The CLI rejects sessions it has not loaded with this code once its lifecycle manager exists.
+  app.zc.req = async () => ({ error: { code: -32004, message: 'Session runtime is not ready', data: { code: 'runtimeNotReady' } } });
+  await assert.rejects(app.feedChallenge(c, 'continue'), e => e.status === 410);
+  assert.equal(c.status, 'interrupted');
+  assert.equal(app.sessions.get(c.sessionId).turnOpen, false);
+});
+
+test('cancelling or failing a queued redispatch restores the existing session state', async t => {
+  const app = harness(t), c = app.add('queued-redispatch'), holder = app.add('queue-holder');
+  app.store.config.maxConcurrent = 1; app.store.config.autoWriteup = false;
+  await app.dispatchChallenge(c, true);
+  app.appendDelta(c, 'FLAG: flag{queued}\n'); app.turnCompleted(c);
+  const oldSid = c.sessionId;
+  await app.dispatchChallenge(holder, true);
+  assert.equal((await app.dispatchChallenge(c, true)).queued, true);
+  await app.stopChallenge(c);
+  assert.equal(c.status, 'solved'); assert.equal(c.sessionId, oldSid); assert.equal(c.flag, 'flag{queued}');
+  assert.equal((await app.dispatchChallenge(c, true)).queued, true);
+  app.zc.req = async method => method === 'session/create' ? { error: { message: 'fixture create failure' } } : { result: {} };
+  app.turnCompleted(holder); // Frees the slot; the queued redispatch starts and fails.
+  await tick(); await tick();
+  assert.equal(c.status, 'solved'); assert.equal(c.sessionId, oldSid); assert.equal(c.flag, 'flag{queued}');
+  assert.deepEqual([...app.queue], []);
 });
 
 for (const action of ['rename', 'delete', 'executor', 'feed', 'redispatch']) {

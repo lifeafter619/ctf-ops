@@ -88,6 +88,8 @@ setModel | setMode | setThoughtLevel | requestRuntimePreferences`,
 
 `session/usage` 可查会话用量 → Web 端成本面板的现成接口。
 
+本进程未加载的会话(如 app-server 重启后的旧会话)调用 send/subscribe/read/stop 均返回 `-32004`:进程尚未建过会话时消息为 `Session is not active: <id>`,建过之后为 `Session runtime is not ready`。按错误码判断会话失效,不能只匹配消息文本(2026-11-08 核对 CLI 实现)。
+
 ### 2.4 权限模式
 
 会话默认 `mode: "build"`。无人值守解题用 yolo;**搜索路(writeup 检索)建议 plan 模式**(只读,安全且省心):`session/setMode` 或 create 后设置。

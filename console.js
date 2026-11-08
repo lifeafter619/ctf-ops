@@ -683,8 +683,9 @@ class RemoteCliExecutor {
     const excludes = ['AGENTS.md', 'notes.md', '.ctf-ops-owner', ...c.attachments.map(a => remoteSafeName(path.basename(a.diskPath)))]
       .map(f => `--exclude='./${f}'`).join(' ');
     // ssh tar -cf - | 本地 tar -xf -:拉回流必须双进程管道(exec 只看退出码拿不到 stdout)
+    // GNU tar (Git Bash first in PATH) unescapes "\t" "\a" "\r" in an extract-mode -C path; "/" suits both tars.
     await this.transfer('ssh', this.sshArgs(`tar -C ${dir} ${excludes} -cf - .`),
-      'tar', ['-C', target, '-xf', '-']);
+      'tar', ['-C', target.replaceAll(path.sep, '/'), '-xf', '-']);
   }
   // 启动一个引擎回合进程(派发与续喂共用):返回 { proc } 由调用方挂解析
   async spawnTurn(c, prompt, resumeSid) {
@@ -1003,7 +1004,8 @@ function autoWriteup(c) {
 3. 不再输出 FLAG: 协议行，不派生子 Agent；最后返回 writeup 路径和一句技术总结。`)
     .then(() => { if (current()) { addTimeline(c, 'auto-wp', '已自动派发收尾指令'); saveChallenges(); } })
     .catch(e => {
-      if (current(true) && !(e?.code === 'TIMEOUT' && (s.eventCount || 0) > eventCount)) {
+      // A dead session cannot accept the follow-up until redispatch resets the latch.
+      if (current(true) && e?.status !== 410 && !(e?.code === 'TIMEOUT' && (s.eventCount || 0) > eventCount)) {
         c.wpFed = false; saveChallenges();
       }
     });
@@ -1325,6 +1327,7 @@ const runningCount = exId => store.challenges.filter(c => executorIdOf(c) === ex
 const poolFull = c => runningCount(executorIdOf(c)) >= slotsOf(c);
 
 function enqueue(c) {
+  c.queuedFrom = c.status; // A cancelled or failed redispatch returns to its existing session state.
   c.status = 'queued';
   addTimeline(c, 'queued', `并发已满(${slotsOf(c)}@${executorIdOf(c)})`);
   queue.push(c.id);
@@ -1504,11 +1507,12 @@ async function startSession(c) {
     const retryQueued = previous.status === 'queued' && !sendAttempted && !keepExternal && zc.down
       && (e?.code === 'PROC_DEAD' || e?.code === 'PROC_DOWN' || e?.code === 'WRITE');
     if (!keepExternal) Object.assign(c, previous);
+    if (c.status === 'queued' && !retryQueued) c.status = c.queuedFrom || 'draft';
     if (zc.down && (c.status === 'running' || c.status === 'idle')) c.status = 'interrupted';
     if (retryQueued) {
       setStatus(c, 'queued', 'dispatch-retry', e.message || e.code);
     } else {
-      setStatus(c, c.status === 'queued' ? 'draft' : c.status, 'dispatch-failed', e.message || e.code);
+      setStatus(c, c.status, 'dispatch-failed', e.message || e.code);
     }
     throw e;
   } finally {
@@ -1663,7 +1667,7 @@ async function startRemoteSession(c, ex) {
       sidIndex.delete(c.sessionId);
     }
     if (!keepExternal) Object.assign(c, previous);
-    setStatus(c, c.status === 'queued' ? 'draft' : c.status, 'dispatch-failed', String(e.message || e.code || e));
+    setStatus(c, c.status === 'queued' ? c.queuedFrom || 'draft' : c.status, 'dispatch-failed', String(e.message || e.code || e));
     throw e;
   } finally {
     starting.delete(c.id);
@@ -1763,10 +1767,11 @@ async function feedChallenge(c, text) {
         externalTurn = true; // 服务端有回合在跑 = 桌面端人工接手,内容未送达,但状态要跟上外部回合
         throw { status: 409, message: '回合进行中，等本轮结束后再续喂' };
       }
-      if (/not active|no such session|not found/i.test(msg)) {
+      // -32004: not resident in this app-server; after any create the CLI says "Session runtime is not ready".
+      if (code === -32004 || /not active|no such session|not found/i.test(msg)) {
         const current = sameTurn();
-        if (current) setStatus(c, 'interrupted', 'session-dead', '会话已不存在，请重新派发');
-        throw { status: 410, message: current ? '会话已失效，已标记为中断 —— 请「重新派发」新建会话' : '旧续喂回合已失效，当前回合未被改动' };
+        if (current) { s.turnOpen = false; setStatus(c, c.flag ? 'solved' : 'interrupted', 'session-dead', '会话已不存在，请重新派发'); }
+        throw { status: 410, message: current ? `会话已失效，${c.flag ? '已保留 flag' : '已标记为中断'} —— 请「重新派发」新建会话` : '旧续喂回合已失效，当前回合未被改动' };
       }
       throw { status: 502, message: 'session/send: ' + (msg || code) };
     }
@@ -1784,8 +1789,6 @@ async function feedChallenge(c, text) {
       delete s.awaitingTurnStart;
       s.turnOpen = true;
       setStatus(c, 'running', 'external-turn'); // 不能回滚成"无回合",否则外部回合的事件会被去重丢弃
-    } else if (c.status === 'interrupted') {
-      s.turnOpen = false;
     } else if ((s.eventCount || 0) === eventCount && c.status === 'running') {
       s.turnOpen = false;
       setStatus(c, previousStatus);
@@ -1799,7 +1802,7 @@ async function stopChallenge(c) {
   if (dispatches.has(c.id) || stopping.has(c.id)) throw httpError(409, '会话正在初始化或停止，请稍后重试');
   if (c.status === 'queued') { // 取消排队
     const qi = queue.indexOf(c.id); if (qi >= 0) queue.splice(qi, 1);
-    setStatus(c, 'draft', 'unqueued');
+    setStatus(c, c.queuedFrom || 'draft', 'unqueued');
     return;
   }
   const ex = resolveExecutor(c);
@@ -1843,8 +1846,9 @@ function reconcileRemote() {
   for (const c of store.challenges) {
     if (executorIdOf(c) === 'local' || remoteExecutors.get(executorIdOf(c))?.runs.has(c.id) || starting.has(c.id)) continue;
     if (c.status === 'queued' && !queue.includes(c.id)) queue.push(c.id);
-    if ((c.status === 'running' || c.status === 'idle') && c.sessionId)
-      setStatus(c, 'interrupted', 'reconcile-restart', '控制台重启，远程连接已断开（有会话 ID 时可续喂恢复）');
+    // Idle remote turns have no live process; only a running turn dies with the console.
+    if (c.status === 'running' && c.sessionId)
+      setStatus(c, c.flag ? 'solved' : 'interrupted', 'reconcile-restart', '控制台重启，远程连接已断开（有会话 ID 时可续喂恢复）');
   }
 }
 // --- 启动对账与自愈 ---
@@ -1856,7 +1860,7 @@ async function reconcile() {
   // 设计§5.4:只对账 running/idle。solved/failed/interrupted 是终态,重启后死会话不应把它们改写
   // (重启必杀孤儿 app-server,全会话皆死,若纳入对账会把已解出的题回退成「已中断」)
   // 远程执行器的回合进程随控制台退出而死亡(ssh 子进程被杀,远程 CLI 收 SIGHUP):
-  // 重启后统一标 interrupted;远程引擎支持 resume,续喂即可带着上下文恢复
+  // 重启时运行中的回合标 interrupted(已验旗保留 solved);远程引擎支持 resume,续喂即可带着上下文恢复
   reconcileRemote();
   const jobs = store.challenges.filter(c => (c.status === 'running' || c.status === 'idle') && c.sessionId && executorIdOf(c) === 'local');
   // 对账开始即计时:死会话最坏 3×15s 重试,任务多时单卡对账开始可能晚于 correctStaleRunning
@@ -1889,7 +1893,7 @@ async function reconcile() {
         log('[reconcile] 恢复跟踪:', c.title, c.sessionId);
       } else {
         s.turnOpen = false;
-        setStatus(c, 'interrupted', 'reconcile-dead', '会话已不存在');
+        setStatus(c, c.flag ? 'solved' : 'interrupted', 'reconcile-dead', '会话已不存在');
         flushLogBuf(c);
       }
     }
