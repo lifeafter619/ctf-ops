@@ -1,7 +1,7 @@
-# CTF 任务调度系统 —— ZCode 集成技术方案(已全部实测验证)
+# CTF 任务调度系统 —— ZCode 集成协议与验证范围
 
 > 环境:zcode 0.17.0 桌面版(Windows,`D:\Zcode`),验证日期 2026-10-28。
-> 文档中所有接口、字段、过滤条件均为逆向 + 实机验证结论,非猜测。
+> 本地协议记录始于 2026-10-28；远程身份与桌面恢复边界于 2026-11-08 补充验证。单独的 headless 续喂成功不能代替桌面端打开验证，详见 `audit-2026-11-08.md`。
 
 ## 0. 架构一句话
 
@@ -35,6 +35,8 @@
 | 主会话库 | `~/.zcode/cli/db/db.sqlite` | 会话内容存储,app-server 自动写,**不要碰** |
 | 凭据 | 自动共享桌面版登录态 | 无需额外认证 |
 
+设置 `ZCODE_DATA_BASE_DIR` 时，控制台和 CLI 使用该目录下的 `.zcode/`；设置 `ZCODE_PERSONAL_PROVIDER_CONFIG_FILE` 时，模型列表读取该文件。相对路径统一以 app-server 的工作目录（本仓库根）解析。索引路径和模型发现必须与实际启动的 CLI 环境一致，不能固定回退到用户主目录。
+
 ## 2. app-server 协议规范
 
 ### 2.1 消息格式
@@ -53,7 +55,8 @@ stdio 上**每行一个 JSON**。注意:**不是标准 JSON-RPC,禁止带 `jsonr
 ```
 1. session/create   params: { workspace: { workspacePath: "真实绝对路径", workspaceKey: "同路径" } }
    → result.session.sessionId, result.session.traceId
-   ⚠ workspaceKey 必须是真实存在的目录路径,假 key 会导致桌面端无法归档/置顶
+   本地 workspaceKey = workspacePath；远程 workspaceKey = workspaceIdentity。
+   远程 create/resume 必须同时传 workspaceIdentity，不能只给远程 workspaceKey。
 
 2.  (必须)应答服务器反向请求 session/requestRuntimePreferences
    → 回 { nativeSearchEnhancementsEnabled: false },否则 create 15 秒超时
@@ -118,7 +121,8 @@ WHERE deleted = 0
 
 ```sql
 INSERT INTO tasks (
-  workspace_key, workspace_path,        -- 真实工作区路径(本项目固定 ctf-web-zcode)
+  workspace_key, workspace_path,        -- 所选项目的身份键与真实路径
+  workspace_identity,                  -- 本地 NULL；远端必须与 CLI 的 workspaceIdentity 一致
   task_id,                              -- app-server 返回的 sessionId (sess_uuid)
   title,                                -- 题目名,后续可 UPDATE(如 "✅ web1 - flag{...}")
   task_status,                          -- running / completed
@@ -157,7 +161,15 @@ INSERT INTO tasks (
 
 **标题格式约定**:`re-{题名}-{状态}`,状态词映射(demo 系列实测后定为 console.js 的 `INDEX_STATUS_LABEL`):`draft=未派发 / queued=排队中 / running=解题中 / idle=待续喂 / solved=已解出 / failed=失败 / interrupted=中断`,如 `re-ezsql-已解出`。调度器在派发和每次状态变更时按此格式 UPDATE。
 
-运行中进度更新:`UPDATE tasks SET title=?, task_status=?, cli_last_outcome=?, updated_at=?, cli_updated_at=? WHERE task_id=?` —— 每次状态变更按 `re-{题名}-{状态}` 格式刷新标题。(2026-10-30 修正:UPDATE 与 INSERT 一样属外部直写,不会实时推送到桌面端;新标题在下次全量查询或重启后可见。)
+状态更新必须同步 `title`、`cli_title`、`task_status`、`cli_last_outcome` 与 `meta_json` 的标题、状态和更新时间；只更新 `title` 会被桌面端保存的自定义 `cli_title` 覆盖。`meta_json.status` 仅接受 `running/completed/error`，索引的 `interrupted` 应映射为元数据的 `error`。外部写入不产生桌面刷新事件，新标题在重新查询后可见。
+
+### 3.2.1 远程身份与旧会话修复（2026-11-08）
+
+必须保持四处一致：RPC 的 `workspaceIdentity`、核心会话的 `workspace_id`、索引的 `workspace_identity`、`meta_json.workspaceIdentity`。真实文件路径仍使用 `workspacePath`。仅让任务行显示在正确项目下，不能证明会话可被该项目恢复。
+
+旧版桥接遗漏身份时，先备份核心会话库与任务索引，校验精确会话 ID、原项目、主机和目录，再使用 CLI 自带的 `v4/conversation/subscribe`：主题为 `sessions-index/<workspaceIdentity>`，传完整 workspace 和 `legacyTaskIds: [精确会话ID]`，完成后取消订阅。该接口只认领显式名单中目录一致且身份为空的会话；不要自行批量重写核心会话库。随后补齐同一索引行的身份元数据。
+
+修复验收必须使用完整远程 workspace，在全新 `--surface desktop` 进程中执行恢复与 `session/lifecycle/ensureReady`，确认 `state: ready`、`lastError: null`；再关闭并重新打开桌面标签验证。不能用缺少身份的原桥接参数自证恢复成功。
 
 ### 3.3 操作红线
 
@@ -191,7 +203,7 @@ INSERT INTO tasks (
    └─ 若 A 先命中 writeup → 会话C(或续B)注入 writeup 摘要
 ⑤ 事件流中提取 flag(正则 flag{...} 等按赛制)
 ⑥ 自动提交 CTFd → 失败则把回显发回原会话继续(会话天然有上下文)
-⑦ 全程同步 UPDATE tasks-index 行:标题带状态/flag,桌面端实时可见
+⑦ 全程同步 UPDATE tasks-index 行:标题带状态,桌面端重新查询后可见
 ```
 
 ### 5.2 模块划分建议

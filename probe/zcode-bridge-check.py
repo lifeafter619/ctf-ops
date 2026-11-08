@@ -55,6 +55,38 @@ class IndexTests(unittest.TestCase):
                 self.index.update(sid, "changed", "completed")
         self.assertEqual(self.db.execute("SELECT title FROM tasks WHERE task_id='session_native'").fetchone()[0], "keep")
 
+    def test_remote_identity_reaches_index_metadata_and_cli(self):
+        columns = {row[1] for row in self.db.execute('PRAGMA table_info(tasks)')}
+        if 'workspace_identity' not in columns:
+            self.db.execute('ALTER TABLE tasks ADD COLUMN workspace_identity TEXT')
+        self.index.insert('sess_identity', 'trace', 'task', 'provider/model', 'yolo')
+        identity, meta = self.db.execute("SELECT workspace_identity,meta_json FROM tasks WHERE task_id='sess_identity'").fetchone()
+        self.assertEqual(identity, self.index.workspace_key)
+        self.assertEqual(json.loads(meta)['workspaceIdentity'], identity)
+        self.run_resumed_turn(expected_workspace_identity=self.index.workspace_key)
+        self.run_resumed_turn(expected_workspace_identity=self.index.workspace_key, resume=False)
+
+    def test_local_project_keeps_its_filesystem_identity(self):
+        self.db.execute("UPDATE projects SET host_id='local'")
+        self.db.commit()
+        index = bridge.TaskIndex(self.file, self.root / 'backups', '/opt/remote-ctf')
+        index.insert('sess_local', 'trace', 'task', 'provider/model', 'yolo')
+        key, identity, meta = self.db.execute("SELECT workspace_key,workspace_identity,meta_json FROM tasks WHERE task_id='sess_local'").fetchone()
+        self.assertEqual(key, '/opt/remote-ctf')
+        self.assertIsNone(identity)
+        self.assertNotIn('workspaceIdentity', json.loads(meta))
+
+    def test_completed_index_metadata_matches_visible_status(self):
+        self.index.insert('sess_status', 'trace', 'task', 'provider/model', 'yolo')
+        self.index.update('sess_status', 'task', 'completed')
+        row = self.db.execute("SELECT title,cli_title,task_status,meta_json FROM tasks WHERE task_id='sess_status'").fetchone()
+        self.assertEqual(row[:3], ('re-task-待续喂', 're-task-待续喂', 'completed'))
+        self.assertEqual(json.loads(row[3])['status'], 'completed')
+        self.index.update('sess_status', 'task', 'interrupted')
+        status, meta = self.db.execute("SELECT task_status,meta_json FROM tasks WHERE task_id='sess_status'").fetchone()
+        self.assertEqual(status, 'interrupted')
+        self.assertEqual(json.loads(meta)['status'], 'error', 'desktop TaskMeta does not accept interrupted')
+
     def test_failed_backup_blocks_insert(self):
         self.index.backup_dir.write_text("not a directory", encoding="utf-8")
         with self.assertRaises(OSError):
@@ -145,20 +177,26 @@ class IndexTests(unittest.TestCase):
         with patch.object(bridge.pathlib.Path, 'home', return_value=self.root), patch.object(bridge.shutil, 'which', side_effect=lambda name: str(install / name)):
             return bridge.runtime()
 
-    def run_resumed_turn(self, solved=False, text='', expected_index_file=None):
+    def run_resumed_turn(self, solved=False, text='', expected_index_file=None, expected_workspace_identity=None, resume=True):
         updates = []
 
         class FakeIndex:
-            workspace_key = '/opt/remote-ctf'
+            workspace_key = expected_workspace_identity or '/opt/remote-ctf'
+            workspace_identity = expected_workspace_identity
             def __init__(self, file, *_):
                 if expected_index_file is not None:
                     assert file == expected_index_file, (file, expected_index_file)
             def verify_session(self, sid): pass
+            def insert(self, *args): pass
             def update(self, sid, title, status, solved=False): updates.append((status, solved))
 
         class FakeClient:
             def __init__(self, command, env, event): self.event = event
             def call(self, method, params):
+                if method in ('session/create', 'session/resume') and expected_workspace_identity:
+                    assert params['workspace'].get('workspaceIdentity') == expected_workspace_identity, params['workspace']
+                if method == 'session/create':
+                    return dict(session=dict(sessionId='sess_owned', traceId='trace'))
                 if method == 'session/send':
                     if text:
                         self.event(dict(method='session/event', params=dict(sessionId='sess_owned', type='model.streaming', payload=dict(kind='text_delta', delta=text))))
@@ -166,7 +204,7 @@ class IndexTests(unittest.TestCase):
                 return {}
             def close(self): pass
 
-        options = dict(root=str(self.root), resume='sess_owned', title='task', model=dict(providerId='fixture', modelId='model'), mode='yolo', solved=solved)
+        options = dict(root=str(self.root), resume='sess_owned' if resume else None, title='task', model=dict(providerId='fixture', modelId='model'), mode='yolo', solved=solved)
         with patch.object(bridge, 'TaskIndex', FakeIndex), patch.object(bridge, 'Client', FakeClient), patch.object(bridge, 'runtime', return_value=([], {})), patch.object(bridge.sys, 'argv', ['bridge', json.dumps(options)]), patch.object(bridge.sys, 'stdin', io.StringIO('write notes')), patch.object(bridge.sys, 'stdout', io.StringIO()):
             self.assertEqual(bridge.main(), 0)
         return updates

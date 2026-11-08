@@ -359,6 +359,7 @@ function setFormBusy(form, busy) {
 let TOKEN = new URLSearchParams(location.search).get('token');
 if (TOKEN) history.replaceState(null, '', location.pathname);
 TOKEN = TOKEN || localStorage.getItem('ops-token') || '';
+let authVersion = 0;
 
 let ST = null;                 // /api/state 结果
 const challengesById = new Map();
@@ -407,6 +408,7 @@ $('#boot-go').onclick = $('#boot-token').onkeydown = e => {
   const token = $('#boot-token').value.trim(), button = $('#boot-go');
   if (!token || button.disabled) return;
   return runAction(button, async () => {
+    authVersion++;
     TOKEN = token;
     // An older request belongs to its original token; settle it before validating this submission.
     if (stateRequest) await stateRequest.catch(() => {});
@@ -483,7 +485,14 @@ async function loadState(revision) {
   const next = await api('GET', '/api/state');
   const oldBoards = new Map((ST?.boards || []).map(b => [b.id, b]));
   const oldChallenges = new Map((ST?.challenges || []).map(c => [c.id, c]));
-  next.boards = next.boards.map(b => Object.assign(oldBoards.get(b.id) || {}, b));
+  let rolledBackBoardFields = false;
+  next.boards = next.boards.map(b => {
+    const draft = boardFieldDrafts.get(b.id);
+    if (draft && (pendingBoardFields.has(b.id) || draft.revision > revision)) b.fields = draft.fields;
+    else if (draft) { rolledBackBoardFields ||= !!draft.failed; boardFieldDrafts.delete(b.id); }
+    return Object.assign(oldBoards.get(b.id) || {}, b);
+  });
+  for (const id of boardFieldDrafts.keys()) if (!next.boards.some(board => board.id === id)) boardFieldDrafts.delete(id);
   next.challenges = next.challenges.map(c => {
     const old = oldChallenges.get(c.id);
     const newer = old && (liveRevisions.get(c.id) || 0) > revision
@@ -517,6 +526,7 @@ async function loadState(revision) {
     syncTermSnapshot(c);
   }
   syncCards();
+  if (rolledBackBoardFields && drawerTab === 'board' && $('#drawer').classList.contains('open')) renderDrawer('board');
 }
 function updateStats() {
   if (!ST) return;
@@ -1682,6 +1692,22 @@ function renderTplTab(body) {
 }
 
 /* ---- 板块 tab ---- */
+const pendingBoardFields = new Map(), boardFieldDrafts = new Map();
+function saveBoardFields(id, fields) {
+  const draft = { fields, revision: ++liveRevision };
+  boardFieldDrafts.set(id, draft);
+  const snapshot = fields.map(field => ({ ...field }));
+  const save = () => api('PUT', '/api/boards/' + id, { fields: snapshot });
+  const previous = pendingBoardFields.get(id);
+  const request = (previous ? previous.catch(() => {}).then(save) : save()).then(result => {
+    draft.revision = ++liveRevision; return result;
+  }, error => { draft.failed = true; throw error; });
+  const completion = request.finally(() => {
+    if (pendingBoardFields.get(id) === completion) pendingBoardFields.delete(id);
+  });
+  pendingBoardFields.set(id, completion);
+  return completion;
+}
 function renderBoardTab(body) {
   const version = drawerVersion;
   const renderCurrent = () => { if (version === drawerVersion && body.isConnected) renderDrawer('board'); };
@@ -1728,7 +1754,12 @@ function renderBoardTab(body) {
     s.append(h, orderRow);
     s.append(el('div', 'hint', '数字 = 首页快速录入框数量(0-8) · 隐藏后可在此恢复显示 · 自定义字段渲染为 {{key}} 占位符'));
     const fl = el('div'); fl.style.display = 'flex'; fl.style.flexDirection = 'column'; fl.style.gap = '5px';
-    const fields = b.fields || [];
+    const fields = boardFieldDrafts.get(b.id)?.fields || b.fields || [];
+    const commit = () => saveBoardFields(b.id, fields).then(() => fetchStateSoon()).catch(async e => {
+      toast(e.message, 'err');
+      while (pendingBoardFields.has(b.id)) await pendingBoardFields.get(b.id).catch(() => {});
+      await fetchState(true).catch(() => {});
+    });
     const renderFields = () => {
       fl.innerHTML = '';
       fields.forEach((f, i) => {
@@ -1738,9 +1769,6 @@ function renderBoardTab(body) {
         const rq = el('button', 'x', f.required ? '必填✓' : '选填');
         const ph = el('input'); ph.value = f.placeholder || ''; ph.placeholder = '占位提示'; ph.setAttribute('aria-label', '字段占位提示');
         const rm = el('button', 'x', '✕'); rm.setAttribute('aria-label', '删除字段');
-        // 本地数组已被就地改动,失败时必须回拉服务端并重渲染,否则非法值残留到后续提交
-        const commit = () => api('PUT', '/api/boards/' + b.id, { fields }).then(() => fetchStateSoon())
-          .catch(e => { toast(e.message, 'err'); fetchState(true).then(renderCurrent).catch(() => {}); });
         rq.onclick = () => { fields[i].required = !fields[i].required; commit(); renderFields(); };
         k.onchange = () => { fields[i].key = k.value.trim(); commit(); };
         lb.onchange = () => { fields[i].label = lb.value; commit(); };
@@ -1755,9 +1783,8 @@ function renderBoardTab(body) {
     addf.onclick = () => runAction(addf, async () => {
       let number = fields.length + 1;
       while (fields.some(field => field.key === 'field' + number)) number++;
-      const next = fields.concat([{ key: 'field' + number, label: '新字段', required: false, placeholder: '' }]);
-      await api('PUT', '/api/boards/' + b.id, { fields: next });
-      await fetchState(true); renderCurrent();
+      fields.push({ key: 'field' + number, label: '新字段', required: false, placeholder: '' });
+      renderFields(); await commit();
     });
     s.append(fl, addf);
     body.append(s);
@@ -1837,7 +1864,7 @@ async function renderDispTab(body) {
       status.replaceChildren(el('span', '', `SSH：${!h ? '未检查' : h.ok ? '可达' : '不可达'}`));
       for (const engine of saved.engines || []) status.append(el('span', '', `${engine}：${labels[h?.engineStatus?.[engine]] || labels.unknown}`));
       if (pending) status.append(el('span', 'ex-note', '已保存的配置需重启生效；以下检查使用当前运行配置。'));
-      if (h?.error) status.append(el('span', 'ex-note', h.error));
+      if (h?.error) status.append(el('span', 'ex-note', esc(h.error)));
       probe.hidden = !live;
       r.querySelector('[name=probeHint]').textContent = live ? '仅检查认证配置，未验证 API 调用。' : '保存并重启后可检查连接。';
     };
@@ -1903,8 +1930,12 @@ function renderSysTab(body) {
   const reset = s1.querySelector('[name=reset]');
   reset.onclick = () => runAction(reset, async () => {
     if (!confirm('重置访问令牌？当前浏览器将自动换用新令牌，其他设备需重新输入。')) return;
+    const version = authVersion;
     const r = await api('POST', '/api/config/reset-token');
+    if (version !== authVersion) return;
+    authVersion++;
     TOKEN = r.token; localStorage.setItem('ops-token', TOKEN);
+    $('#boot').classList.remove('show');
     s1.querySelector('[name=tk]').value = TOKEN.slice(0, 4) + '…' + TOKEN.slice(-4);
     toast('令牌已重置', 'ok'); connectSSE();
   });

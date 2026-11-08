@@ -1077,6 +1077,49 @@ for (const evidence of ['turn.started', 'model.streaming']) test(`duplicate solv
   assert.equal(waiting.status, 'running');
 });
 
+for (const evidence of ['turn.started', 'model.streaming', 'tool.started']) test('manual followup ignores previous completion until ' + evidence, async t => {
+  const app = harness(t), c = app.add('manual-end-race');
+  await app.dispatchChallenge(c, true); app.turnCompleted(c);
+  const original = app.zc.req, release = deferred();
+  app.zc.req = async (method, params) => method === 'session/send' ? release.promise : original(method, params);
+  const feeding = app.feedChallenge(c, 'manual followup'), s = app.sessions.get(c.sessionId);
+  const events = s.eventCount;
+  for (const end of [
+    { method: 'state.updated', params: { reason: 'prompt_completed' } },
+    { method: 'session/event', params: { type: 'turn.completed' } },
+    { method: 'computer-use/operation-event', params: { kind: 'turn-completed' } },
+  ]) app.zc.notifyHandler({ ...end, params: { sessionId: c.sessionId, ...end.params } });
+  release.resolve({ result: {} }); await feeding;
+  assert.equal(s.turnOpen, true, 'previous ends cannot release the new followup slot');
+  assert.equal(s.eventCount, events);
+  assert.equal(c.status, 'running');
+  app.zc.notifyHandler({ method: 'session/event', params: { sessionId: c.sessionId, type: evidence, payload: { kind: 'text_delta', delta: 'followup output' } } });
+  app.zc.notifyHandler({ method: 'session/event', params: { sessionId: c.sessionId, type: 'turn.completed' } });
+  assert.equal(s.turnOpen, false);
+  assert.equal(c.status, 'idle');
+});
+
+for (const phase of ['session/subscribe', 'session/setModel', 'session/setMode', 'session/send']) test('queued process loss during ' + phase + ' only retries before prompt delivery', async t => {
+  const app = harness(t), first = app.add('queue-phase-holder'), second = app.add('queue-phase-waiting');
+  app.store.config.maxConcurrent = 1;
+  await app.dispatchChallenge(first, true);
+  assert.equal((await app.dispatchChallenge(second, true)).queued, true);
+  const original = app.zc.req, entered = deferred(), release = deferred();
+  app.zc.req = async (method, ...args) => {
+    if (method === phase) { entered.resolve(); await release.promise; throw { code: 'PROC_DEAD', message: 'fixture initialization process death' }; }
+    if (app.zc.down) throw { code: 'PROC_DOWN', message: 'fixture down' };
+    return original(method, ...args);
+  };
+  app.turnCompleted(first); await entered.promise;
+  app.zc.down = true; app.zc.onDeath(); release.resolve(); await new Promise(resolve => setImmediate(resolve));
+  const retry = phase !== 'session/send';
+  assert.equal(second.status, retry ? 'queued' : 'draft');
+  assert.deepEqual([...app.queue], retry ? [second.id] : []);
+  app.zc.req = original; app.zc.down = false;
+  await app.reconcile(); await new Promise(resolve => setImmediate(resolve));
+  assert.equal(second.status, retry ? 'running' : 'draft');
+});
+
 for (const phase of ['precheck', 'create']) {
   test(`an external solve during cancelled ${phase} still starts automatic writeup`, async t => {
     const app = harness(t), c = app.add('external-writeup-' + phase), original = app.zc.req, entered = deferred(), release = deferred();
@@ -1415,7 +1458,7 @@ for (const nextTurn of ['redispatch', 'continuation']) {
     app.zc.req = async (method, params) => method === 'session/send' && params.content === 'old pending content'
       ? gate.promise : original(method, params);
     const feeding = app.feedChallenge(c, 'old pending content').catch(error => error);
-    app.turnCompleted(c);
+    app.turnStarted(c); app.turnCompleted(c);
     if (nextTurn === 'redispatch') await app.dispatchChallenge(c, true);
     else await app.feedChallenge(c, 'new turn');
     gate.resolve({ error: { message: 'not active' } });
@@ -1433,7 +1476,7 @@ test('late successful continuation cannot echo into a newly dispatched session',
   app.zc.req = async (method, params) => method === 'session/send' && params.content === 'old pending content'
     ? gate.promise : original(method, params);
   const feeding = app.feedChallenge(c, 'old pending content');
-  app.turnCompleted(c); await app.dispatchChallenge(c, true);
+  app.turnStarted(c); app.turnCompleted(c); await app.dispatchChallenge(c, true);
   gate.resolve({ result: {} }); await feeding;
   assert.equal(app.sessions.get(c.sessionId).rb.tail(8000).includes('old pending content'), false);
   assert.equal(c.status, 'running');
@@ -1589,6 +1632,10 @@ test('index mutations preserve native rows and update only exact sess_ IDs', t =
     assert.equal(db.prepare('SELECT cli_title_source FROM tasks WHERE task_id=?').get(c.sessionId).cli_title_source, 'custom');
     c.status = 'solved'; c.flag = 'flag{owned}'; app.indexer.updateTask(c);
     assert.equal(db.prepare('SELECT cli_last_outcome FROM tasks WHERE task_id=?').get(c.sessionId).cli_last_outcome, 'completed');
+    const completed = db.prepare('SELECT title,cli_title,meta_json FROM tasks WHERE task_id=?').get(c.sessionId);
+    assert.equal(completed.title, 're-indexed-已解出');
+    assert.equal(completed.cli_title, completed.title, 'desktop synchronization must not restore the old running title');
+    assert.equal(JSON.parse(completed.meta_json).status, 'completed');
     app.indexer.deleteTask(c);
     assert.equal(db.prepare('SELECT count(*) AS count FROM tasks').get().count, 2);
   } finally { db.close(); }
@@ -1609,6 +1656,68 @@ test('index insertion never borrows another workspace identity', t => {
     assert.equal(row.project_id, null);
     assert.equal(JSON.parse(row.meta_json).workspacePath, app.root);
     assert.equal(db.prepare('SELECT workspace_key FROM tasks WHERE task_id=?').get('session_other').workspace_key, other);
+  } finally { db.close(); }
+});
+
+test('local runtime overrides keep model discovery and task indexing in the same profile', async t => {
+  const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'ctf-profile-test-'));
+  t.after(() => {
+    assert.equal(path.dirname(profile), os.tmpdir());
+    assert.ok(path.basename(profile).startsWith('ctf-profile-test-'));
+    fs.rmSync(profile, { recursive: true, force: true });
+  });
+  const providerFile = path.join(profile, 'explicit-provider.json');
+  fs.writeFileSync(providerFile, JSON.stringify({ config: { providerConfigRules: {
+    fixture: { providerId: 'profile-provider', config: { personalModelIds: ['profile-model'] } },
+  } } }));
+  const app = harness(t, { process: { env: { ...process.env, ZCODE_DATA_BASE_DIR: profile, ZCODE_PERSONAL_PROVIDER_CONFIG_FILE: providerFile } } });
+  const providers = (await api(app, 'GET', '/api/models')).body.providers;
+  assert.deepEqual(providers, [{ providerId: 'profile-provider', models: ['profile-model'] }]);
+  const file = path.join(profile, '.zcode/v2/tasks-index.sqlite');
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const db = new DatabaseSync(file);
+  try {
+    db.exec('CREATE TABLE tasks (' + app.INDEX_REQUIRED_COLS.map(name => name + ' TEXT' + (name === 'task_id' ? ' PRIMARY KEY' : '')).join(',') + ')');
+    app.indexer.ok = null;
+    const c = app.add('custom-profile'); c.sessionId = 'sess_profile'; c.status = 'running';
+    app.indexer.insertTask(c, c.sessionId, 'trace', 'profile-provider/profile-model');
+    assert.equal(db.prepare('SELECT task_id FROM tasks').get()?.task_id, c.sessionId);
+    assert.equal(fs.existsSync(path.join(app.root, '.zcode/v2/tasks-index.sqlite')), false);
+  } finally { db.close(); }
+});
+
+for (const explicitProvider of [false, true]) test('relative local profile paths follow the CLI working directory with ' + (explicitProvider ? 'an explicit' : 'the default') + ' provider file', async t => {
+  const env = { ZCODE_DATA_BASE_DIR: 'relative-profile' };
+  if (explicitProvider) env.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE = 'relative-profile/models.json';
+  const app = harness(t, { process: { env } });
+  const profile = path.join(app.root, 'relative-profile');
+  const dbFile = path.join(profile, '.zcode/v2/tasks-index.sqlite');
+  fs.mkdirSync(path.dirname(dbFile), { recursive: true });
+  fs.writeFileSync(explicitProvider ? path.join(profile, 'models.json') : path.join(profile, '.zcode/v2/provider_config.json'),
+    JSON.stringify({ config: { providerConfigRules: { fixture: { providerId: 'relative-provider', config: { personalModelIds: ['relative-model'] } } } } }));
+  const providers = (await api(app, 'GET', '/api/models')).body.providers;
+  assert.deepEqual(providers, [{ providerId: 'relative-provider', models: ['relative-model'] }]);
+  const db = new DatabaseSync(dbFile);
+  try {
+    db.exec('CREATE TABLE tasks (' + app.INDEX_REQUIRED_COLS.map(name => name + ' TEXT' + (name === 'task_id' ? ' PRIMARY KEY' : '')).join(',') + ')');
+    app.indexer.ok = null;
+    const c = app.add('relative-profile'); c.sessionId = 'sess_relative'; c.status = 'running';
+    app.indexer.insertTask(c, c.sessionId, 'trace', 'relative-provider/relative-model');
+    assert.equal(db.prepare('SELECT task_id FROM tasks').get()?.task_id, c.sessionId);
+  } finally { db.close(); }
+});
+
+test('interrupted index rows retain desktop-compatible metadata on insert and update', t => {
+  const app = harness(t), db = indexFixture(app), c = app.add('interrupted-meta');
+  try {
+    c.sessionId = 'sess_interrupted'; c.status = 'interrupted';
+    app.indexer.insertTask(c, c.sessionId, 'trace', 'fixture/model');
+    for (const status of ['interrupted', 'running', 'idle', 'failed', 'draft']) {
+      if (status !== 'interrupted') { c.status = status; app.indexer.updateTask(c); }
+      const row = db.prepare('SELECT task_status,meta_json FROM tasks WHERE task_id=?').get(c.sessionId);
+      assert.ok(['running', 'completed', 'error'].includes(JSON.parse(row.meta_json).status), status);
+      if (status === 'draft' || status === 'interrupted') assert.equal(row.task_status, 'interrupted');
+    }
   } finally { db.close(); }
 });
 
@@ -2245,8 +2354,9 @@ test('feeding into an externally running turn adopts it instead of rolling back'
   assert.ok(c.timeline.some(e => e.event === 'external-turn'));
 });
 
-test('stale running cards are corrected even when no local turn is open', t => {
+test('stale running cards are corrected after the CLI confirms that an open turn is idle', async t => {
   const app = harness(t);
+  app.zc.req = async () => ({ result: { session: { status: 'idle' }, runtime: {} } });
   app.store._reconciledAt = Date.now(); // 对账已完成,停滞校正才准入门
   const stale = (name, turnOpen) => {
     const c = app.add(name);
@@ -2258,11 +2368,84 @@ test('stale running cards are corrected even when no local turn is open', t => {
   const closed = stale('stale-closed', false), open = stale('stale-open', true);
   const fresh = stale('fresh-running', true);
   fresh._reconciledAt = Date.now();
-  app.correctStaleRunning();
+  await app.correctStaleRunning();
   assert.equal(closed.status, 'idle');
   assert.equal(open.status, 'idle');
   assert.ok(open.timeline.some(e => e.event === 'turn-completed'));
   assert.equal(fresh.status, 'running');
+});
+
+test('a verified flag with a missing completion still releases its slot after CLI confirmation', async t => {
+  const app = harness(t), first = app.add('solved-stale-holder'), second = app.add('solved-stale-waiting');
+  app.store.config.autoWriteup = false; app.store.config.maxConcurrent = 1;
+  app.store._reconciledAt = Date.now();
+  await app.dispatchChallenge(first, true);
+  app.appendDelta(first, 'FLAG: result{synthetic_stale_case}\n');
+  assert.equal((await app.dispatchChallenge(second, true)).queued, true);
+  const s = app.sessions.get(first.sessionId), original = app.zc.req;
+  s.seenEventAt = Date.now() - 300000;
+  app.zc.req = async (method, ...args) => method === 'session/read'
+    ? { result: { session: { status: 'idle' }, runtime: {}, projection: {} } } : original(method, ...args);
+  await app.correctStaleRunning(); await new Promise(resolve => setImmediate(resolve));
+  assert.equal(s.turnOpen, false);
+  assert.equal(first.status, 'solved');
+  assert.equal(second.status, 'running');
+});
+
+test('a continuation after a long idle period gets a fresh stale-check window', async t => {
+  const app = harness(t), c = app.add('long-idle-feed');
+  app.store._reconciledAt = Date.now();
+  await app.dispatchChallenge(c, true); app.turnCompleted(c);
+  const s = app.sessions.get(c.sessionId), original = app.zc.req, release = deferred();
+  s.seenEventAt = Date.now() - 300000;
+  let reads = 0;
+  app.zc.req = async (method, ...args) => {
+    if (method === 'session/send') return release.promise;
+    if (method === 'session/read') { reads++; return { result: { session: { status: 'idle' }, runtime: {} } }; }
+    return original(method, ...args);
+  };
+  const feeding = app.feedChallenge(c, 'new work after a long idle');
+  await app.correctStaleRunning();
+  release.resolve({ result: {} }); await feeding;
+  assert.equal(reads, 0, 'newly requested work must not inherit the previous turn silence');
+  assert.equal(s.turnOpen, true);
+  assert.equal(c.status, 'running');
+});
+
+test('correcting a closed stale card immediately starts the next queued task', async t => {
+  const app = harness(t), first = app.add('closed-stale-holder'), second = app.add('closed-stale-waiting');
+  app.store.config.autoWriteup = false; app.store.config.maxConcurrent = 1;
+  app.store._reconciledAt = Date.now();
+  await app.dispatchChallenge(first, true);
+  assert.equal((await app.dispatchChallenge(second, true)).queued, true);
+  const s = app.sessions.get(first.sessionId);
+  s.turnOpen = false; s.seenEventAt = Date.now() - 300000;
+  await app.correctStaleRunning(); await new Promise(resolve => setImmediate(resolve));
+  assert.equal(first.status, 'idle');
+  assert.equal(second.status, 'running');
+});
+
+for (const state of ['running', 'tool-active', 'permission-pending', 'unavailable', 'newer-turn', 'solved-active']) test('silence cannot complete a ' + state + ' local turn', async t => {
+  const app = harness(t), c = app.add('silent-' + state);
+  app.store._reconciledAt = Date.now();
+  await app.dispatchChallenge(c, true);
+  if (state === 'solved-active') app.appendDelta(c, 'FLAG: result{still_active}\n');
+  const s = app.sessions.get(c.sessionId);
+  s.seenEventAt = Date.now() - 200000;
+  const gate = deferred();
+  app.zc.req = async () => {
+    if (state === 'unavailable') throw { code: 'TIMEOUT' };
+    if (state === 'newer-turn') await gate.promise;
+    return { result: { session: { status: state === 'running' ? 'running' : 'idle' },
+      runtime: state === 'running' || state === 'solved-active' ? { activeTurnId: 'still-working' } : {},
+      projection: state === 'tool-active' ? { activeToolCalls: [{ id: 'tool' }] }
+        : state === 'permission-pending' ? { pendingPermissions: [{ id: 'permission' }] } : {} } };
+  };
+  const checking = app.correctStaleRunning();
+  if (state === 'newer-turn') { s.turnGeneration++; s.seenEventAt = Date.now(); gate.resolve(); }
+  await checking;
+  assert.equal(c.status, state === 'solved-active' ? 'solved' : 'running', 'silence or a stale response is not a turn-completion event');
+  assert.equal(s.turnOpen, true);
 });
 
 test('restarted state cannot trigger stale correction before reconcile finishes', t => {
@@ -2380,6 +2563,19 @@ test('automatic writeup can be disabled without changing verified flag handling'
   app.appendDelta(c, 'FLAG: result{verified}\n'); app.turnCompleted(c);
   assert.equal(c.status, 'solved'); assert.equal(c.flag, 'result{verified}');
   assert.equal(sends, 0); assert.equal(c.wpFed, false);
+});
+
+test('local process death during a writeup preserves the solved result', async t => {
+  const app = harness(t), c = app.add('local-writeup-death');
+  await app.dispatchChallenge(c, true);
+  app.appendDelta(c, 'FLAG: result{fixture_verified}\n');
+  app.turnCompleted(c);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(c.status, 'running');
+  app.zc.down = true; app.zc.onDeath();
+  assert.equal(c.flag, 'result{fixture_verified}');
+  assert.equal(c.status, 'solved');
+  assert.ok(c.timeline.some(event => event.event === 'proc-dead'));
 });
 
 test('automatic writeup retains its latch after a timeout with delivered output', async t => {

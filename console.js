@@ -20,8 +20,10 @@ const DATA_DIR = path.join(ROOT, 'data');
 const TASKS_DIR = path.join(ROOT, 'tasks');
 const BACKUP_DIR = path.join(DATA_DIR, 'index-backups');
 const PAGE_FILE = path.join(ROOT, 'console.html');
-const PROVIDER_CONFIG = path.join(os.homedir(), '.zcode', 'v2', 'provider_config.json');
-const INDEX_DB = path.join(os.homedir(), '.zcode', 'v2', 'tasks-index.sqlite');
+const PROFILE_HOME = path.resolve(ROOT, process.env.ZCODE_DATA_BASE_DIR || os.homedir());
+const PROVIDER_CONFIG = path.resolve(ROOT, process.env.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE
+  || path.join(PROFILE_HOME, '.zcode', 'v2', 'provider_config.json'));
+const INDEX_DB = path.join(PROFILE_HOME, '.zcode', 'v2', 'tasks-index.sqlite');
 
 const now = () => Date.now();
 const rid = n => crypto.randomBytes(Math.ceil(n / 2)).toString('hex').slice(0, n);
@@ -332,8 +334,7 @@ function appServerEnv(cli) {
     || env.ZCODE_ENV?.trim().toLowerCase() === 'test') return env;
   const entry = path.dirname(path.resolve(cli));
   if ([path.join(entry, 'provider/zcode-builtin.json'), path.resolve(entry, '../../../../../config/provider/zcode-builtin.json')].some(file => fs.existsSync(file))) return env;
-  const home = env.ZCODE_DATA_BASE_DIR || os.homedir();
-  const cache = path.join(home, '.zcode/v2/runtime/provider/windows-x86_64');
+  const cache = path.join(PROFILE_HOME, '.zcode/v2/runtime/provider/windows-x86_64');
   try {
     const files = fs.readdirSync(cache, { recursive: true }).filter(file => /(?:^|[\\/])endpoint-[^\\/]+[\\/]zcode-builtin\.json$/.test(file));
     if (new Set(files.map(file => path.basename(path.dirname(file)))).size !== 1) return env;
@@ -344,7 +345,7 @@ function appServerEnv(cli) {
     if (candidates.length) {
       // Some desktop bundles omit provider/; reuse their cached config without changing global settings.
       env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE = candidates[0];
-      env.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE = path.join(home, '.zcode/v2/provider_config.json');
+      env.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE = PROVIDER_CONFIG;
       log('[zc] 使用已有桌面 provider 缓存:', candidates[0]);
     }
   } catch (e) { if (e.code !== 'ENOENT') console.error('[zc] provider 缓存不可读:', e.message); }
@@ -841,7 +842,8 @@ const indexer = {
         const meta = JSON.stringify({ taskId: sessionId, traceId: traceId || sessionId, title: c.title,
           workspacePath: env.workspace_path, createdAt: t, updatedAt: t, mode: c.mode || 'yolo',
           model: modelLabel, thoughtLevel: (c.model && c.model.reasoningLevel) || store.config.defaultModel.reasoningLevel,
-          provider: 'glm', status, target: (c.extra && c.extra.target) || null, titleOverridden: true });
+          provider: 'glm', status: status === 'interrupted' ? 'error' : status,
+          target: (c.extra && c.extra.target) || null, titleOverridden: true });
         db.prepare(`INSERT INTO tasks (workspace_key, workspace_path, task_id, title, task_status,
           provider, mode, model, created_at, updated_at, last_unread_at, pinned, archived, deleted,
           title_overridden, searchable_text, meta_json, host_id, root_path, project_id, cli_title, cli_title_source,
@@ -867,9 +869,10 @@ const indexer = {
       try {
         const t = now();
         const [status, outcome] = update.state;
-        db.prepare(`UPDATE tasks SET title=?, task_status=?, cli_last_outcome=?, updated_at=?, cli_updated_at=?
+        db.prepare(`UPDATE tasks SET title=?, cli_title=?, task_status=?, cli_last_outcome=?, updated_at=?, cli_updated_at=?,
+          meta_json=CASE WHEN json_valid(meta_json) THEN json_set(meta_json,'$.title',?,'$.status',?,'$.updatedAt',?) ELSE meta_json END
           WHERE task_id = ? AND substr(task_id,1,5)='sess_'`)
-          .run(update.title, status, outcome, t, t, sid);
+          .run(update.title, update.title, status, outcome, t, t, update.title, status === 'interrupted' ? 'error' : status, t, sid);
       } finally { db.close(); }
     }, 'UPDATE').finally(() => { if (this._updates.get(sid) === update) this._updates.delete(sid); });
   },
@@ -982,7 +985,7 @@ function autoWriteup(c) {
   const sid = c.sessionId, s = trackSession(sid, c);
   const generation = (s.turnGeneration || 0) + 1, eventCount = s.eventCount || 0;
   // Completion signals have no turn ID; require new-turn evidence before accepting another end.
-  s.awaitingWriteupStart = generation;
+  s.awaitingTurnStart = generation;
   const current = (unstarted = false) => challengeById(c.id) === c && c.sessionId === sid
     && sessions.get(sid) === s && (s.turnGeneration === generation || (unstarted && (s.turnGeneration || 0) === generation - 1));
   c.wpFed = true;
@@ -1040,7 +1043,7 @@ function bufferLog(c, s, text) {
 }
 function appendDelta(c, delta) {
   const s = sessions.get(c.sessionId); if (!s) return;
-  delete s.awaitingWriteupStart;
+  delete s.awaitingTurnStart;
   s.seenEventAt = now();
   s.eventCount = (s.eventCount || 0) + 1;
   s.rb.push(delta);
@@ -1148,7 +1151,7 @@ function setStatus(c, status, event, note) {
 function turnStarted(c) {
   if (!c.sessionId) return;
   const s = sessions.get(c.sessionId) || trackSession(c.sessionId, c);
-  delete s.awaitingWriteupStart;
+  delete s.awaitingTurnStart;
   s.seenEventAt = now();
   if (s.turnOpen) return;
   s.turnGeneration = (s.turnGeneration || 0) + 1;
@@ -1163,7 +1166,7 @@ function turnStarted(c) {
 function turnCompleted(c, payload) {
   const s = sessions.get(c.sessionId); if (!s) return;
   s.seenEventAt = now();
-  if (!s.turnOpen || (s.awaitingWriteupStart && s.awaitingWriteupStart === s.turnGeneration)) return;
+  if (!s.turnOpen || (s.awaitingTurnStart && s.awaitingTurnStart === s.turnGeneration)) return;
   s.turnOpen = false;
   appendDelta(c, '\n');
   const dur = payload && payload.duration ? ` (${Math.round(payload.duration / 1000)}s)` : '';
@@ -1186,9 +1189,9 @@ zc.notifyHandler = j => {
   const ending = (j.method === 'session/event' && p.type === 'turn.completed')
     || (j.method === 'state.updated' && p.reason === 'prompt_completed')
     || (j.method === 'computer-use/operation-event' && p.kind === 'turn-completed');
-  if (ending && s?.awaitingWriteupStart && s.awaitingWriteupStart === s.turnGeneration) return;
+  if (ending && s?.awaitingTurnStart && s.awaitingTurnStart === s.turnGeneration) return;
   if (s && !ending && ((j.method === 'session/event' && /tool/i.test(p.type || ''))
-    || (j.method === 'computer-use/operation-event' && p.kind))) delete s.awaitingWriteupStart;
+    || (j.method === 'computer-use/operation-event' && p.kind))) delete s.awaitingTurnStart;
   if (j.method === 'session/event') {
     const c = challengeBySession(p.sessionId); if (!c) return;
     touchSession(p.sessionId); // 任何事件都算活跃:长工具执行期没有文本增量也不被误判停滞
@@ -1197,7 +1200,7 @@ zc.notifyHandler = j => {
       if (pl.kind === 'text_delta' && typeof pl.delta === 'string') appendDelta(c, pl.delta);
       else if (typeof pl.delta === 'string') { // thought 等其他通道:只落盘(同样走缓冲批量刷)
         const s = sessions.get(c.sessionId);
-        if (s) { delete s.awaitingWriteupStart; bufferLog(c, s, pl.delta); }
+        if (s) { delete s.awaitingTurnStart; bufferLog(c, s, pl.delta); }
       }
     } else if (p.type === 'turn.started') turnStarted(c);
     else if (p.type === 'turn.completed') turnCompleted(c, p.payload);
@@ -1420,7 +1423,7 @@ async function startSession(c) {
   dispatches.add(c.id);
   starting.add(c.id); // Reserve a slot without overwriting the last durable session.
   sseSend({ type: 'refresh' });
-  let sid;
+  let sid, sendAttempted = false;
   try {
     checkedTaskDir(c, true);
     const WS = c.workspace || store.config.workspace;
@@ -1459,6 +1462,7 @@ async function startSession(c) {
     const line = previous.sessionId ? '\n↻ 重新派发，新会话已建立…\n' : '\n⏳ 会话已建立，模型连接中…\n';
     pushLine(c, line);
     let se, sendError;
+    sendAttempted = true;
     try { se = await zc.req('session/send', { sessionId: sid, content: prompt }); }
     catch (e) {
       // Output proves delivery even if the acknowledgement times out.
@@ -1497,7 +1501,7 @@ async function startSession(c) {
       try { await zc.req('session/stop', { sessionId: sid }, 10000); } catch {}
     }
     const keepExternal = c.sessionId === previous.sessionId && !unchanged();
-    const retryQueued = previous.status === 'queued' && !sid && !keepExternal && zc.down
+    const retryQueued = previous.status === 'queued' && !sendAttempted && !keepExternal && zc.down
       && (e?.code === 'PROC_DEAD' || e?.code === 'PROC_DOWN' || e?.code === 'WRITE');
     if (!keepExternal) Object.assign(c, previous);
     if (zc.down && (c.status === 'running' || c.status === 'idle')) c.status = 'interrupted';
@@ -1746,6 +1750,8 @@ async function feedChallenge(c, text) {
   const sameTurn = () => challengeById(c.id) === c && c.sessionId === sid && sessions.get(sid) === s && s.turnGeneration === generation;
   const previousStatus = c.status;
   const eventCount = s.eventCount || 0;
+  s.awaitingTurnStart = generation;
+  s.seenEventAt = now();
   s.turnOpen = true;
   setStatus(c, 'running');
   let externalTurn = false;
@@ -1775,6 +1781,7 @@ async function feedChallenge(c, text) {
   } catch (e) {
     if (!sameTurn()) throw e;
     if (externalTurn) {
+      delete s.awaitingTurnStart;
       s.turnOpen = true;
       setStatus(c, 'running', 'external-turn'); // 不能回滚成"无回合",否则外部回合的事件会被去重丢弃
     } else if (c.status === 'interrupted') {
@@ -1783,6 +1790,7 @@ async function feedChallenge(c, text) {
       s.turnOpen = false;
       setStatus(c, previousStatus);
     }
+    if (!s.turnOpen) delete s.awaitingTurnStart;
     throw e;
   } finally { pump(); }
 }
@@ -1892,20 +1900,41 @@ async function reconcile() {
 // 对账后 running 但长期无事件的卡片校正(回合早已结束或状态误标)。
 // turnOpen=false 说明本地根本没有进行中的回合,turnCompleted 会提前返回,
 // 必须直接落 idle,否则这张卡会永远停在 running。
-function correctStaleRunning() {
+async function correctStaleRunning() {
   // 启动对账完成前一律不校正;之后新派发的卡片没有 _reconciledAt,由这道闸放行,
   // 否则丢失一次 turn.completed 的卡片会永久占住一个并发槽
   if (!store._reconciledAt) return;
+  const checks = [];
   for (const c of store.challenges) {
-    if (c.status !== 'running') continue;
-    if (executorIdOf(c) !== 'local') continue; // Remote process close is authoritative, even during long silent tools.
     const s = sessions.get(c.sessionId);
+    if (c.status !== 'running' && !(c.status === 'solved' && s?.turnOpen)) continue;
+    if (executorIdOf(c) !== 'local') continue; // Remote process close is authoritative, even during long silent tools.
+    if (starting.has(c.id) || stopping.has(c.id)) continue;
     if (s && now() - s.seenEventAt <= 120000) continue;
     if (c._reconciledAt && now() - c._reconciledAt <= 120000) continue;
-    c._reconciledAt = 0;
-    if (s && s.turnOpen) { delete s.awaitingWriteupStart; turnCompleted(c, null); }
-    else setStatus(c, 'idle', 'turn-completed');
+    if (s?.turnOpen) {
+      if (s.checkingStale) continue;
+      const sid = c.sessionId, generation = s.turnGeneration, eventCount = s.eventCount;
+      s.checkingStale = true;
+      // Silence is normal during long tools; only the CLI can confirm a missing completion.
+      checks.push(zc.req('session/read', { sessionId: sid, contentProfile: 'index', messageLimit: 1 }, 10000).then(r => {
+        if (r.error || challengeById(c.id) !== c || c.sessionId !== sid || sessions.get(sid) !== s
+          || s.turnGeneration !== generation || s.eventCount !== eventCount || !s.turnOpen || !['running', 'solved'].includes(c.status)
+          || starting.has(c.id) || stopping.has(c.id)) return;
+        if (r.result?.session?.status !== 'idle' || r.result.runtime?.activeTurnId
+          || r.result.projection?.activeToolCalls?.length || r.result.projection?.pendingPermissions?.length) return;
+        c._reconciledAt = 0;
+        delete s.awaitingTurnStart;
+        turnCompleted(c, null);
+      }).catch(() => {}).finally(() => { s.checkingStale = false; }));
+    } else {
+      c._reconciledAt = 0;
+      setStatus(c, c.flag ? 'solved' : 'idle', 'turn-completed');
+      if (c.flag) autoWriteup(c);
+      pump();
+    }
   }
+  await Promise.all(checks);
 }
 setInterval(correctStaleRunning, 30000);
 
@@ -1913,7 +1942,7 @@ setInterval(correctStaleRunning, 30000);
 zc.onDeath = () => {
   for (const c of store.challenges) {
     if (executorIdOf(c) !== 'local') continue;
-    if (c.status === 'running' || c.status === 'idle') setStatus(c, 'interrupted', 'proc-dead', 'app-server 进程退出');
+    if (c.status === 'running' || c.status === 'idle') setStatus(c, c.flag ? 'solved' : 'interrupted', 'proc-dead', 'app-server 进程退出');
   }
   flushAllLogs(true);
   for (const [sid, s] of sessions) {

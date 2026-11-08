@@ -14,7 +14,7 @@ import time
 import uuid
 from contextlib import closing, contextmanager
 
-INDEX_COLS = "workspace_key workspace_path task_id title task_status provider mode model last_unread_at created_at updated_at pinned archived deleted title_overridden searchable_text meta_json host_id root_path project_id cli_title cli_title_source cli_created_at cli_updated_at cli_last_outcome cli_deleted handoff_pending".split()
+INDEX_COLS = "workspace_key workspace_path workspace_identity task_id title task_status provider mode model last_unread_at created_at updated_at pinned archived deleted title_overridden searchable_text meta_json host_id root_path project_id cli_title cli_title_source cli_created_at cli_updated_at cli_last_outcome cli_deleted handoff_pending".split()
 
 
 def prepare_task(root, name, owner):
@@ -51,6 +51,7 @@ class TaskIndex:
                 raise ValueError("expected one existing zcode project for " + root)
             self.project_id, self.host_id = rows[0]
         self.workspace_key = root if self.host_id == "local" else self.host_id + ":" + root
+        self.workspace_identity = None if self.host_id == "local" else self.workspace_key
 
     @contextmanager
     def connect(self, write=False):
@@ -86,7 +87,9 @@ class TaskIndex:
         meta = dict(taskId=sid, traceId=trace or sid, title=title, workspacePath=self.root,
                     createdAt=stamp, updatedAt=stamp, mode=mode, model=model,
                     thoughtLevel="high", provider="glm", status="running", target=None, titleOverridden=True)
-        values = dict(workspace_key=self.workspace_key, workspace_path=self.root, task_id=sid,
+        if self.workspace_identity:
+            meta['workspaceIdentity'] = self.workspace_identity
+        values = dict(workspace_key=self.workspace_key, workspace_path=self.root, workspace_identity=self.workspace_identity, task_id=sid,
                       title=label, task_status="running", provider="glm", mode=mode, model=model,
                       last_unread_at=0, created_at=stamp, updated_at=stamp, pinned=0, archived=0, deleted=0,
                       title_overridden=1, searchable_text=title, meta_json=json.dumps(meta, ensure_ascii=False),
@@ -102,8 +105,8 @@ class TaskIndex:
         label = "re-" + title + "-" + ("已解出" if solved else {"running": "解题中", "completed": "待续喂", "error": "失败", "interrupted": "中断"}[status])
         stamp = int(time.time() * 1000)
         with self.connect(write=True) as db:
-            db.execute("UPDATE tasks SET title=?,cli_title=?,task_status=?,cli_last_outcome=?,updated_at=?,cli_updated_at=? WHERE task_id=? AND workspace_key=? AND project_id=? AND host_id=?",
-                       (label, label, status, status, stamp, stamp, sid, self.workspace_key, self.project_id, self.host_id))
+            db.execute("UPDATE tasks SET title=?,cli_title=?,task_status=?,cli_last_outcome=?,updated_at=?,cli_updated_at=?, meta_json=CASE WHEN json_valid(meta_json) THEN json_set(meta_json,'$.title',?,'$.status',?,'$.updatedAt',?) ELSE meta_json END WHERE task_id=? AND workspace_key=? AND project_id=? AND host_id=?",
+                       (label, label, status, status, stamp, stamp, label, 'error' if status == 'interrupted' else status, stamp, sid, self.workspace_key, self.project_id, self.host_id))
 
 
 def runtime():
@@ -210,6 +213,8 @@ def main():
     data_home = pathlib.Path(os.environ.get("ZCODE_DATA_BASE_DIR") or pathlib.Path.home()).expanduser()
     index = TaskIndex(data_home / ".zcode/v2/tasks-index.sqlite", pathlib.Path(root) / ".ctf-ops/index-backups", root)
     workspace = dict(workspacePath=root, workspaceKey=index.workspace_key)
+    if index.workspace_identity:
+        workspace['workspaceIdentity'] = index.workspace_identity
     sid = options.get("resume")
     if sid:
         index.verify_session(sid)

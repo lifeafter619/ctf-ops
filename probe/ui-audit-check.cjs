@@ -482,7 +482,12 @@ module.exports = async page => {
         health = { ...health, ok: false, error: 'Fixture SSH failure', engineStatus: { claude: 'missing', codex: 'unknown' } }; ST.executors = [health];
         body.replaceChildren(); await renderDispTab(body);
         const failedStatus = /Claude.*未安装/i.test(body.textContent) && /Codex.*未确认/i.test(body.textContent) && body.textContent.includes('Fixture SSH failure');
-        return { defaultPort, legacyPort, independentStatus, fits, numericPort, invalidPorts, rechecked, changedPort, failedStatus };
+        health.error = '<img src="/invalid-image" onerror="window.healthErrorExecuted = true">';
+        body.replaceChildren(); await renderDispTab(body);
+        await new Promise(resolve => setTimeout(resolve, 0));
+        const escapedError = body.textContent.includes(health.error) && !body.querySelector('[name=status] img') && !window.healthErrorExecuted;
+        delete window.healthErrorExecuted;
+        return { defaultPort, legacyPort, independentStatus, fits, numericPort, invalidPorts, rechecked, changedPort, failedStatus, escapedError };
       } finally { window.fetch = original; ST.config = previousConfig; ST.executors = previousHealth; body.remove(); }
     });
     check(sshSettings.defaultPort && sshSettings.numericPort && sshSettings.invalidPorts, 'SSH settings must default to numeric port 22, constrain its range, and save a custom port with an optional key');
@@ -490,6 +495,7 @@ module.exports = async page => {
     check(sshSettings.independentStatus && sshSettings.failedStatus, 'SSH reachability and both engine authentication states must be readable independently, with remote environment guidance and no claim of API validity');
     check(sshSettings.rechecked, 'executor recheck must run once, await refreshed health, and preserve unsaved settings');
     check(sshSettings.fits, 'executor settings must fit a narrow settings panel without horizontal overflow');
+    check(sshSettings.escapedError, 'remote health errors must render as literal text without creating executable HTML');
 
     await current.evaluate(() => fetchState(true));
     const detachedSession = await current.evaluate(async () => {
@@ -579,7 +585,7 @@ module.exports = async page => {
 
     const addedField = await current.evaluate(async () => {
       await openDrawer(); await renderDrawer('board');
-      const original = window.fetch, board = ST.boards[0], previousFields = board.fields;
+      const original = window.fetch, board = ST.boards[0], previousFields = JSON.parse(JSON.stringify(board.fields));
       let saved = JSON.parse(JSON.stringify(board.fields));
       window.fetch = (url, options) => {
         if (url === '/api/boards/' + board.id && options.method === 'PUT') {
@@ -598,11 +604,179 @@ module.exports = async page => {
         await fetchState(true);
         const visible = document.querySelectorAll('#d-body .sec:first-child .fieldrow').length === before + 1;
         const label = document.querySelector('#d-body [aria-label="字段标签"]'); label.value = 'Updated target label'; label.onchange();
+        while (pendingBoardFields.has(board.id)) await pendingBoardFields.get(board.id);
         await fetchState(true);
         return { visible, retained: saved.length === previousFields.length + 1 && saved[0].label === 'Updated target label' };
       } finally { window.fetch = original; board.fields = previousFields; closeDrawer(); }
     });
     check(addedField.visible && addedField.retained, 'adding a board field must render it and preserve it when another field is edited');
+
+    const orderedFields = await current.evaluate(async () => {
+      await openDrawer(); await renderDrawer('board');
+      const original = window.fetch, board = ST.boards[0], previousFields = JSON.parse(JSON.stringify(board.fields));
+      let saved = previousFields, writes = 0, releaseFirst, released = false, overlapped = false;
+      window.fetch = (url, options) => {
+        if (url === '/api/boards/' + board.id && options.method === 'PUT') {
+          const fields = JSON.parse(options.body).fields;
+          const apply = () => { saved = fields; return new Response(JSON.stringify({ board: { ...board, fields } })); };
+          if (++writes === 1) return new Promise(resolve => releaseFirst = () => { released = true; resolve(apply()); });
+          overlapped ||= !released;
+          return Promise.resolve(apply());
+        }
+        if (url === '/api/state') {
+          const snapshot = JSON.parse(JSON.stringify(ST)); snapshot.boards.find(b => b.id === board.id).fields = saved;
+          return Promise.resolve(new Response(JSON.stringify(snapshot)));
+        }
+        return original(url, options);
+      };
+      try {
+        const label = document.querySelector('#d-body [aria-label="字段标签"]');
+        label.value = 'Ordered label'; label.onchange();
+        const placeholder = document.querySelector('#d-body [aria-label="字段占位提示"]');
+        placeholder.value = 'Ordered placeholder'; placeholder.onchange();
+        const adding = [...document.querySelectorAll('#d-body button')].find(button => button.textContent === '+ 字段').onclick();
+        await new Promise(resolve => setTimeout(resolve, 0));
+        releaseFirst(); await adding; await fetchState(true);
+        return { ordered: !overlapped, retained: saved[0].label === 'Ordered label' && saved[0].placeholder === 'Ordered placeholder'
+          && saved.length === previousFields.length + 1 };
+      } finally { window.fetch = original; board.fields = previousFields; closeDrawer(); }
+    });
+    check(orderedFields.ordered && orderedFields.retained, 'rapid board field edits and additions must save in order without losing newer values');
+
+    const reopenedFields = await current.evaluate(async () => {
+      await openDrawer(); await renderDrawer('board');
+      const original = window.fetch, board = ST.boards[0], previousFields = JSON.parse(JSON.stringify(board.fields));
+      let saved = previousFields, writes = 0, releaseFirst;
+      window.fetch = (url, options) => {
+        if (url === '/api/boards/' + board.id && options.method === 'PUT') {
+          const fields = JSON.parse(options.body).fields;
+          const apply = () => { saved = fields; return new Response(JSON.stringify({ board: { ...board, fields } })); };
+          if (++writes === 1) return new Promise(resolve => releaseFirst = () => resolve(apply()));
+          return Promise.resolve(apply());
+        }
+        if (url === '/api/state') {
+          const snapshot = JSON.parse(JSON.stringify(ST)); snapshot.boards.find(b => b.id === board.id).fields = saved;
+          return Promise.resolve(new Response(JSON.stringify(snapshot)));
+        }
+        return original(url, options);
+      };
+      try {
+        const label = document.querySelector('#d-body [aria-label="字段标签"]'); label.value = 'Saved across reopen'; label.onchange();
+        await fetchState(true); closeDrawer(); await openDrawer();
+        const retainedDraft = document.querySelector('#d-body [aria-label="字段标签"]').value === 'Saved across reopen';
+        const placeholder = document.querySelector('#d-body [aria-label="字段占位提示"]'); placeholder.value = 'Edited after reopen'; placeholder.onchange();
+        releaseFirst();
+        while (pendingBoardFields.has(board.id)) await pendingBoardFields.get(board.id);
+        await fetchState(true);
+        return { retainedDraft, label: saved[0].label, placeholder: saved[0].placeholder };
+      } finally { window.fetch = original; board.fields = previousFields; closeDrawer(); }
+    });
+    check(reopenedFields.retainedDraft && reopenedFields.label === 'Saved across reopen' && reopenedFields.placeholder === 'Edited after reopen',
+      'reopening board settings during an outstanding save must preserve the pending fields before the next full-schema save: ' + JSON.stringify(reopenedFields));
+
+    const failedReopenedFields = await current.evaluate(async () => {
+      await openDrawer(); await renderDrawer('board');
+      const original = window.fetch, board = ST.boards[0], previousFields = JSON.parse(JSON.stringify(board.fields));
+      let saved = previousFields, releaseFirst, writes = 0;
+      window.fetch = (url, options) => {
+        if (url === '/api/boards/' + board.id && options.method === 'PUT') {
+          if (++writes === 1) return new Promise(resolve => releaseFirst = () => resolve(new Response('{"error":"fixture schema rejected"}', { status: 400 })));
+          saved = JSON.parse(options.body).fields;
+          return Promise.resolve(new Response(JSON.stringify({ board: { ...board, fields: saved } })));
+        }
+        if (url === '/api/state') {
+          const snapshot = JSON.parse(JSON.stringify(ST)); snapshot.boards.find(b => b.id === board.id).fields = saved;
+          return Promise.resolve(new Response(JSON.stringify(snapshot)));
+        }
+        return original(url, options);
+      };
+      try {
+        const label = document.querySelector('#d-body [aria-label="字段标签"]'); label.value = 'Rejected after reopen'; label.onchange();
+        closeDrawer(); await openDrawer(); releaseFirst();
+        while (pendingBoardFields.has(board.id)) await pendingBoardFields.get(board.id).catch(() => {});
+        await fetchState(true);
+        const rolledBack = document.querySelector('#d-body [aria-label="字段标签"]').value === previousFields[0].label;
+        const placeholder = document.querySelector('#d-body [aria-label="字段占位提示"]'); placeholder.value = 'After rejected schema'; placeholder.onchange();
+        while (pendingBoardFields.has(board.id)) await pendingBoardFields.get(board.id);
+        await fetchState(true);
+        return { rolledBack, label: saved[0].label, expected: previousFields[0].label };
+      } finally { window.fetch = original; board.fields = previousFields; closeDrawer(); }
+    });
+    check(failedReopenedFields.rolledBack && failedReopenedFields.label === failedReopenedFields.expected,
+      'a rejected schema save must roll back a reopened board editor before its next save: ' + JSON.stringify(failedReopenedFields));
+
+    const staleBoardSnapshot = await current.evaluate(async () => {
+      await openDrawer(); await renderDrawer('board');
+      const original = window.fetch, board = ST.boards[0], previousFields = JSON.parse(JSON.stringify(board.fields));
+      let saved = previousFields, releaseState, holdState = true;
+      window.fetch = (url, options) => {
+        if (url === '/api/boards/' + board.id && options.method === 'PUT') {
+          saved = JSON.parse(options.body).fields;
+          return Promise.resolve(new Response(JSON.stringify({ board: { ...board, fields: saved } })));
+        }
+        if (url === '/api/state') {
+          const snapshot = JSON.parse(JSON.stringify(ST)); snapshot.boards.find(b => b.id === board.id).fields = saved;
+          const serialized = JSON.stringify(snapshot);
+          if (holdState) { holdState = false; return new Promise(resolve => releaseState = () => resolve(new Response(serialized))); }
+          return Promise.resolve(new Response(serialized));
+        }
+        return original(url, options);
+      };
+      try {
+        const stale = fetchState(true);
+        const label = document.querySelector('#d-body [aria-label="字段标签"]'); label.value = 'Newer than snapshot'; label.onchange();
+        while (pendingBoardFields.has(board.id)) await pendingBoardFields.get(board.id);
+        releaseState(); await stale; closeDrawer(); await openDrawer();
+        const retained = document.querySelector('#d-body [aria-label="字段标签"]').value === 'Newer than snapshot';
+        await fetchState(true);
+        saved = saved.map((field, i) => i === 0 ? { ...field, label: 'Later external change' } : field);
+        await fetchState(true); closeDrawer(); await openDrawer();
+        return { retained, external: document.querySelector('#d-body [aria-label="字段标签"]').value };
+      } finally { window.fetch = original; board.fields = previousFields; closeDrawer(); }
+    });
+    check(staleBoardSnapshot.retained, 'an older state response arriving after schema save must not restore the old schema on reopen');
+    check(staleBoardSnapshot.external === 'Later external change', 'settled board drafts must yield to a later authoritative external schema change');
+
+    const addingFields = await current.evaluate(async () => {
+      await openDrawer(); await renderDrawer('board');
+      const original = window.fetch, board = ST.boards[0], previousFields = JSON.parse(JSON.stringify(board.fields));
+      let saved = previousFields, writes = 0, failNext = false;
+      const releases = [];
+      window.fetch = (url, options) => {
+        if (url === '/api/boards/' + board.id && options.method === 'PUT') {
+          const fields = JSON.parse(options.body).fields;
+          if (failNext) { failNext = false; return Promise.resolve(new Response('{"error":"fixture field failure"}', { status: 400 })); }
+          const apply = () => { saved = fields; return new Response(JSON.stringify({ board: { ...board, fields } })); };
+          if (++writes <= 2) return new Promise(resolve => releases.push(() => resolve(apply())));
+          return Promise.resolve(apply());
+        }
+        if (url === '/api/state') {
+          const snapshot = JSON.parse(JSON.stringify(ST)); snapshot.boards.find(b => b.id === board.id).fields = saved;
+          return Promise.resolve(new Response(JSON.stringify(snapshot)));
+        }
+        return original(url, options);
+      };
+      const add = () => [...document.querySelectorAll('#d-body button')].find(button => button.textContent === '+ 字段').onclick();
+      try {
+        const adding = add();
+        const label = document.querySelector('#d-body [aria-label="字段标签"]'); label.value = 'Edited during addition'; label.onchange();
+        releases.shift()(); await new Promise(resolve => setTimeout(resolve, 0));
+        await fetchState(true);
+        const keptDraft = document.querySelector('#d-body [aria-label="字段标签"]').value === 'Edited during addition';
+        releases.shift()(); await adding;
+        while (pendingBoardFields.has(board.id)) await pendingBoardFields.get(board.id);
+        await fetchState(true);
+        const retained = saved.length === previousFields.length + 1 && saved[0].label === 'Edited during addition';
+        failNext = true; await add(); await fetchState(true);
+        const rolledBack = document.querySelectorAll('#d-body .sec:first-child .fieldrow').length === saved.length;
+        const repaired = document.querySelector('#d-body [aria-label="字段标签"]'); repaired.value = 'Edited after failure'; repaired.onchange();
+        while (pendingBoardFields.has(board.id)) await pendingBoardFields.get(board.id);
+        await fetchState(true);
+        return { keptDraft, retained, rolledBack, recovered: saved.length === previousFields.length + 1 && saved[0].label === 'Edited after failure' };
+      } finally { window.fetch = original; board.fields = previousFields; closeDrawer(); }
+    });
+    check(addingFields.keptDraft && addingFields.retained, 'editing during a pending field addition must retain the added field and resist intermediate state refreshes');
+    check(addingFields.rolledBack && addingFields.recovered, 'a failed field addition must remove its optimistic row and leave later edits usable');
 
     const generatedFields = await current.evaluate(async () => {
       await openDrawer();
@@ -631,11 +805,39 @@ module.exports = async page => {
         await fetchState(true);
         const key = [...document.querySelectorAll('#d-body [aria-label="字段标识"]')].find(input => input.value === 'field3');
         key.value = 'field5'; key.onchange(); await add();
+        await fetchState(true);
         return { afterDelete, afterRename: saved.length === 4 && saved.some(f => f.key === 'field5') && !saved.some(f => f.key === 'field3') };
       } finally { window.fetch = original; board.fields = previousFields; closeDrawer(); }
     });
     check(generatedFields.afterDelete, 'adding a field after deleting a generated key must choose an unused key');
     check(generatedFields.afterRename, 'adding a field immediately after renaming a key must preserve that current edit');
+
+    const deletedBoardDraft = await current.evaluate(async () => {
+      await openDrawer(); await renderDrawer('board');
+      const original = window.fetch, previousBoards = [...ST.boards], board = ST.boards.find(b => b.id === 'misc'), previousFields = board.fields;
+      let releaseSave, deleted = false;
+      window.fetch = (url, options) => {
+        if (url === '/api/boards/' + board.id && options.method === 'PUT') {
+          const fields = JSON.parse(options.body).fields;
+          return new Promise(resolve => releaseSave = () => resolve(new Response(JSON.stringify({ board: { ...board, fields } }))));
+        }
+        if (url === '/api/state') {
+          const snapshot = JSON.parse(JSON.stringify(ST));
+          if (deleted) snapshot.boards = snapshot.boards.filter(b => b.id !== board.id);
+          return Promise.resolve(new Response(JSON.stringify(snapshot)));
+        }
+        return original(url, options);
+      };
+      try {
+        const section = [...document.querySelectorAll('#d-body .sec')].find(element => element.querySelector('[aria-label="板块名称"]')?.value === board.name);
+        const pending = [...section.querySelectorAll('button')].find(button => button.textContent === '+ 字段').onclick();
+        deleted = true; await fetchState(true); releaseSave(); await pending; await fetchState(true);
+        closeDrawer(); await openDrawer();
+        return !ST.boards.some(b => b.id === board.id) && !pendingBoardFields.has(board.id) && !boardFieldDrafts.has(board.id)
+          && ![...document.querySelectorAll('#d-body [aria-label="板块名称"]')].some(input => input.value === board.name);
+      } finally { window.fetch = original; board.fields = previousFields; ST.boards = previousBoards; closeDrawer(); await fetchState(true); }
+    });
+    check(deletedBoardDraft, 'deleting a board during a pending schema response must release its draft without restoring the deleted board');
 
     const drawer = await current.evaluate(async () => {
       await openDrawer(); await renderDrawer('board');
@@ -667,6 +869,49 @@ module.exports = async page => {
       return results;
     });
     check(clipboard.every(Boolean), 'copying a token must offer selected text when the clipboard API is absent or denied');
+
+    const resetAuthorization = await current.evaluate(async () => {
+      await openDrawer(); await renderDrawer('sys');
+      const original = window.fetch, originalConfirm = window.confirm, previousToken = TOKEN;
+      let releaseReset;
+      window.confirm = () => true;
+      window.fetch = (url, options) => url === '/api/config/reset-token'
+        ? new Promise(resolve => releaseReset = resolve)
+        : url === '/api/models' ? Promise.resolve(new Response('{"error":"old token expired during reset"}', { status: 401 }))
+          : original(url, options);
+      try {
+        const pending = document.querySelector('#d-body [name=reset]').onclick();
+        await api('GET', '/api/models').catch(() => {});
+        releaseReset(new Response('{"token":"rotated-fixture-token"}'));
+        await pending;
+        return { token: TOKEN, persisted: localStorage.getItem('ops-token'), loginOpen: document.querySelector('#boot').classList.contains('show') };
+      } finally {
+        window.fetch = original; window.confirm = originalConfirm; TOKEN = previousToken; localStorage.setItem('ops-token', previousToken);
+        document.querySelector('#boot').classList.remove('show'); closeDrawer();
+      }
+    });
+    check(resetAuthorization.token === 'rotated-fixture-token' && resetAuthorization.persisted === 'rotated-fixture-token' && !resetAuthorization.loginOpen,
+      'a successful token reset must finish automatic login when an old request returns unauthorized before the reset response: ' + JSON.stringify(resetAuthorization));
+
+    const resetNewerLogin = await current.evaluate(async () => {
+      await openDrawer(); await renderDrawer('sys');
+      const original = window.fetch, originalConfirm = window.confirm, previousToken = TOKEN;
+      let releaseReset;
+      window.confirm = () => true;
+      window.fetch = (url, options) => url === '/api/config/reset-token' ? new Promise(resolve => releaseReset = resolve) : original(url, options);
+      try {
+        const pending = document.querySelector('#d-body [name=reset]').onclick();
+        showBoot(); document.querySelector('#boot-token').value = 'newer-manual-login';
+        await document.querySelector('#boot-go').onclick({ type: 'click' });
+        releaseReset(new Response('{"token":"older-reset-result"}')); await pending;
+        return { token: TOKEN, persisted: localStorage.getItem('ops-token'), loginOpen: document.querySelector('#boot').classList.contains('show') };
+      } finally {
+        window.fetch = original; window.confirm = originalConfirm; TOKEN = previousToken; localStorage.setItem('ops-token', previousToken);
+        document.querySelector('#boot').classList.remove('show'); closeDrawer();
+      }
+    });
+    check(resetNewerLogin.token === 'newer-manual-login' && resetNewerLogin.persisted === 'newer-manual-login' && !resetNewerLogin.loginOpen,
+      'a delayed reset response must not replace a newer manually validated login: ' + JSON.stringify(resetNewerLogin));
 
     const cdp = await context.newCDPSession(current);
     await cdp.send('HeapProfiler.collectGarbage');

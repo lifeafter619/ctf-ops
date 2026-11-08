@@ -69,10 +69,11 @@ probe/            已验证探针（事件捕获/SQLite 写库/API 冒烟/E2E/�
 | [docs/internals.md](docs/internals.md) | **实现内幕**：状态机、并发闸、日志、竞态防护、内存上限、安全边界 |
 | [docs/remote-executors.md](docs/remote-executors.md) | **远程执行器**：SSH + Claude Code/Codex 接入、部署清单、协议形状、故障排查 |
 | [docs/console-design.md](docs/console-design.md) | 最初设计蓝图（含实现时确认的协议细节） |
-| [docs/zcode-integration.md](docs/zcode-integration.md) | app-server 协议实测：接口、字段、过滤条件，全部实机验证 |
+| [docs/zcode-integration.md](docs/zcode-integration.md) | app-server 协议、远程身份、桌面恢复条件与验证范围 |
 | [docs/agent-brain.md](docs/agent-brain.md) | brain/ 从旧框架移植的映射与接入机制 |
 | [docs/tool-inventory.md](docs/tool-inventory.md) | 本机 CTF 工具环境盘点与补装建议 |
 | [docs/audit-2026-11-02.md](docs/audit-2026-11-02.md) · [11-03](docs/audit-2026-11-03.md) · [11-05](docs/audit-2026-11-05.md) · [内存专项](docs/audit-memory-2026-11-05.md) | 历轮审计与修复记录 |
+| [docs/audit-2026-11-08.md](docs/audit-2026-11-08.md) | 本轮审计：远程会话恢复、标题同步、状态误判、界面竞态与实机验收 |
 
 ## 回归验证（probe）
 
