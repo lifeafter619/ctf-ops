@@ -37,10 +37,11 @@ def prepare_task(root, name, owner):
 
 
 class TaskIndex:
-    def __init__(self, file, backup_dir, root):
+    def __init__(self, file, backup_dir, root, category="ctf"):
         self.file = pathlib.Path(file).resolve()
         self.backup_dir = pathlib.Path(backup_dir)
         self.root = root
+        self.category = category.lower()
         self.backed_up = False
         with self.connect() as db:
             columns = {r[1] for r in db.execute("PRAGMA table_info(tasks)")}
@@ -83,7 +84,7 @@ class TaskIndex:
             raise ValueError("refusing a non-console session ID")
         self.backup()
         stamp = int(time.time() * 1000)
-        label = "re-" + title + "-解题中"
+        label = self.category + "-" + title + "-解题中"
         meta = dict(taskId=sid, traceId=trace or sid, title=title, workspacePath=self.root,
                     createdAt=stamp, updatedAt=stamp, mode=mode, model=model,
                     thoughtLevel="high", provider="glm", status="running", target=None, titleOverridden=True)
@@ -102,7 +103,7 @@ class TaskIndex:
     def update(self, sid, title, status, solved=False):
         self.verify_session(sid)
         self.backup()
-        label = "re-" + title + "-" + ("已解出" if solved else {"running": "解题中", "completed": "待续喂", "error": "失败", "interrupted": "中断"}[status])
+        label = self.category + "-" + title + "-" + ("已解出" if solved else {"running": "解题中", "completed": "待续喂", "error": "失败", "interrupted": "中断"}[status])
         stamp = int(time.time() * 1000)
         with self.connect(write=True) as db:
             db.execute("UPDATE tasks SET title=?,cli_title=?,task_status=?,cli_last_outcome=?,updated_at=?,cli_updated_at=?, meta_json=CASE WHEN json_valid(meta_json) THEN json_set(meta_json,'$.title',?,'$.status',?,'$.updatedAt',?) ELSE meta_json END WHERE task_id=? AND workspace_key=? AND project_id=? AND host_id=?",
@@ -184,7 +185,8 @@ class Client:
             message = self.receive(max(.01, deadline - time.monotonic()))
             if message.get("id") == request_id and "method" not in message:
                 if message.get("error"):
-                    raise RuntimeError(method + ": " + str(message["error"].get("message", message["error"])))
+                    error = message["error"]
+                    raise RuntimeError(method + ": " + str(error.get("message", error) if isinstance(error, dict) else error))
                 return message.get("result", {})
             if time.monotonic() >= deadline:
                 raise TimeoutError(method)
@@ -203,15 +205,11 @@ def emit(kind, **fields):
     print(json.dumps(dict(type=kind, **fields), ensure_ascii=False), flush=True)
 
 
-def confirmed_flag(text):
-    return bool(re.search(r"\n[ \t]*FLAG:[ \t]*\S{1,512}[^\S\n]*(?=\r?\n)", text))
-
-
 def main():
     options = json.loads(sys.argv[1])
     root = str(pathlib.Path(options["root"]).expanduser().resolve(strict=True))
     data_home = pathlib.Path(os.environ.get("ZCODE_DATA_BASE_DIR") or pathlib.Path.home()).expanduser()
-    index = TaskIndex(data_home / ".zcode/v2/tasks-index.sqlite", pathlib.Path(root) / ".ctf-ops/index-backups", root)
+    index = TaskIndex(data_home / ".zcode/v2/tasks-index.sqlite", pathlib.Path(root) / ".ctf-ops/index-backups", root, options.get("category", "ctf"))
     workspace = dict(workspacePath=root, workspaceKey=index.workspace_key)
     if index.workspace_identity:
         workspace['workspaceIdentity'] = index.workspace_identity
@@ -222,35 +220,38 @@ def main():
     active = False
     awaiting_start = bool(sid)
     done = False
-    solved = bool(options.get("solved"))
-    tail = "\n"
+    solved = options.get("solved") is True
 
     def event(message):
-        nonlocal done, solved, tail, awaiting_start
-        p = message.get("params", {})
-        if p.get("sessionId") != sid or not active:
+        nonlocal done, awaiting_start
+        method = message.get("method")
+        p = message.get("params")
+        if (method not in ("session/event", "state.updated", "computer-use/operation-event")
+                or not isinstance(p, dict) or p.get("sessionId") != sid or not active):
             return
-        method = message["method"]
-        ending = ((method == "session/event" and p.get("type") == "turn.completed")
+        event_type = p.get("type") if isinstance(p.get("type"), str) else ""
+        payload = p.get("payload") if isinstance(p.get("payload"), dict) else {}
+        failed = ((method == "session/event" and event_type == "turn.failed")
+                  or (method == "state.updated" and p.get("reason") == "prompt_failed")
+                  or (method == "computer-use/operation-event" and p.get("kind") == "turn-failed"))
+        ending = failed or ((method == "session/event" and event_type == "turn.completed")
                   or (method == "state.updated" and p.get("reason") == "prompt_completed")
                   or (method == "computer-use/operation-event" and p.get("kind") == "turn-completed"))
         if ending:
             if not awaiting_start:
+                if failed:
+                    error = payload.get("error") or p.get("error") or "zcode turn failed"
+                    raise RuntimeError(str(error.get("message", error) if isinstance(error, dict) else error))
                 done = True
             return
-        if ((method == "session/event" and (p.get("type") == "turn.started" or "tool" in (p.get("type") or "").lower()
-                                            or (p.get("type") == "model.streaming" and isinstance(p.get("payload", {}).get("delta"), str))))
+        if ((method == "session/event" and (event_type == "turn.started" or "tool" in event_type.lower()
+                                            or (event_type == "model.streaming" and isinstance(payload.get("delta"), str))))
                 or (method == "state.updated" and p.get("reason") == "prompt_started")
                 or (method == "computer-use/operation-event" and p.get("kind"))):
             awaiting_start = False
-        if message["method"] == "session/event" and p.get("type") == "model.streaming":
-            payload = p.get("payload", {})
+        if method == "session/event" and event_type == "model.streaming":
             if payload.get("kind") == "text_delta" and isinstance(payload.get("delta"), str):
-                text = payload["delta"]
-                emit("text", text=text)
-                tail += text
-                solved = solved or confirmed_flag(tail)
-                tail = tail[-2048:]
+                emit("text", text=payload["delta"])
 
     command, env = runtime()
     client = Client(command, env, event)
@@ -285,7 +286,6 @@ def main():
             except queue.Empty:
                 continue
         status = "completed"
-        solved = solved or confirmed_flag(tail + "\n")
         return 0
     except Exception:
         status = "error"

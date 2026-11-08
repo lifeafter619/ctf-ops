@@ -8,8 +8,10 @@
 - 派发会话的 workspace = 仓库根目录（`data/config.json` 的 `config.workspace`）。
 - 仓库根 `AGENTS.md` 是被派发 Agent 的路由入口（zcode 从 workspace 自动加载；同时全局模板第 1 条也显式要求先读它，双保险）。
 - 根规则负责验证、隔离、搜索和收尾策略。全局模板（`T_GLOBAL` / `data/templates.json`）只提供执行入口、实际绝对路径和一次题目事实；题型变体只提供证据驱动的薄路由，不重复描述与附件。
-- `FLAG:` 仅用于 Agent 已回源验旗的 `Verified`；`CANDIDATE:` 只产生疑似提示。控制台不独立验证旗值。自动 WP 是验旗回合结束后的独立续喂，可在派发设置关闭。
-- 一个主会话维护主假设、state 与验旗链；独立旁支按 `03-tool-policy.md` 的预算/证据交接契约委派，独占 artifacts 子目录，不改主 state、不输出 `FLAG:`。
+- `FLAG:` 仅用于 Agent 已回源验旗的 `Verified`；控制台把它与 `CANDIDATE:` 都展示为待人工判定候选。正确判定后才按配置续喂 WP；错误判定在原会话继续。
+- 初探后必须公开一句“搜索决策：委派 / 跳过 / 不可用”及证据理由。值得查询的技术疑点交给最多一个子 Agent 使用 Exa 等实际可调用 MCP，主 Agent 立即继续本题验证；首轮搜索预算 90 秒，子 Agent 不再委派。
+- 只有抽象技术问题可发给检索服务；搜索返回来源与本题可验证线索，主 Agent 按当前题证据采纳。明确离线、已能闭环、近 flag 或能力缺失时说明理由，不假称搜索。`SEARCH_POLICY` 在实际派发时补入自定义模板；已保存的出厂模板自动升级，自定义文字保留。
+- 独立旁支按 `03-tool-policy.md` 的预算/证据交接契约委派，独占 artifacts 子目录，不改主 state、不输出 `FLAG:`。
 - `brain/` 是 Agent 的按需知识库：路由模块（root）、分类深水区（categories）、技术类比记忆（memory）、工具脚本（tools）。
 
 ## 移植映射

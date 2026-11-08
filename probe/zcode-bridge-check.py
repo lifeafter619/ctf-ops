@@ -80,7 +80,7 @@ class IndexTests(unittest.TestCase):
         self.index.insert('sess_status', 'trace', 'task', 'provider/model', 'yolo')
         self.index.update('sess_status', 'task', 'completed')
         row = self.db.execute("SELECT title,cli_title,task_status,meta_json FROM tasks WHERE task_id='sess_status'").fetchone()
-        self.assertEqual(row[:3], ('re-task-待续喂', 're-task-待续喂', 'completed'))
+        self.assertEqual(row[:3], ('ctf-task-待续喂', 'ctf-task-待续喂', 'completed'))
         self.assertEqual(json.loads(row[3])['status'], 'completed')
         self.index.update('sess_status', 'task', 'interrupted')
         status, meta = self.db.execute("SELECT task_status,meta_json FROM tasks WHERE task_id='sess_status'").fetchone()
@@ -118,12 +118,6 @@ class IndexTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             bridge.TaskIndex(self.file, self.root / "other", "/opt/remote-ctf")
 
-    def test_protocol_requires_a_complete_standalone_line(self):
-        self.assertFalse(bridge.confirmed_flag('\nFLAG: is the required format\n'))
-        self.assertFalse(bridge.confirmed_flag('\nFLAG: example'))
-        self.assertFalse(bridge.confirmed_flag('prefix FLAG: example\n'))
-        self.assertTrue(bridge.confirmed_flag('\nFLAG: example\n'))
-
     def test_remote_directory_requires_the_same_challenge_owner(self):
         bridge.prepare_task(str(self.root), 'owned', 'c_first')
         bridge.prepare_task(str(self.root), 'owned', 'c_first')
@@ -140,9 +134,45 @@ class IndexTests(unittest.TestCase):
     def test_solved_resume_preserves_result_without_repeating_protocol(self):
         self.assertEqual(self.run_resumed_turn(solved=True), [('running', True), ('completed', True)])
 
-    def test_large_stream_chunk_keeps_a_verified_result(self):
+    def test_model_flag_does_not_mark_the_remote_task_solved(self):
         updates = self.run_resumed_turn(text='FLAG: fixture_result\n' + 'following explanation ' * 200)
-        self.assertEqual(updates[-1], ('completed', True))
+        self.assertEqual(updates[-1], ('completed', False))
+
+    def test_array_null_and_unrelated_notifications_do_not_abort_the_turn(self):
+        events = []
+        for value in ([], ['entry'], None, 'text', 1):
+            events.append(dict(method='process/mcpTelemetry', params=value))
+            events.append(dict(method='session/event', params=value))
+            events.append(dict(method='session/event', params=dict(sessionId='sess_owned', type='model.streaming', payload=value)))
+            events.append(dict(method='session/event', params=dict(sessionId='sess_owned', type=value)))
+        self.assertEqual(self.run_resumed_turn(text='answer', events=events)[-1], ('completed', False))
+
+    def test_only_assistant_text_is_forwarded(self):
+        events = [dict(method='session/event', params=dict(sessionId='sess_owned', type='model.streaming', payload=dict(kind=kind, delta='private reasoning')))
+                  for kind in ('thought_delta', 'reasoning_delta', 'tool_delta')]
+        emitted = []
+        self.run_resumed_turn(text='assistant answer', events=events, emitted=emitted)
+        self.assertEqual([e for e in emitted if e[0] == 'text'], [('text', {'text': 'assistant answer'})])
+
+    def test_failed_turn_signals_return_an_error_and_mark_the_index_failed(self):
+        endings = [dict(method='session/event', params=dict(sessionId='sess_owned', type='turn.failed', payload=dict(error=dict(message='model unavailable')))),
+                   dict(method='state.updated', params=dict(sessionId='sess_owned', reason='prompt_failed')),
+                   dict(method='computer-use/operation-event', params=dict(sessionId='sess_owned', kind='turn-failed'))]
+        for ending in endings:
+            with self.subTest(method=ending['method']):
+                updates = self.run_resumed_turn(ending=ending, expected_error=RuntimeError)
+                self.assertEqual(updates[-1], ('error', False))
+
+    def test_old_failure_is_ignored_until_resumed_turn_activity(self):
+        self.assertEqual(self.run_resumed_turn(late_end=dict(method='session/event', params=dict(sessionId='sess_owned', type='turn.failed', payload=dict(error=dict(message='old failure')))))[-1], ('completed', False))
+
+    def test_rpc_error_arrays_keep_the_original_error_instead_of_crashing_parser(self):
+        client = bridge.Client.__new__(bridge.Client)
+        client.serial = 0
+        client.send = lambda message: None
+        client.receive = lambda timeout: {'id': 1, 'error': ['model unavailable']}
+        with self.assertRaisesRegex(RuntimeError, 'model unavailable'):
+            client.call('session/setModel', {})
 
     def test_resumed_turn_ignores_old_completion_before_current_activity(self):
         for method, fields in [('session/event', dict(type='turn.completed')),
@@ -203,7 +233,7 @@ class IndexTests(unittest.TestCase):
         with patch.object(bridge.pathlib.Path, 'home', return_value=self.root), patch.object(bridge.shutil, 'which', side_effect=lambda name: str(install / name)):
             return bridge.runtime()
 
-    def run_resumed_turn(self, solved=False, text='', expected_index_file=None, expected_workspace_identity=None, resume=True, late_end=None, start_event=None):
+    def run_resumed_turn(self, solved=False, text='', expected_index_file=None, expected_workspace_identity=None, resume=True, late_end=None, start_event=None, events=(), ending=None, expected_error=None, emitted=None):
         updates, received = [], []
 
         class FakeIndex:
@@ -229,16 +259,22 @@ class IndexTests(unittest.TestCase):
             def receive(self):
                 assert not received, 'bridge did not finish the current turn'
                 received.append(True)
+                for event in events:
+                    self.event(event)
                 if start_event is not False:
                     self.event(start_event or dict(method='session/event', params=dict(sessionId='sess_owned', type='turn.started')))
                 if text:
                     self.event(dict(method='session/event', params=dict(sessionId='sess_owned', type='model.streaming', payload=dict(kind='text_delta', delta=text))))
-                self.event(dict(method='session/event', params=dict(sessionId='sess_owned', type='turn.completed')))
+                self.event(ending or dict(method='session/event', params=dict(sessionId='sess_owned', type='turn.completed')))
             def close(self): pass
 
         options = dict(root=str(self.root), resume='sess_owned' if resume else None, title='task', model=dict(providerId='fixture', modelId='model'), mode='yolo', solved=solved)
-        with patch.object(bridge, 'TaskIndex', FakeIndex), patch.object(bridge, 'Client', FakeClient), patch.object(bridge, 'runtime', return_value=([], {})), patch.object(bridge.sys, 'argv', ['bridge', json.dumps(options)]), patch.object(bridge.sys, 'stdin', io.StringIO('write notes')), patch.object(bridge.sys, 'stdout', io.StringIO()):
-            self.assertEqual(bridge.main(), 0)
+        with patch.object(bridge, 'TaskIndex', FakeIndex), patch.object(bridge, 'Client', FakeClient), patch.object(bridge, 'runtime', return_value=([], {})), patch.object(bridge.sys, 'argv', ['bridge', json.dumps(options)]), patch.object(bridge.sys, 'stdin', io.StringIO('write notes')), patch.object(bridge, 'emit', side_effect=lambda kind, **fields: emitted.append((kind, fields)) if emitted is not None else None):
+            if expected_error:
+                with self.assertRaises(expected_error):
+                    bridge.main()
+            else:
+                self.assertEqual(bridge.main(), 0)
         self.assertTrue(received, 'bridge must process the current turn before closing')
         return updates
 

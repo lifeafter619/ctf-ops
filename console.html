@@ -74,6 +74,13 @@ textarea{resize:vertical;min-height:44px}
 .tbtn{border:1px solid var(--line2);border-radius:5px;padding:7px 11px;min-height:36px;color:var(--dim);font-size:13px;white-space:nowrap}
 .tbtn:hover{color:var(--tx);border-color:var(--line2)}
 .tbtn.on{color:var(--acc);border-color:var(--acc)}
+#workspace-nav{display:flex;align-items:center;gap:20px;padding:14px 20px;background:var(--bg1);border-bottom:1px solid var(--line2);flex:none}
+.workspace-tabs{display:flex;gap:4px;padding:4px;background:var(--bg3);border:1px solid var(--line2);border-radius:8px}
+.workspace-tabs button{min-height:44px;padding:10px 24px;border-radius:5px;font-weight:700;color:var(--dim);white-space:nowrap}
+.workspace-tabs button[aria-selected="true"]{background:var(--acc);color:var(--acc-ink)}
+.workspace-tabs button:hover{box-shadow:inset 0 0 0 1px var(--acc)}
+#workspace-count{font:12px var(--mono);margin-left:8px;padding:2px 7px;border:1px solid currentColor;border-radius:10px}
+#workspace-hint{color:var(--dim);font-size:13px}
 #task-tools{display:flex;align-items:center;flex-wrap:wrap;gap:8px;padding:10px 20px;border-bottom:1px solid var(--line);background:var(--bg1);flex:none}
 #task-search{flex:1;min-width:180px;max-width:480px}
 #task-status{width:140px}
@@ -96,20 +103,29 @@ textarea{resize:vertical;min-height:44px}
 .addbtn:hover{color:var(--acc);border-color:var(--acc)}
 
 /* ---------- 快速录入卡 ---------- */
-.qcard{border:1px dashed var(--line2);border-radius:6px;padding:9px 10px 10px;display:flex;flex-direction:column;gap:6px;flex:none;background:transparent}
+.qcard{border:1px solid var(--line2);border-radius:6px;padding:14px;display:flex;flex-direction:column;gap:12px;flex:none;background:var(--bg2)}
 .qcard.drag{border-color:var(--acc);border-style:solid;background:var(--bg2)}
 .qcard.drag .dropzone{color:var(--acc);border-color:var(--acc)}
 .qcard .q-t{display:flex;gap:6px}
-.qcard .q-t input{font-weight:700;font-size:13.5px;flex:1;min-width:0;background:transparent;border-color:transparent;padding:4px 6px}
+.qcard .q-t input{font-weight:700;font-size:16px;flex:1;min-width:0;background:var(--bg1);border-color:var(--line2);padding:9px 10px}
 .qcard .q-t input:hover{border-color:var(--line)}
 .qcard .q-t input:focus{background:var(--bg2);border-color:var(--acc)}
 .qcard .q-t .btn{padding:4px 11px}
-.qcard textarea{font-size:13px;min-height:52px}
+.qcard textarea{font-size:14px;min-height:100px;resize:vertical;background:var(--bg1)}
 .qcard .q-row{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px}
 .qcard .q-row input{font-size:13px;padding:6px 8px}
-.qcard .dropzone{padding:5px;font-size:11px}
+.qcard .dropzone{padding:12px;font-size:12px;color:var(--dim);min-height:44px}
 .qcard .attrow{gap:4px}
 .qcard .fld label{margin-bottom:2px}
+.q-config{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+.q-config .model-field{grid-column:1/-1}
+.q-actions{display:flex;gap:8px;align-items:center;border-top:1px solid var(--line);padding-top:12px}
+.q-actions [name=start]{flex:1;min-height:44px}
+.q-actions [name=go]{min-height:44px}
+.entry-tip{font-size:11px;color:var(--faint)}
+body[data-workspace="new"] .col-b{max-height:none}
+body[data-workspace="new"] .col-h .ct{display:none}
+body[data-workspace="work"] #boards{grid-template-columns:repeat(auto-fit,minmax(min(100%,390px),1fr))}
 
 /* ---------- 新题目表单 ---------- */
 .newform{background:var(--bg2);border:1px solid var(--line2);border-radius:6px;padding:10px;display:flex;flex-direction:column;gap:7px}
@@ -120,7 +136,9 @@ textarea{resize:vertical;min-height:44px}
 .card{background:var(--bg2);border:1px solid var(--line);border-radius:6px;overflow:hidden;flex:none}
 .card.drag{border-color:var(--acc);border-style:dashed}
 .card-h{display:grid;grid-template-columns:minmax(0,1fr) auto auto;align-items:center;gap:6px;padding:10px 12px 0}
-.card-h .chip{grid-column:1 / -1}
+.card-h .chip{grid-column:1}
+.card-h .solve-timer{grid-column:2 / -1;justify-self:end}
+.card-h .iconbtn{width:auto;min-width:44px;border:1px solid var(--line2);font-size:12px}
 .chip{display:inline-flex;align-items:center;gap:5px;font-size:11px;color:var(--dim);white-space:nowrap}
 .chip .dot{width:7px;height:7px;border-radius:50%;background:var(--c-draft);flex:none}
 .chip.draft .dot{background:var(--c-draft)} .chip.queued .dot{background:var(--c-queued)}
@@ -137,6 +155,14 @@ textarea{resize:vertical;min-height:44px}
 .flagbar{margin:8px 10px 0;background:#ffd166;color:#241b04;border-radius:5px;padding:7px 10px;font-family:var(--mono);font-size:12.5px;font-weight:600;cursor:copy;display:flex;gap:8px;align-items:center;word-break:break-all}
 .flagbar small{font-family:var(--sans);font-weight:400;opacity:.75;margin-right:2px}
 .flagbar small{flex:none}
+.candidate-list{display:grid;gap:7px;margin:8px 10px}
+.candidate-row{border:1px solid var(--line);border-radius:5px;padding:8px;display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.candidate-value{font-family:var(--mono);overflow-wrap:anywhere;flex:1;min-width:120px;user-select:all}
+.candidate-row.incorrect{opacity:.6}
+.candidate-row.correct{border-color:var(--c-solved)}
+.candidate-confidence,.solve-timer{font-size:12px;color:var(--dim);font-variant-numeric:tabular-nums}
+.solve-timer{white-space:nowrap}
+.action-status{font-size:12px;color:var(--dim);margin:4px 10px;overflow-wrap:anywhere}
 .card-b{padding:10px 12px 12px;display:flex;flex-direction:column;gap:10px}
 .detail{display:flex;flex-direction:column;gap:9px}
 .fld label{display:block;font-size:12px;color:var(--dim);margin-bottom:4px}
@@ -166,7 +192,7 @@ details.adv summary:hover{color:var(--dim)}
 .btn{border-radius:5px;padding:7px 13px;min-height:36px;font-size:13px;font-weight:600;white-space:nowrap}
 .btn.acc{background:var(--acc);color:var(--acc-ink)}
 .btn.acc:hover{filter:brightness(1.1)}
-.btn.ghost{border:1px solid var(--line2);color:var(--dim);font-weight:400}
+.btn.ghost{border:1px solid var(--line2);color:var(--tx);background:var(--bg1);font-weight:500}
 .btn.ghost:hover{color:var(--tx);border-color:var(--dim)}
 .btn.red{border:1px solid var(--c-failed);color:var(--c-failed);font-weight:400}
 .btn.red:hover{background:var(--bg3)}
@@ -271,11 +297,14 @@ details.tline summary:hover{color:var(--dim)}
   .newform .fbtns{flex-wrap:wrap}
   #drawer .d-b{padding:12px}
   .qcard .q-row{grid-template-columns:minmax(0,1fr)}
+  #workspace-nav{padding:10px 12px;gap:8px;flex-direction:column;align-items:stretch}
+  .workspace-tabs button{flex:1;padding:10px 12px}
+  #workspace-hint{font-size:12px}
 }
 @media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
 </style>
 </head>
-<body>
+<body data-workspace="new">
 
 <header id="top">
   <div id="brand"><b>CTF<i>·</i>OPS</b><span>zcode 调度台</span></div>
@@ -293,11 +322,19 @@ details.tline summary:hover{color:var(--dim)}
   </div>
 </header>
 
-<div id="task-tools" role="search" aria-label="查找题目">
+<nav id="workspace-nav" aria-label="工作区">
+  <div class="workspace-tabs" role="tablist" aria-label="题目工作区">
+    <button id="workspace-new" role="tab" aria-controls="boards" aria-selected="true">＋ 新建题目</button>
+    <button id="workspace-work" role="tab" aria-controls="boards" aria-selected="false" tabindex="-1">正在做题<span id="workspace-count">0</span></button>
+  </div>
+  <span id="workspace-hint">按方向录入 · 拖入附件 · 创建后直接开跑</span>
+</nav>
+
+<div id="task-tools" role="search" aria-label="查找题目" hidden>
   <input id="task-search" type="search" aria-label="搜索题目" placeholder="搜索题名、描述、地址、附件或 flag · Ctrl+K">
   <select id="task-status" aria-label="筛选题目状态">
     <option value="">全部状态</option><option value="draft">草稿</option><option value="queued">排队中</option>
-    <option value="running">运行中</option><option value="idle">待续喂</option><option value="solved">已解出</option>
+    <option value="running">运行中</option><option value="idle">待续喂</option><option value="review">待确认</option><option value="solved">已解出</option>
     <option value="failed">已停止</option><option value="interrupted">已中断</option>
   </select>
   <button class="tbtn" id="filter-clear">清除筛选</button>
@@ -306,7 +343,7 @@ details.tline summary:hover{color:var(--dim)}
 <div id="filter-empty" hidden>没有匹配的题目，可更换关键词或清除筛选。</div>
 <div id="health" role="status" hidden><span></span><button class="tbtn" id="health-retry">重新检查</button></div>
 
-<main id="boards"></main>
+<main id="boards" role="tabpanel" aria-labelledby="workspace-new"></main>
 
 <div id="drawer-backdrop" hidden></div>
 <aside id="drawer" role="dialog" aria-modal="true" aria-labelledby="drawer-title" tabindex="-1">
@@ -372,7 +409,7 @@ const terms = new Map();       // cid → 终端状态 {items, rendered, follow,
 const els = new Map();         // cid → 卡片 DOM
 let MODELS = [];
 function loadModels() {
-  return api('GET', '/api/models').then(result => { MODELS = result.providers || []; if (ST) syncCards(); }).catch(() => {});
+  return api('GET', '/api/models').then(result => { MODELS = result.providers || []; if (ST) { syncBoards(); syncCards(); } }).catch(() => {});
 }
 let soundOn = localStorage.getItem('ops-sound') === '1';
 
@@ -431,7 +468,7 @@ function updateHealth() {
   const problems = (ST?.persistenceErrors || []).map(error => '状态保存失败，正在重试：' + error);
   if (startupError) problems.push('初始化失败：' + startupError);
   if (streamFailed) problems.push('实时连接已断开，正在自动重连；也可以点击重新连接');
-  else if (ST && !ready) problems.push('Agent 服务离线，控制台正在尝试恢复');
+  else if (ST && !ready) problems.push(ST.serverError || 'Agent 服务离线，控制台正在尝试恢复');
   $('#health').hidden = !problems.length;
   $('#health span').textContent = problems.join('；');
   $('#health-retry').textContent = streamFailed ? '重新连接' : '重新检查';
@@ -460,7 +497,11 @@ function handleSSE(m) {
   }
   if (m.type === 'delta' && c) receiveDelta(c, m);
   else if (m.type === 'status' && c) { c.status = m.data; c.turnActive = m.active ?? m.data === 'running'; if (m.data !== 'queued') delete c.queuePos; refreshCardShell(c); updateStats(); applyTaskFilters(); fetchStateSoon(); }
-  else if (m.type === 'flag' && c) { c.flag = m.data; c.status = 'solved'; refreshCardShell(c); updateStats(); applyTaskFilters(); if (soundOn) beep(); toast('🎯 ' + c.title + ' 拿到 flag: ' + m.data, 'ok'); }
+  else if (m.type === 'flag' && c) {
+    c.flag = m.data; c.status = 'solved'; c.turnActive = m.active ?? c.turnActive;
+    refreshCardShell(c); updateStats(); applyTaskFilters(); fetchStateSoon();
+  }
+  else if (m.type === 'candidate' && c) { fetchStateSoon(); if (soundOn) beep(); toast('待确认 flag：' + c.title); }
   else if (m.type === 'suspect' && c) { termMark(c, 'sus', m.data); toast('⚑ 疑似 flag [' + c.title + ']: ' + m.data); }
   else if (m.type === 'error' && c) toast(m.data, 'err');
   else if (m.type === 'refresh') fetchStateSoon();
@@ -533,18 +574,52 @@ function updateStats() {
   $('#st-total').textContent = ST.challenges.length;
   $('#st-run').textContent = ST.challenges.filter(c => c.turnActive || c.status === 'running' || c.status === 'queued').length;
   $('#st-solved').textContent = ST.challenges.filter(c => c.status === 'solved').length;
+  $('#workspace-count').textContent = ST.challenges.length;
+}
+
+let workspace = 'new';
+function setWorkspace(next, cid) {
+  workspace = next === 'work' ? 'work' : 'new';
+  document.body.dataset.workspace = workspace;
+  for (const view of ['new', 'work']) {
+    const button = $('#workspace-' + view), selected = view === workspace;
+    button.setAttribute('aria-selected', String(selected)); button.tabIndex = selected ? 0 : -1;
+  }
+  $('#boards').setAttribute('aria-labelledby', 'workspace-' + workspace);
+  $('#task-tools').hidden = workspace !== 'work';
+  $('#workspace-hint').textContent = workspace === 'new' ? '按方向录入 · 拖入附件 · Ctrl+Enter 创建并开跑' : '按方向查看进度 · 确认结果 · 在原会话继续';
+  if (cid) { $('#task-search').value = ''; $('#task-status').value = ''; }
+  for (const col of document.querySelectorAll('.col')) {
+    col.classList.toggle('closed', localStorage.getItem((workspace === 'new' ? 'ops-entry-fold-' : 'ops-fold-') + col.dataset.bid) === '1');
+    col.querySelector('.col-h').setAttribute('aria-expanded', String(!col.classList.contains('closed')));
+  }
+  applyTaskFilters();
+  const card = cid && els.get(cid);
+  if (card) {
+    const col = card.closest('.col'); col.classList.remove('closed'); col.querySelector('.col-h').setAttribute('aria-expanded', 'true');
+    card.focus({ preventScroll: true }); card.scrollIntoView({ block: 'nearest' });
+  }
+}
+for (const view of ['new', 'work']) {
+  const button = $('#workspace-' + view);
+  button.onclick = () => setWorkspace(view);
+  button.onkeydown = e => {
+    if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) return;
+    e.preventDefault(); const next = ['ArrowLeft', 'Home'].includes(e.key) ? 'new' : 'work';
+    setWorkspace(next); $('#workspace-' + next).focus();
+  };
 }
 
 function applyTaskFilters() {
   if (!ST) return;
   const query = $('#task-search').value.trim().toLowerCase(), status = $('#task-status').value;
-  const filtering = !!(query || status);
+  const working = workspace === 'work', filtering = working && !!(query || status);
   // 未筛选时的快速路径:跳过每题的附件/字段大字符串拼接(该函数随每条 status SSE 触发,非筛选期全是白算)
   const visibleBoards = new Set(ST.boards.filter(b => b.visible !== false).map(b => b.id));
   let shown = 0;
   for (const c of ST.challenges) {
     const card = els.get(c.id); if (!card) continue;
-    let matches = visibleBoards.has(c.boardId);
+    let matches = working && visibleBoards.has(c.boardId);
     if (filtering && matches) {
       const content = [c.title, c.desc, c.url, c.flag, ...Object.values(c.extra || {}), ...(c.attachments || []).map(a => a.origName)].join('\n').toLowerCase();
       matches = content.includes(query) && (!status || (status === 'running' ? c.turnActive || c.status === 'running' : c.status === status));
@@ -557,9 +632,10 @@ function applyTaskFilters() {
     const total = ST.challenges.filter(c => c.boardId === b.id).length;
     const matches = [...col.querySelectorAll('.card')].filter(c => !c.hidden).length;
     col.querySelector('.ct').textContent = filtering ? matches + '/' + total : total;
-    col.querySelectorAll('.qcard,.newform,.addbtn').forEach(e => e.hidden = filtering);
-    col.querySelector('.col-empty').textContent = filtering ? '没有匹配的题目' : '暂无题目';
-    col.querySelector('.col-empty').style.display = matches || (!filtering && col.querySelector('.qcard')) ? 'none' : '';
+    col.querySelectorAll('.qcard,.newform,.addbtn').forEach(e => e.hidden = working);
+    col.querySelector('.col-h .tbtn').hidden = !working || !ST.challenges.some(c => c.boardId === b.id && c.status === 'draft');
+    col.querySelector('.col-empty').textContent = filtering ? '没有匹配的题目' : working ? '此方向还没有题目，去左侧新建' : '点击下方按钮录入题目';
+    col.querySelector('.col-empty').style.display = matches || (!working && col.querySelector('.qcard,.newform')) ? 'none' : '';
   }
   $('#filter-count').textContent = '显示 ' + shown + ' / ' + ST.challenges.length;
   $('#filter-empty').hidden = !filtering || shown > 0;
@@ -570,7 +646,7 @@ $('#task-search').oninput = $('#task-status').onchange = applyTaskFilters;
 $('#filter-clear').onclick = () => { $('#task-search').value = ''; $('#task-status').value = ''; applyTaskFilters(); };
 document.addEventListener('keydown', e => {
   if ($('#drawer').classList.contains('open')) return;
-  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); $('#task-search').focus(); }
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); setWorkspace('work'); $('#task-search').focus(); }
   if (e.key === 'Escape' && document.activeElement === $('#task-search')) $('#filter-clear').click();
 });
 
@@ -607,13 +683,13 @@ function syncBoards() {
 /* 快速录入卡编排:每板块常驻 b.slots 个,提交后清空重用 */
 function syncQuick(col, b) {
   const body = col.querySelector('.col-b');
-  const want = Math.max(0, Math.min(8, Number(b.slots) || 0));
+  const want = b.slots == null ? 1 : Math.max(0, Math.min(8, Number(b.slots) || 0));
   const qcards = [...body.querySelectorAll('.qcard')];
   for (let i = qcards.length; i < want; i++) body.prepend(buildQuickCard(b));
   if (qcards.length > want) qcards.slice(want).forEach(q => {
     if (!q._submitting && !qfiles.get(q)?.length && ![...q.querySelectorAll('input,textarea')].some(input => input.value)) q.remove();
   });
-  for (const f of body.querySelectorAll('.qcard')) renderQuickFields(f, b);
+  for (const f of body.querySelectorAll('.qcard')) { renderQuickFields(f, b); syncQuickConfig(f, b); }
   body.querySelector('.col-empty').style.display = (ST.challenges.some(c => c.boardId === b.id) || want > 0) ? 'none' : '';
 }
 const isFileDrag = e => Array.from(e.dataTransfer?.types || []).includes('Files');
@@ -637,13 +713,21 @@ function projectOptions() {
 function buildQuickCard(b) {
   const f = el('div', 'qcard');
   f.tabIndex = -1;
-  f.innerHTML = `<div class="q-t"><input name="title" aria-label="题名" placeholder="题名 · 回车录入"><button class="btn acc" name="go">录入</button></div>
-    <div class="fld"><label>解题项目</label><select name="executor" aria-label="解题项目">${projectOptions()}</select></div>
-    <textarea name="desc" aria-label="题目描述" rows="1" placeholder="描述（flag 请直接贴文本）"></textarea>
-    <div class="q-row"><input name="url" aria-label="题目 URL" placeholder="题目 URL"></div>
-    <div class="dropzone">拖入文件 / ZIP · 录入后保存到本题目录</div>
-    <div class="attrow"></div>`;
+  f.innerHTML = `<div class="q-t"><input name="title" aria-label="题名" placeholder="题名"></div>
+    <textarea name="desc" aria-label="题目描述" rows="3" placeholder="粘贴题目描述、提示和关键信息…"></textarea>
+    <div class="q-row"></div>
+    <div class="dropzone">＋ 选择附件，或拖入文件 / 粘贴截图</div>
+    <div class="attrow"></div>
+    <div class="q-config">
+      <div class="fld"><label>解题项目</label><select name="executor" aria-label="解题项目">${projectOptions()}</select></div>
+      <div class="fld"><label>解题方式</label><select name="variant" aria-label="解题方式"></select></div>
+      <div class="fld model-field"><label>模型</label><select name="qmodel" aria-label="模型"></select></div>
+    </div>
+    <div class="q-actions"><button class="btn ghost" name="go">仅保存</button><button class="btn acc" name="start">创建并开跑 →</button></div>
+    <div class="entry-tip">Enter 保存 · Ctrl+Enter 开跑 · 成功后自动切到正在做题</div>`;
   renderQuickFields(f, b);
+  syncQuickConfig(f, b);
+  labelFields(f);
   const dropzone = f.querySelector('.dropzone');
   dropzone.onclick = () => { if (f._submitting) return; const inp = el('input'); inp.type = 'file'; inp.multiple = true; inp.onchange = () => qAddFiles(f, inp.files); inp.click(); };
   dropzone.tabIndex = 0; dropzone.setAttribute('role', 'button'); dropzone.setAttribute('aria-label', '选择本题附件');
@@ -655,9 +739,31 @@ function buildQuickCard(b) {
     const files = [...(e.clipboardData?.items || [])].filter(i => i.kind === 'file').map(i => i.getAsFile()).filter(Boolean);
     if (files.length) { qAddFiles(f, files); e.preventDefault(); }
   });
-  f.querySelector('[name=title]').onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); qSubmit(f, b); } };
+  f.addEventListener('keydown', e => {
+    if (e.isComposing || e.key !== 'Enter') return;
+    if (e.ctrlKey || e.metaKey) { e.preventDefault(); qSubmit(f, b, true); }
+    else if (e.target.name === 'title') { e.preventDefault(); qSubmit(f, b); }
+  });
   f.querySelector('[name=go]').onclick = () => qSubmit(f, b);
+  f.querySelector('[name=start]').onclick = () => qSubmit(f, b, true);
   return f;
+}
+function syncQuickConfig(f, b) {
+  if (f._submitting) return;
+  const variants = ST.variants[b.id] || [];
+  const options = {
+    variant: variants.length ? variants.map(v => `<option value="${esc(v.id)}">${esc(v.name)}</option>`).join('') : '<option value="">默认解题</option>',
+    qmodel: `<option value="">跟随默认 · ${esc(ST.config.defaultModel?.modelId || '未配置')}</option>` + MODELS.flatMap(p => p.models.map(m =>
+      `<option value="${esc(JSON.stringify({ providerId: p.providerId, modelId: m, reasoningLevel: ST.config.defaultModel?.reasoningLevel || 'high' }))}">${esc(p.providerName || p.providerId)} · ${esc(p.modelNames?.[m] || m)}</option>`)).join(''),
+  };
+  for (const [name, html] of Object.entries(options)) {
+    const select = f.querySelector(`[name=${name}]`);
+    if (select.dataset.options === html) continue;
+    const previous = select.value, label = select.selectedOptions[0]?.textContent;
+    select.innerHTML = html; select.dataset.options = html;
+    if ([...select.options].some(option => option.value === previous)) select.value = previous;
+    else if (previous) { const option = new Option(label, previous); select.add(option); select.value = previous; }
+  }
 }
 function renderQuickFields(f, b) {
   const signature = JSON.stringify(b.fields || []);
@@ -699,12 +805,12 @@ function renderQAtts(f) {
   const c = ST.challenges.find(c => c.id === f._createdChallenge);
   if (c) refreshCardShell(c);
 }
-async function qSubmit(f, b) {
-  if (f.querySelector('[name=go]').disabled) return;
+async function qSubmit(f, b, start = false) {
+  if (f._submitting) return;
   const title = f.querySelector('[name=title]').value.trim();
   if (!title) { toast('题名必填', 'err'); f.querySelector('[name=title]').focus(); return; }
   const desc = f.querySelector('[name=desc]').value;
-  const url = f.querySelector('[name=url]').value;
+  const url = '';
   const extra = Object.create(null);
   for (const fd of (b.fields || [])) {
     const inp = f.querySelector(`[name="qf_${fd.key}"]`);
@@ -712,14 +818,21 @@ async function qSubmit(f, b) {
   }
   const files = [...(qfiles.get(f) || [])];
   const btn = f.querySelector('[name=go]');
-  setFormBusy(f, true); btn.textContent = '录入中…';
+  setFormBusy(f, true); btn.textContent = '保存中…';
+  const startButton = f.querySelector('[name=start]'); startButton.textContent = start ? '准备开跑…' : '创建并开跑 →';
   try {
-    const fields = { boardId: b.id, title, desc, url, extra, executor: f.querySelector('[name=executor]').value };
+    const model = f.querySelector('[name=qmodel]').value;
+    const variant = f.querySelector('[name=variant]').value;
+    const fields = { boardId: b.id, title, desc, url, extra, executor: f.querySelector('[name=executor]').value,
+      variantId: variant === ST.variants[b.id]?.[0]?.id ? null : variant || null, model: model ? JSON.parse(model) : null };
     let cid = f._createdChallenge;
-    if (!cid) { cid = (await api('POST', '/api/challenges', fields)).challenge.id; f._createdChallenge = cid; }
+    if (!cid) {
+      cid = (await api('POST', '/api/challenges', fields)).challenge.id; f._createdChallenge = cid;
+      if (fields.model || fields.variantId) await api('PUT', '/api/challenges/' + cid, { model: fields.model, variantId: fields.variantId });
+    }
     else {
-      const previous = f._submittedFields || fields, patch = {}, changedExtra = Object.create(null);
-      for (const key of ['boardId', 'title', 'desc', 'url', 'executor']) if (fields[key] !== previous[key]) patch[key] = fields[key];
+      const previous = f._submittedFields || {}, patch = {}, changedExtra = Object.create(null);
+      for (const key of ['boardId', 'title', 'desc', 'url', 'executor', 'variantId', 'model']) if (JSON.stringify(fields[key]) !== JSON.stringify(previous[key])) patch[key] = fields[key];
       for (const [key, value] of Object.entries(extra)) if (value !== previous.extra?.[key]) changedExtra[key] = value;
       if (Object.keys(changedExtra).length) patch.extra = changedExtra;
       if (Object.keys(patch).length) await api('PUT', '/api/challenges/' + cid, patch);
@@ -733,23 +846,37 @@ async function qSubmit(f, b) {
     }
     qfiles.set(f, failed); renderQAtts(f);
     if (failed.length) return;
+    if (start) {
+      startButton.textContent = '启动中…';
+      const result = await api('POST', `/api/challenges/${cid}/dispatch`, {});
+      toast(result.queued ? '已进入解题队列' : '已开跑：' + title, 'ok');
+    } else toast('已保存：' + title + ' · 在「正在做题」中查看或开跑', 'ok');
     delete f._createdChallenge; delete f._submittedFields;
     f.querySelectorAll('[name=title],[name=url]').forEach(i => i.value = '');
     for (const fd of (b.fields || [])) { const i = f.querySelector(`[name="qf_${fd.key}"]`); if (i) i.value = ''; }
     f.querySelector('[name=desc]').value = '';
     qfiles.set(f, []); renderQAtts(f);
+    if (start) {
+      setWorkspace('work');
+      await fetchState(true);
+      setWorkspace('work', cid);
+    }
   } catch (e) {
     if (e.status === 404) { delete f._createdChallenge; delete f._submittedFields; toast('原题目已删除，附件已保留；请更换题名后重新录入', 'err'); }
     else toast(e.message, 'err');
   }
-  finally { setFormBusy(f, false); if (f._retired) retireQuickForm(f); renderQAtts(f); btn.textContent = f._createdChallenge ? '重试上传' : '录入'; f.querySelector('[name=title]').focus(); fetchStateSoon(); }
+  finally {
+    setFormBusy(f, false); if (f._retired) retireQuickForm(f); renderQAtts(f);
+    btn.textContent = f._createdChallenge ? '重试保存' : '仅保存'; startButton.textContent = f._createdChallenge ? '重试开跑 →' : '创建并开跑 →';
+    if (workspace === 'new') f.querySelector('[name=title]').focus(); fetchStateSoon();
+  }
 }
 function buildCol(b) {
   const col = el('div', 'col'); col.dataset.bid = b.id;
   const h = el('div', 'col-h');
   h.tabIndex = 0; h.setAttribute('role', 'button'); h.setAttribute('aria-label', '展开或收起 ' + b.name);
   h.append(el('span', 'nm', esc(b.name)), el('span', 'ct', '0'));
-  const all = el('button', 'tbtn', '▶▶'); all.title = '派发本板块全部草稿（并发闸自动排队）';
+  const all = el('button', 'tbtn', '全部开跑'); all.title = '派发本板块全部草稿（并发闸自动排队）';
   all.setAttribute('aria-label', '派发本板块全部草稿');
   all.onclick = async e => {
     e.stopPropagation();
@@ -762,27 +889,28 @@ function buildCol(b) {
       catch (err) { errs.push(c.title + ': ' + err.message); }
     }
     toast(`已派发 ${ok}/${drafts.length} 题` + (errs.length ? '；失败：' + errs.join('；') : ''), errs.length ? '' : 'ok');
-    all.disabled = false; fetchStateSoon();
+    all.disabled = false; await fetchState(true); if (ok) setWorkspace('work');
   };
   h.append(all);
   h.append(el('span', 'car', '▼'));
-  if (localStorage.getItem('ops-fold-' + b.id) === '1') col.classList.add('closed');
+  if (localStorage.getItem((workspace === 'new' ? 'ops-entry-fold-' : 'ops-fold-') + b.id) === '1') col.classList.add('closed');
   h.setAttribute('aria-expanded', String(!col.classList.contains('closed')));
   h.onclick = () => {
     col.classList.toggle('closed');
     h.setAttribute('aria-expanded', String(!col.classList.contains('closed')));
-    localStorage.setItem('ops-fold-' + b.id, col.classList.contains('closed') ? '1' : '0');
+    localStorage.setItem((workspace === 'new' ? 'ops-entry-fold-' : 'ops-fold-') + b.id, col.classList.contains('closed') ? '1' : '0');
   };
   h.onkeydown = e => { if (e.target === h && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); h.click(); } };
   const body = el('div', 'col-b');
   const empty = el('div', 'col-empty', '暂无题目');
-  const add = el('button', 'addbtn', '+ 添加题目');
+  const add = el('button', 'addbtn', '+ 更多录入 / 批量导入');
   add.onclick = () => showNewForm(b.id);
   body.append(empty, add);
   col.append(h, body);
   return col;
 }
 function showNewForm(bid) {
+  setWorkspace('new');
   const col = $(`.col[data-bid="${bid}"]`);
   if (!col) return;
   if (col.querySelector('.newform')) { col.querySelector('.newform [name=title], .newform [name=bulk]')?.focus(); return; }
@@ -812,8 +940,7 @@ function syncSingleFields(form, board) {
 function renderSingleForm(f, bid, b) {
   f.innerHTML = `<div class="fld"><label>题名 * <span class="hint">回车录入 · 录完不清空可连录 · Esc 收起</span></label><input name="title" placeholder="如 ezsql"></div>
     <div class="fld"><label>解题项目</label><select name="executor">${projectOptions()}</select></div>
-    <div class="fld"><label>描述 <span class="hint">⚠ flag/关键信息务必直接贴文本——Agent 看不到截图内容</span></label><textarea name="desc" rows="2" placeholder="题目线索、提示…（截图仅作补充，会被 OCR 慢慢认）"></textarea></div>
-    <div class="fld"><label>题目 URL</label><input name="url" placeholder="http://"></div>
+    <div class="fld"><label>描述 <span class="hint">关键信息建议直接粘贴文本</span></label><textarea name="desc" rows="2" placeholder="题目线索、提示…"></textarea></div>
     <div class="single-fields" style="display:contents"></div>
     <div class="fbtns"><button class="linkish" name="bulk">批量粘贴导入</button><span style="flex:1"></span><button class="btn ghost" name="c">收起</button><button class="btn acc" name="ok">录入</button></div>`;
   syncSingleFields(f, b);
@@ -821,7 +948,7 @@ function renderSingleForm(f, bid, b) {
     const extra = Object.create(null);
     for (const input of f.querySelectorAll('input[name^="x_"]')) extra[input.name.slice(2)] = input.value;
     await api('POST', '/api/challenges', { boardId: bid, title: f.querySelector('[name=title]').value,
-      desc: f.querySelector('[name=desc]').value, url: f.querySelector('[name=url]').value, extra, executor: f.querySelector('[name=executor]').value });
+      desc: f.querySelector('[name=desc]').value, extra, executor: f.querySelector('[name=executor]').value });
   };
   f.querySelector('[name=c]').onclick = () => f.remove();
   f.querySelector('[name=bulk]').onclick = () => renderBulkForm(f, bid, b);
@@ -837,7 +964,7 @@ function renderSingleForm(f, bid, b) {
 }
 
 function renderBulkForm(f, bid, b) {
-  f.innerHTML = `<div class="fld"><label>批量导入 · 每行一题 <span class="hint">格式 <code>题名 | 描述 | URL</code>，后两列可省略；重名行跳过</span></label>
+  f.innerHTML = `<div class="fld"><label>批量导入 · 每行一题 <span class="hint">格式 <code>题名 | 描述 | 目标地址</code>，后两列可省略；重名行跳过</span></label>
     <textarea name="bulk" rows="7" class="mono" placeholder="ezsql | 登录框有注入 | http://1.2.3.4:8000/&#10;easy_rsa&#10;pwn1 | nc 待定"></textarea></div>
     <div class="fld"><label>这批题目的解题项目（录入后可逐题调整）</label><select name="executor">${projectOptions()}</select></div>
     <div class="hint" name="preview"></div>
@@ -855,7 +982,7 @@ function renderBulkForm(f, bid, b) {
     setFormBusy(f, true);
     try {
       for (const row of rows) {
-        try { await api('POST', '/api/challenges', { boardId: bid, title: row.title, desc: row.desc, url: row.url, extra: {}, executor: f.querySelector('[name=executor]').value }); ok++; }
+        try { await api('POST', '/api/challenges', { boardId: bid, title: row.title, desc: row.desc, extra: row.target ? { target: row.target } : {}, executor: f.querySelector('[name=executor]').value }); ok++; }
         catch (e) { remain.push(row.raw); reasons.add(e.message); }
       }
       toast(`已导入 ${ok} 题` + (remain.length ? `，${remain.length} 行失败已保留：${[...reasons].join('；')}` : ''), remain.length ? 'err' : 'ok');
@@ -869,7 +996,7 @@ function renderBulkForm(f, bid, b) {
 function parseBulk(text) {
   return String(text || '').split('\n').map(l => l.trim()).filter(Boolean).map(raw => {
     const parts = raw.split('|').map(s => s.trim());
-    return { raw, title: parts[0] || '', desc: parts[1] || '', url: parts[2] || '' };
+    return { raw, title: parts[0] || '', desc: parts[1] || '', target: parts[2] || '' };
   }).filter(r => r.title);
 }
 
@@ -912,15 +1039,18 @@ function buildCard(c) {
   const chip = el('span', 'chip', '<span class="dot"></span><span class="txt"></span>');
   const ttl = el('div', 'ttl'); const tinp = el('input'); tinp.placeholder = '题名'; tinp.setAttribute('aria-label', '题名');
   ttl.append(tinp);
-  const edit = el('button', 'iconbtn', '✎'); edit.title = '展开/收起详情';
+  const edit = el('button', 'iconbtn', '详情'); edit.title = '展开/收起详情';
   edit.setAttribute('aria-label', '展开或收起题目详情');
-  const del = el('button', 'iconbtn', '🗑'); del.title = '删除题目';
+  const del = el('button', 'iconbtn', '删除'); del.title = '删除题目';
   del.setAttribute('aria-label', '删除题目');
-  h.append(chip, ttl, edit, del);
+  const timer = el('span', 'solve-timer'); timer.setAttribute('aria-label', '累计解题时间');
+  h.append(chip, timer, ttl, edit, del);
   card.append(h);
 
   const flagbar = el('div', 'flagbar', ''); flagbar.style.display = 'none';
   card.append(flagbar);
+  const candidates = el('div', 'candidate-list'); card.append(candidates);
+  const actionStatus = el('div', 'action-status'); actionStatus.setAttribute('role', 'status'); card.append(actionStatus);
 
   const body = el('div', 'card-b');
   const project = el('div', 'fld');
@@ -929,11 +1059,10 @@ function buildCard(c) {
   detail.innerHTML = `
     <div class="fld"><label>所属板块</label><select name="board" aria-label="转移题目板块"></select></div>
     <div class="fld"><label>描述</label><textarea name="desc" rows="2"></textarea></div>
-    <div class="fld"><label>题目 URL</label><input name="url"></div>
     <div class="xflds"></div>
     <div class="fld"><label>附件 <span class="hint">图片关键信息请写入描述</span></label>
       <div class="dropzone">拖入文件 / ZIP 保存到本题目录 · Ctrl+V 粘贴截图</div><div class="attrow"></div></div>
-    <details class="adv"><summary>高级 · 模式 / 模型</summary>
+    <details class="adv" open><summary>本题模型与模式</summary>
       <div class="row3"><select name="mode" aria-label="Agent 模式"><option value="yolo">yolo 无人值守</option><option value="build">build 确认</option><option value="plan">plan 只读</option></select></div>
       <div class="row3"><select name="mp" aria-label="模型渠道"></select><input name="mm" aria-label="模型名称" list="mlist-${c.id}" placeholder="模型"><select name="mr" aria-label="推理等级"><option value="low">low</option><option value="high">high</option><option value="max">max</option></select></div>
       <datalist id="mlist-${c.id}"></datalist>
@@ -974,12 +1103,16 @@ function buildCard(c) {
     await saveField(c, { boardId: board.id, extra });
   };
   detail.querySelector('[name=desc]').onchange = e => saveField(c, { desc: e.target.value });
-  detail.querySelector('[name=url]').onchange = e => saveField(c, { url: e.target.value });
   detail.querySelector('[name=mode]').onchange = e => saveField(c, { mode: e.target.value });
   project.querySelector('[name=ex]').onchange = e => saveField(c, { executor: e.target.value });
   project.querySelector('[name=eng]').onchange = e => saveField(c, { engine: e.target.value });
   for (const [k, name] of [['mp', 'mp'], ['mm', 'mm'], ['mr', 'mr']]) {
-    detail.querySelector(`[name=${name}]`).onchange = () => saveModelOverride(c, detail);
+    detail.querySelector(`[name=${name}]`).onchange = () => {
+      const provider = MODELS.find(p => p.providerId === card.querySelector('[name=mp]').value);
+      const model = card.querySelector('[name=mm]');
+      if (name === 'mp' && provider && !provider.models.includes(model.value)) model.value = provider.models[0] || '';
+      saveModelOverride(c, card);
+    };
   }
   detail.querySelector('.dropzone').onclick = () => {
     const inp = el('input'); inp.type = 'file'; inp.multiple = true;
@@ -1001,6 +1134,7 @@ function buildCard(c) {
   feed.querySelector('input').onkeydown = e => { if (e.key === 'Enter') doFeed(c); };
 
   labelFields(card);
+  body.insertBefore(detail.querySelector('.adv'), detail);
   return card;
 }
 
@@ -1113,10 +1247,11 @@ async function doDispatch(c) {
     requireAttachmentsReady(c);
     const r = await api('POST', `/api/challenges/${c.id}/dispatch`, {});
     toast(r.queued ? '并发已满，已进入队列' : '已派发 → ' + c.title, 'ok');
+    setWorkspace('work', c.id);
   } catch (e) {
     if (e.precheck) {
       if (confirm(e.message + '\n\n仍要派发？')) {
-        try { requireAttachmentsReady(c); await api('POST', `/api/challenges/${c.id}/dispatch`, { force: true }); toast('已强派', 'ok'); }
+        try { requireAttachmentsReady(c); await api('POST', `/api/challenges/${c.id}/dispatch`, { force: true }); toast('已强派', 'ok'); setWorkspace('work', c.id); }
         catch (e2) { toast(e2.message, 'err'); }
       }
     } else toast(e.message, 'err');
@@ -1144,7 +1279,7 @@ async function doFeed(c) {
 }
 
 /* ---- 卡片状态刷新(仅就地更新,不重建 DOM) ---- */
-const CHIP_TXT = { draft: '草稿', queued: '排队中', running: '运行中', idle: '待续喂', solved: '已解出', failed: '已停止', interrupted: '已中断' };
+const CHIP_TXT = { draft: '草稿', queued: '排队中', running: '运行中', idle: '待续喂', review: '待确认', solved: '已解出', failed: '已停止', interrupted: '已中断' };
 function refreshCardShell(c) {
   const card = els.get(c.id); if (!card) return;
   const chip = card.querySelector('.chip');
@@ -1186,10 +1321,11 @@ function refreshCardShell(c) {
     fb.onkeydown = e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); fb.click(); } };
   } else fb.style.display = 'none';
 
-  const desc = detail.querySelector('[name=desc]'), url = detail.querySelector('[name=url]');
+  renderCandidates(c, card);
+  updateSolveTimer(c, card);
+  const desc = detail.querySelector('[name=desc]');
   if (document.activeElement !== desc) desc.value = editedValue(c, 'desc', c.desc || '');
-  if (document.activeElement !== url) url.value = editedValue(c, 'url', c.url || '');
-  if (document.activeElement !== detail.querySelector('[name=mode]')) detail.querySelector('[name=mode]').value = editedValue(c, 'mode', c.mode || 'yolo');
+  if (document.activeElement !== card.querySelector('[name=mode]')) card.querySelector('[name=mode]').value = editedValue(c, 'mode', c.mode || 'yolo');
   // 执行器/引擎选择(远程执行器配置变化时重建选项;回合/排队中禁用)
   const exSel = card.querySelector('[name=ex]'), engSel = card.querySelector('[name=eng]');
   const exCfgs = ST.config.executors || [];
@@ -1266,7 +1402,7 @@ function refreshCardShell(c) {
   }
   ar.querySelectorAll('.x').forEach(button => button.disabled = !!card._deletingAttachment);
   // 模型覆盖控件
-  fillModelControls(c, detail);
+  fillModelControls(c, card);
   // 变体下拉
   const vsel = card.querySelector('.vsel');
   const variants = (ST.variants || {})[c.boardId] || [];
@@ -1363,17 +1499,100 @@ function ensureStopBtn(card) {
   }
   return b;
 }
+function updateSolveTimer(c, card) {
+  const total = Math.floor(((Number(c.solveMs) || 0) + (c.solveStartedAt ? Math.max(0, Date.now() - c.solveStartedAt) : 0)) / 1000);
+  const hours = Math.floor(total / 3600), minutes = Math.floor(total / 60) % 60, seconds = total % 60;
+  const value = (hours ? hours + ':' : '') + String(minutes).padStart(2, '0') + ':' + String(seconds).padStart(2, '0');
+  card.querySelector('.solve-timer').textContent = '⏱ ' + value;
+}
+setInterval(() => {
+  if (document.hidden) return;
+  for (const c of ST?.challenges || []) { const card = els.get(c.id); if (card && c.solveStartedAt) updateSolveTimer(c, card); }
+}, 1000);
+
+async function submitVerdict(c, item, correct, card) {
+  if (card._verdictSaving) return;
+  card._verdictSaving = true;
+  card.querySelectorAll('.candidate-list button,.action-status button').forEach(button => button.disabled = true);
+  const sessionId = c.sessionId, verdictRevision = c.verdictRevision, requestRevision = liveRevision;
+  try {
+    const result = await api('POST', `/api/challenges/${c.id}/verdict`, { value: item.value, correct, sessionId });
+    if (challengesById.get(c.id) !== c) return;
+    if (c.sessionId !== sessionId || c.verdictRevision !== verdictRevision || (liveRevisions.get(c.id) || 0) > requestRevision) {
+      await fetchState(true); return;
+    }
+    Object.assign(c, result.challenge);
+    liveRevisions.set(c.id, ++liveRevision);
+    toast(correct ? ST.config.autoWriteup === false ? '已确认正确' : '已确认正确，等待当前回合结束后生成 WP' : '已标记错误，将在原会话继续解题', 'ok');
+    await fetchState(true);
+  } catch (error) { toast(error.message, 'err'); }
+  finally { card._verdictSaving = false; card.querySelector('.candidate-list').dataset.signature = ''; refreshCardShell(c); }
+}
+function renderCandidates(c, card) {
+  const container = card.querySelector('.candidate-list');
+  const candidates = (c.candidates || []).filter(item => item.sessionId === c.sessionId);
+  const signature = JSON.stringify([c.sessionId, candidates, c.pendingAction]);
+  if (container.dataset.signature === signature) return;
+  container.dataset.signature = signature; container.replaceChildren();
+  candidates.map((item, index) => ({ item, index })).sort((a, b) => (b.item.confidence ?? -1) - (a.item.confidence ?? -1) || a.index - b.index).forEach(({ item }) => {
+    const row = el('div', 'candidate-row ' + item.verdict);
+    const value = el('span', 'candidate-value', esc(item.value));
+    const confidence = el('span', 'candidate-confidence', item.confidence == null ? '未评级' : Math.round(item.confidence * 100) + '%');
+    const correct = el('button', 'btn ' + (item.verdict === 'pending' ? 'acc' : 'ghost'), item.verdict === 'correct' ? '✓ 已确认' : '确认正确');
+    const incorrect = el('button', 'btn red', item.verdict === 'incorrect' ? '✕ 已排除' : '标记错误');
+    correct.disabled = card._verdictSaving || item.verdict === 'correct'; incorrect.disabled = card._verdictSaving || item.verdict === 'incorrect';
+    correct.onclick = () => submitVerdict(c, item, true, card); incorrect.onclick = () => submitVerdict(c, item, false, card);
+    row.append(value, confidence, correct, incorrect); container.append(row);
+  });
+  const action = card.querySelector('.action-status'), pending = c.pendingAction;
+  action.replaceChildren();
+  if (pending && pending.sessionId === c.sessionId) {
+    const activity = pending.kind === 'writeup' ? '生成 WP' : '继续解题';
+    const state = { pending: '等待当前回合结束', sending: '正在发送', sent: '已发送', failed: '发送失败', uncertain: '送达状态待核对' }[pending.status] || pending.status;
+    action.append(document.createTextNode(`${activity}：${state}${pending.error ? ' · ' + pending.error : ''}`));
+    if (['failed', 'uncertain'].includes(pending.status)) {
+      if (pending.status === 'uncertain') {
+        const check = el('button', 'btn ghost', '核对送达'); check.disabled = !!card._verdictSaving;
+        check.onclick = () => submitFollowupAction(c, 'reconcile', card); action.append(check);
+      }
+      const retry = el('button', 'btn ghost', pending.status === 'uncertain' ? '确认未送达并重试' : '重试发送');
+      retry.disabled = !!card._verdictSaving;
+      retry.onclick = () => submitFollowupAction(c, 'retry', card); action.append(retry);
+    }
+  }
+}
+
+async function submitFollowupAction(c, action, card) {
+  if (card._verdictSaving) return;
+  if (action === 'retry' && c.pendingAction?.status === 'uncertain'
+    && !confirm('请先查看原会话，确认没有收到这条指令。确认后将核对送达记录，未找到时重试发送。')) return;
+  card._verdictSaving = true;
+  card.querySelectorAll('.candidate-list button,.action-status button').forEach(button => button.disabled = true);
+  const sessionId = c.sessionId, verdictRevision = c.verdictRevision, requestRevision = liveRevision;
+  try {
+    const result = await api('POST', `/api/challenges/${c.id}/action`, { sessionId, revision: verdictRevision, action });
+    if (challengesById.get(c.id) !== c) return;
+    if (c.sessionId !== sessionId || c.verdictRevision !== verdictRevision || (liveRevisions.get(c.id) || 0) > requestRevision) {
+      await fetchState(true); return;
+    }
+    Object.assign(c, result.challenge); liveRevisions.set(c.id, ++liveRevision);
+    toast(action === 'reconcile' ? result.delivered ? '已核对：指令已送达' : '未找到送达记录，请查看原会话确认' : '已处理重试请求');
+    await fetchState(true);
+  } catch (error) { toast(error.message, 'err'); }
+  finally { card._verdictSaving = false; card.querySelector('.candidate-list').dataset.signature = ''; refreshCardShell(c); }
+}
+
 function fillModelControls(c, detail) {
   const mp = detail.querySelector('[name=mp]'), mm = detail.querySelector('[name=mm]'), mr = detail.querySelector('[name=mr]');
   const model = editedValue(c, 'model', c.model);
-  const modelSignature = JSON.stringify([MODELS.map(p => p.providerId), model?.providerId]);
+  const modelSignature = JSON.stringify([MODELS.map(p => [p.providerId, p.providerName]), model?.providerId]);
   if (mp.dataset.built !== modelSignature) {
     const selected = mp.value;
     mp.dataset.built = modelSignature;
     const providers = new Set(MODELS.map(p => p.providerId));
     if (model?.providerId) providers.add(model.providerId);
     const opts = ['<option value="">(跟随默认模型)</option>'].concat(
-      [...providers].map(provider => `<option value="${esc(provider)}">${esc(provider)}</option>`));
+      [...providers].map(provider => `<option value="${esc(provider)}">${esc(MODELS.find(p => p.providerId === provider)?.providerName || provider)}</option>`));
     mp.innerHTML = opts.join('');
     mp.value = selected;
     mm.setAttribute('list', 'mlist-' + c.id);
@@ -1385,8 +1604,8 @@ function fillModelControls(c, detail) {
   }
   const prov = MODELS.find(p => p.providerId === mp.value);
   const dl = detail.querySelector('datalist');
-  if (dl && prov) dl.innerHTML = prov.models.map(m => `<option value="${esc(m)}">`).join('');
-  mm.placeholder = prov && prov.models.length ? prov.models[0] : '模型名';
+  if (dl) dl.innerHTML = prov ? prov.models.map(m => `<option value="${esc(m)}" label="${esc(prov.modelNames?.[m] || m)}">`).join('') : '';
+  mm.placeholder = prov?.models.length ? prov.models[0] : ST.config.defaultModel?.modelId || '模型名';
 }
 
 /* ---- 终端 ---- */
@@ -1608,7 +1827,7 @@ document.querySelectorAll('.d-tabs button').forEach((button, index) => button.on
   event.preventDefault(); tabs[next].focus(); tabs[next].click();
 });
 let drawerReturnFocus = null, drawerVersion = 0;
-const drawerBackground = () => document.querySelectorAll('#top,#task-tools,#boards,#health');
+const drawerBackground = () => document.querySelectorAll('#top,#workspace-nav,#task-tools,#boards,#health');
 function closeDrawer() {
   drawerVersion++;
   $('#drawer').classList.remove('open'); $('#drawer-backdrop').hidden = true;
@@ -1832,7 +2051,7 @@ async function renderDispTab(body) {
     <div class="row3"><input name="dm" aria-label="默认模型名称" list="dl-dm" placeholder="模型ID"><select name="dr" aria-label="默认推理等级"><option>low</option><option>high</option><option>max</option></select></div>
     <datalist id="dl-dm"></datalist>`;
   const dp = s.querySelector('[name=dp]'), dm = s.querySelector('[name=dm]'), dr = s.querySelector('[name=dr]');
-  dp.innerHTML = MODELS.map(p => `<option value="${esc(p.providerId)}">${esc(p.providerId)} (${p.models.length})</option>`).join('');
+  dp.innerHTML = MODELS.map(p => `<option value="${esc(p.providerId)}">${esc(p.providerName || p.providerId)} (${p.models.length})</option>`).join('');
   if (!MODELS.some(p => p.providerId === cfg.defaultModel.providerId)) dp.add(new Option(cfg.defaultModel.providerId, cfg.defaultModel.providerId));
   dp.value = cfg.defaultModel.providerId;
   dm.value = cfg.defaultModel.modelId; dr.value = cfg.defaultModel.reasoningLevel || 'high';
@@ -1846,10 +2065,8 @@ async function renderDispTab(body) {
   s2.innerHTML = `<div class="sec-t">并发与默认模式</div>
     <div class="row3"><div class="fld" style="flex:1"><label>最大并行 Agent 数</label><input name="mc" type="number" min="1" max="16" value="${cfg.maxConcurrent}"></div>
     <div class="fld" style="flex:1"><label>新卡片默认模式</label><select name="md"><option value="yolo">yolo</option><option value="build">build</option><option value="plan">plan</option></select></div></div>
-    <label class="checkrow"><input name="aw" type="checkbox">验旗回合结束后自动写 WP</label>
-    <div class="hint">收尾使用同一会话，不重新扫描；关闭后可随时续喂要求生成。</div>`;
+    <div class="hint">只有你将 flag 标记为“正确”后，才在同一会话生成 WP；标记“错误”会继续解题。</div>`;
   s2.querySelector('[name=md]').value = cfg.defaultMode || 'yolo';
-  s2.querySelector('[name=aw]').checked = cfg.autoWriteup !== false;
 
   /* --- zcode 远程项目；暂停的旧引擎配置原样保留 --- */
   const s3 = el('div', 'sec');
@@ -1928,7 +2145,6 @@ async function renderDispTab(body) {
         defaultModel: { providerId: dp.value, modelId: dm.value.trim(), reasoningLevel: dr.value },
         maxConcurrent: Number(s2.querySelector('[name=mc]').value),
         defaultMode: s2.querySelector('[name=md]').value,
-        autoWriteup: s2.querySelector('[name=aw]').checked,
         executors: collectExecutors(),
       });
       toast('已保存（执行器变更需重启 console.js 生效）', 'ok'); fetchStateSoon();
@@ -1969,7 +2185,8 @@ function renderSysTab(body) {
 
   const s2 = el('div', 'sec');
   s2.innerHTML = `<div class="sec-t">检测与运行</div>
-    <div class="fld"><label>Flag 正则（疑似命中高亮）</label><input class="mono" name="fr" value="${esc(cfg.flagRegex)}"></div>
+    <div class="fld"><label>Flag 格式（每行一种）</label><textarea class="mono" name="formats" rows="4" placeholder="flag{...}&#10;DASCTF{...}&#10;zzuctf{...}">${esc((cfg.flagFormats || []).join('\n'))}</textarea><div class="hint">支持多种比赛格式；{...} 表示内容。也可填写完整正则表达式。匹配后仍需你确认正误。</div></div>
+    <details class="adv"><summary>兼容原有匹配规则</summary><div class="fld"><label>原有 Flag 正则</label><input class="mono" name="fr" value="${esc(cfg.flagRegex)}"></div></details>
     <div class="fld"><label>环形缓冲 KB（每会话内存上限）</label><input name="rb" type="number" min="16" max="4096" value="${cfg.ringBufferKB}"></div>
     <div class="fld"><label>zcode CLI 路径（重启生效）</label><input class="mono" name="zc" value="${esc(cfg.zcodeCli)}"></div>
     <div class="fld"><label>本机项目根目录（用于新题；已有题保留原目录）</label><input class="mono" name="ws" value="${esc(cfg.workspace)}"></div>
@@ -1978,6 +2195,7 @@ function renderSysTab(body) {
   save.onclick = () => runAction(save, async () => {
     try {
       await api('PUT', '/api/config', { flagRegex: s2.querySelector('[name=fr]').value,
+        flagFormats: s2.querySelector('[name=formats]').value.split(/\r?\n/).map(value => value.trim()).filter(Boolean),
         ringBufferKB: Number(s2.querySelector('[name=rb]').value),
         zcodeCli: s2.querySelector('[name=zc]').value, workspace: s2.querySelector('[name=ws]').value,
         port: Number(s2.querySelector('[name=pt]').value) });

@@ -13,7 +13,7 @@ const path = require('path');
 
 const ROOT = path.resolve(__dirname, '..');
 const HOST = '127.0.0.1';
-const PORT = 7891; // 必须与 ui-check.js 中 page.goto 的地址一致
+const PORT = 0;
 const KNOWN_PLAYWRIGHT = 'C:/Users/lenovo/Tools/playwright-mcp/node_modules/playwright';
 
 function resolvePlaywright() {
@@ -59,24 +59,30 @@ async function run() {
   const pageErrors = [];
   page.on('pageerror', error => pageErrors.push(error.message));
 
-  const source = fs.readFileSync(path.join(__dirname, 'ui-check.js'), 'utf8');
+  const source = fs.readFileSync(path.join(__dirname, 'ui-check.js'), 'utf8').replaceAll('127.0.0.1:7891', `127.0.0.1:${server.address().port}`);
   const runChecks = new Function('return (' + source + ')')();
 
   let result = null, thrown = null;
   try {
-    result = await runChecks(page);
-    const audit = await require('./ui-audit-check.cjs')(page);
-    result.checks += audit.checks; result.failures.push(...audit.failures);
-    const projects = await require('./ui-project-check.cjs')(page);
-    result.checks += projects.checks; result.failures.push(...projects.failures);
-    const maintenance = await require('./ui-maintenance-check.cjs')(page);
-    result.checks += maintenance.checks; result.failures.push(...maintenance.failures);
+    if (process.argv.includes('--workspace-only')) {
+      result = await require('./ui-workspace-check.cjs')(page);
+    } else {
+      result = await runChecks(page);
+      const audit = await require('./ui-audit-check.cjs')(page);
+      result.checks += audit.checks; result.failures.push(...audit.failures);
+      const projects = await require('./ui-project-check.cjs')(page);
+      result.checks += projects.checks; result.failures.push(...projects.failures);
+      const maintenance = await require('./ui-maintenance-check.cjs')(page);
+      result.checks += maintenance.checks; result.failures.push(...maintenance.failures);
+      const workspace = await require('./ui-workspace-check.cjs')(page);
+      result.checks += workspace.checks; result.failures.push(...workspace.failures);
+    }
   }
   catch (error) { thrown = error; }
   await browser.close();
   server.close();
 
-  const failures = thrown ? [thrown.message] : (result && result.failures) || [];
+  const failures = thrown ? [thrown.stack || thrown.message] : (result && result.failures) || [];
   if (result && typeof result.checks === 'number') console.log(`断言数: ${result.checks}`);
   console.log(failures.length ? '断言失败:\n' + failures.join('\n') : '断言失败: 无');
   console.log(pageErrors.length ? '未捕获页面异常:\n' + pageErrors.join('\n') : '未捕获页面异常: 无');

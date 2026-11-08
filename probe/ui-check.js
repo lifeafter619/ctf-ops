@@ -63,11 +63,12 @@ async (page) => {
   await page.locator('#toasts .toast').first().waitFor();
   check(await page.locator('#health').isVisible(), 'initial state failure must leave a persistent, actionable recovery message');
   await page.evaluate(() => document.querySelector('#health-retry').click());
+  await page.locator('#workspace-work').click();
   const paintedBeforeModels = await page.locator('.card').first().waitFor({ state: 'visible', timeout: 1000 }).then(() => true, () => false);
   check(paintedBeforeModels, 'initial task rendering must not wait for model discovery');
   if (paintedBeforeModels) {
     const preserved = await page.evaluate(async () => {
-      const c = ST.challenges[0], detail = els.get(c.id).querySelector('.detail');
+      const c = ST.challenges[0], detail = els.get(c.id);
       detail.querySelector('[name=mr]').value = 'low';
       saveModelOverride(c, detail);
       await new Promise(resolve => setTimeout(resolve, 50));
@@ -569,6 +570,7 @@ async (page) => {
   });
   check(refreshedToken, 'attachment links must refresh after token rotation even when the attachment list is unchanged');
   await detailToggle.click();
+  await page.locator('#workspace-new').click();
   const quickUploads = await page.evaluate(async () => {
     const original = window.fetch, form = document.querySelector('.qcard'), board = ST.boards.find(b => b.id === 'web');
     const json = (value, status = 200) => new Response(JSON.stringify(value), { status, headers: { 'Content-Type': 'application/json' } });
@@ -636,11 +638,12 @@ async (page) => {
     } finally { window.fetch = original; form.remove(); }
   });
   check(bulkEntryFrozen, 'bulk import must freeze text and navigation while submitting, then preserve failed rows and restore focus');
+  await page.locator('#workspace-work').click();
   const draftEdits = await page.evaluate(async () => {
     await fetchState();
     const original = window.fetch, c = ST.challenges[1], card = els.get(c.id), input = card.querySelector('[name=desc]');
     const json = (value, status = 200) => new Response(JSON.stringify(value), { status, headers: { 'Content-Type': 'application/json' } });
-    const snapshot = JSON.parse(JSON.stringify(ST)); snapshot.challenges.find(task => task.id === c.id).url = 'http://updated-server/';
+    const snapshot = JSON.parse(JSON.stringify(ST)); snapshot.challenges.find(task => task.id === c.id).title = 'Updated server title';
     let release;
     window.fetch = (url, options) => url === '/api/state' ? Promise.resolve(json(snapshot))
       : url === '/api/challenges/' + c.id && options.method === 'PUT' ? new Promise(resolve => release = resolve) : original(url, options);
@@ -649,7 +652,7 @@ async (page) => {
       const save = saveField(c, { desc: input.value });
       await fetchState();
       const pendingPreserved = input.value === 'unsaved description';
-      const unrelatedUpdated = card.querySelector('[name=url]').value === 'http://updated-server/';
+      const unrelatedUpdated = card.querySelector('.ttl input').value === 'Updated server title';
       release(json({ error: 'fixture save failed' }, 503)); await save; await fetchState();
       const failurePreserved = input.value === 'unsaved description';
       window.fetch = original; await saveField(c, { desc: 'recovered description' });

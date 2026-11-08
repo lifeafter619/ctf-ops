@@ -35,7 +35,7 @@ module.exports = async page => {
     await current.goto('http://maintenance.fixture/');
     await current.waitForFunction(() => !!ST);
 
-    for (const name of ['title', 'desc', 'url', 'qf_target']) {
+    for (const name of ['title', 'desc', 'qf_target']) {
       state.boards[0].slots = 2;
       await current.evaluate(() => fetchState(true));
       await current.locator('.qcard').last().locator(`[name=${name}]`).fill('unsaved ' + name);

@@ -54,7 +54,7 @@ function harness(t, options = {}) {
     setTimeout: (fn, ms) => { const timer = setTimeout(fn, ms); timers.add(timer); return timer; },
     clearTimeout, setInterval: (fn, ms) => { intervals.set(ms, fn); return 0; }, clearInterval,
   });
-  const app = vm.runInContext(source.slice(0, boundary) + '\n({store, zc, ZcClient, RingBuf, sessions, queue, indexer, server, INDEX_REQUIRED_COLS, T_GLOBAL, DEFAULT_TEMPLATES, renderPrompt, precheckModel, makeFlagWindow, newChallenge, mirrorMeta, dispatchChallenge, stopChallenge, feedChallenge, turnStarted, turnCompleted, appendDelta, flushAllLogs, reconcile, correctStaleRunning, sseClients, sseSend, autoWriteup, killOrphanAppServer, sidIndex, challengeBySession, RemoteCliExecutor, remoteExecutors, executorIdOf, startupRemoteExecutors})', context);
+  const app = vm.runInContext(source.slice(0, boundary) + '\n({store, zc, ZcClient, RingBuf, sessions, queue, indexer, server, INDEX_REQUIRED_COLS, T_GLOBAL, SEARCH_POLICY, DEFAULT_TEMPLATES, renderPrompt, precheckModel, makeFlagWindow, newChallenge, mirrorMeta, dispatchChallenge, stopChallenge, feedChallenge, turnStarted, turnCompleted, appendDelta, flushAllLogs, reconcile, correctStaleRunning, sseClients, sseSend, autoWriteup, nativeWorkspace, pauseNativeSessions, killOrphanAppServer, sidIndex, challengeBySession, RemoteCliExecutor, remoteExecutors, executorIdOf, startupRemoteExecutors})', context);
   app.store.load();
   app.indexer.ok = false;
   app.zc.down = false;
@@ -99,6 +99,297 @@ function deferred() {
   const promise = new Promise(r => { resolve = r; });
   return { promise, resolve };
 }
+
+// Scheduler/error fixtures below start from an operator-accepted result. The
+// operator tests above exercise the real verdict endpoint and unconfirmed state.
+function acceptLatest(app, c) {
+  const candidate = c.candidates?.find(item => item.sessionId === c.sessionId && item.verdict === 'pending');
+  if (!candidate) return;
+  candidate.verdict = 'correct'; c.flag = candidate.value; c.status = 'solved';
+  c.verdictRevision = (c.verdictRevision || 0) + 1;
+  c.pendingAction = app.store.config.autoWriteup === false ? null : {
+    kind: 'writeup', sessionId: c.sessionId, revision: c.verdictRevision, value: c.flag, status: 'pending',
+  };
+  c.timeline.push({ t: Date.now(), event: 'flag-correct', note: c.flag });
+}
+function appendAccepted(app, c, text) { app.appendDelta(c, text); acceptLatest(app, c); }
+
+const verdict = (app, c, correct = true, value = c.candidates?.find(x => x.sessionId === c.sessionId && x.verdict === 'pending')?.value) =>
+  api(app, 'POST', `/api/challenges/${c.id}/verdict`, { value, correct, sessionId: c.sessionId });
+
+test('operator candidates require a verdict and never schedule writeup from model claims', async t => {
+  const app = harness(t), c = app.add('operator-review');
+  await app.dispatchChallenge(c, true);
+  app.appendDelta(c, 'FLAG: result{untrusted}\n');
+  assert.equal(c.flag, null);
+  assert.equal(c.status, 'review');
+  assert.equal(c.candidates[0].verdict, 'pending');
+  app.turnCompleted(c); await tick();
+  assert.equal(c.status, 'review');
+  assert.equal(c.wpFed, false);
+});
+
+test('operator formats and ranked JSON candidates survive split chunks and final lines', async t => {
+  const app = harness(t), c = app.add('operator-formats');
+  assert.equal((await api(app, 'PUT', '/api/config', { flagFormats: ['CTF{...}', 'ticket-[0-9]{4}'] })).status, 200);
+  await app.dispatchChallenge(c, true);
+  app.appendDelta(c, 'CTF{custom}\nticket-1234\nCANDIDATE: {"value":"result{ranked}","confidence":');
+  app.appendDelta(c, '0.9}'); app.turnCompleted(c);
+  assert.deepEqual(JSON.parse(JSON.stringify(c.candidates.map(x => [x.value, x.confidence]))), [['result{ranked}', 0.9], ['CTF{custom}', null], ['ticket-1234', null]]);
+  assert.equal(c.flag, null);
+  assert.equal((await api(app, 'GET', '/api/state')).body.config.flagFormats.length, 2);
+  assert.equal((await api(app, 'PUT', '/api/config', { flagFormats: ['['] })).status, 400);
+  assert.equal((await api(app, 'PUT', '/api/config', { flagFormats: 'CTF{...}' })).status, 400);
+});
+
+test('operator correct verdict defers one writeup and returns updated state', async t => {
+  const app = harness(t), c = app.add('operator-correct'), sent = [], original = app.zc.req;
+  await app.dispatchChallenge(c, true);
+  app.zc.req = async (method, params) => { if (method === 'session/send') sent.push(params); return original(method, params); };
+  app.appendDelta(c, 'FLAG: result{accepted}\n');
+  const response = await verdict(app, c);
+  assert.equal(response.status, 200); assert.equal(response.body.challenge.flag, 'result{accepted}');
+  assert.equal(c.status, 'solved'); assert.equal(sent.length, 0);
+  assert.equal((await verdict(app, c, true, 'result{accepted}')).status, 200);
+  app.turnCompleted(c); await tick();
+  assert.equal(sent.length, 1); assert.equal(sent[0].sessionId, c.sessionId);
+  assert.match(sent[0].content, /writeup\.md/);
+  assert.equal(c.pendingAction.status, 'sent'); assert.equal(c.solveStartedAt, null);
+  app.turnStarted(c); app.turnCompleted(c); await tick();
+  assert.equal(sent.length, 1); assert.equal(c.status, 'solved');
+});
+
+test('operator reversed verdict cancels pending writeup and resumes only after the current turn', async t => {
+  const app = harness(t), c = app.add('operator-reversed'), sent = [], original = app.zc.req;
+  await app.dispatchChallenge(c, true);
+  app.zc.req = async (method, params) => { if (method === 'session/send') sent.push(params); return original(method, params); };
+  app.appendDelta(c, 'FLAG: result{rejected}\n');
+  await verdict(app, c); await verdict(app, c, false, 'result{rejected}');
+  assert.equal(c.flag, null); assert.equal(sent.length, 0);
+  assert.equal(c.pendingAction.kind, 'correction');
+  app.turnCompleted(c); await tick();
+  assert.equal(sent.length, 1); assert.equal(sent[0].sessionId, c.sessionId);
+  assert.match(sent[0].content, /result\{rejected\}/); assert.doesNotMatch(sent[0].content, /writeup\.md/);
+  app.appendDelta(c, 'FLAG: result{rejected}\n');
+  assert.equal(c.candidates.length, 1); assert.equal(c.candidates[0].verdict, 'incorrect');
+  assert.equal(c.status, 'running');
+});
+
+test('operator verdict rejects stale sessions, unknown candidates and invalid booleans', async t => {
+  const app = harness(t), c = app.add('operator-validation');
+  await app.dispatchChallenge(c, true); app.appendDelta(c, 'FLAG: result{guarded}\n');
+  const url = `/api/challenges/${c.id}/verdict`;
+  assert.equal((await api(app, 'POST', url, { value: 'result{guarded}', correct: true, sessionId: 'sess_old' })).status, 409);
+  assert.equal((await api(app, 'POST', url, { value: 'result{absent}', correct: true, sessionId: c.sessionId })).status, 404);
+  assert.equal((await api(app, 'POST', url, { value: 'result{guarded}', correct: 'false', sessionId: c.sessionId })).status, 400);
+  assert.equal(c.flag, null);
+});
+
+test('operator solve timer counts turn activity but excludes review and writeup', async t => {
+  const app = harness(t), c = app.add('operator-clock');
+  await app.dispatchChallenge(c, true);
+  assert.equal(c.solveStartedAt, null);
+  app.turnStarted(c); assert.ok(c.solveStartedAt > 0);
+  c.solveStartedAt = Date.now() - 1000;
+  app.appendDelta(c, 'FLAG: result{clock}\n');
+  assert.ok(c.solveMs >= 1000 && c.solveMs < 2000); assert.equal(c.solveStartedAt, null);
+  const elapsed = c.solveMs;
+  await verdict(app, c); app.turnCompleted(c); await tick();
+  app.turnStarted(c); app.appendDelta(c, 'writing documentation\n'); app.turnCompleted(c);
+  assert.equal(c.solveMs, elapsed); assert.equal(c.solveStartedAt, null);
+});
+
+test('operator restart migrates legacy claims and makes in-flight delivery uncertain', async t => {
+  const app = harness(t), legacy = app.add('operator-legacy'), active = app.add('operator-restart');
+  Object.assign(legacy, { sessionId: 'sess_legacy', flag: 'result{legacy}', status: 'solved', wpFed: true });
+  delete legacy.candidates;
+  Object.assign(active, { sessionId: 'sess_action', status: 'running', solveMs: 5000, solveStartedAt: Date.now() - 100000,
+    pendingAction: { kind: 'writeup', sessionId: 'sess_action', value: 'result{saved}', revision: 1, status: 'sending' } });
+  app.store._save('challenges.json', app.store.challenges); app.store.load();
+  const restored = app.store.challenges;
+  assert.equal(restored[0].flag, null); assert.equal(restored[0].status, 'review');
+  assert.equal(restored[0].candidates[0].verdict, 'pending'); assert.equal(restored[0].pendingAction, null);
+  assert.equal(restored[1].solveMs, 5000); assert.equal(restored[1].solveStartedAt, null);
+  assert.equal(restored[1].pendingAction.status, 'uncertain');
+});
+
+test('operator ambiguous send is surfaced and never blindly retried', async t => {
+  const app = harness(t), c = app.add('operator-uncertain'), original = app.zc.req;
+  await app.dispatchChallenge(c, true); let sends = 0;
+  app.zc.req = async (method, params) => {
+    if (method === 'session/send') { sends++; throw { code: 'TIMEOUT', message: 'fixture ambiguous receipt' }; }
+    return original(method, params);
+  };
+  app.appendDelta(c, 'FLAG: result{uncertain}\n'); await verdict(app, c); app.turnCompleted(c); await tick();
+  assert.equal(c.pendingAction.status, 'uncertain'); assert.equal(c.flag, 'result{uncertain}');
+  await verdict(app, c, true, 'result{uncertain}'); app.autoWriteup(c); await tick();
+  assert.equal(sends, 1);
+});
+
+test('operator disabled automatic writeup is honored by the actual verdict endpoint', async t => {
+  const app = harness(t), c = app.add('operator-disabled');
+  app.store.config.autoWriteup = false;
+  await app.dispatchChallenge(c, true); app.appendDelta(c, 'FLAG: result{disabled}\n');
+  let sends = 0; const original = app.zc.req;
+  app.zc.req = async (method, params) => { if (method === 'session/send') sends++; return original(method, params); };
+  await verdict(app, c); app.turnCompleted(c); await tick();
+  assert.equal(c.status, 'solved'); assert.equal(sends, 0); assert.equal(c.pendingAction, null);
+});
+
+test('native remote stop uses the native runtime and disconnect pauses active solve time', async t => {
+  const app = harness(t), c = app.add('native-stop');
+  await app.dispatchChallenge(c, true); app.turnStarted(c);
+  c.executor = 'srv1'; c.remoteSession = { id: c.sessionId, native: true }; app.zc.desktop = {};
+  let stops = 0, kills = 0; const original = app.zc.req;
+  app.remoteExecutors.set('srv1', { runs: new Map(), killRun() { kills++; } });
+  app.zc.req = async (method, params) => { if (method === 'session/stop') stops++; return original(method, params); };
+  c.solveStartedAt = Date.now() - 1000;
+  app.pauseNativeSessions();
+  assert.equal(c.solveStartedAt, null); assert.ok(c.solveMs >= 1000);
+  await assert.rejects(app.stopChallenge(c), /连接已断开/);
+  delete app.sessions.get(c.sessionId).connectionLost;
+  await app.stopChallenge(c);
+  assert.equal(stops, 1); assert.equal(kills, 0); assert.equal(app.sessions.get(c.sessionId).turnOpen, false);
+});
+
+test('native recovery tracks remote, review and writeup turns without reviving finished timers', async t => {
+  const app = harness(t), remote = app.add('native-remote'), review = app.add('native-review'), writeup = app.add('native-writeup');
+  Object.assign(remote, { executor: 'srv1', remoteSession: { id: 'sess_remote', native: true }, sessionId: 'sess_remote', status: 'running' });
+  Object.assign(review, { sessionId: 'sess_review', status: 'review', candidates: [{ value: 'result{review}', verdict: 'pending', sessionId: 'sess_review' }] });
+  Object.assign(writeup, { sessionId: 'sess_writeup', status: 'solved', flag: 'result{writeup}', pendingAction: { kind: 'writeup', status: 'sent', sessionId: 'sess_writeup' } });
+  app.zc.desktop = {}; const subscriptions = [];
+  app.zc.subscribe = async sid => subscriptions.push(sid);
+  app.zc.req = async (method, params) => ({ result: { session: { status: params.sessionId === remote.sessionId ? 'idle' : 'running' }, runtime: { activeTurnId: params.sessionId === remote.sessionId ? null : 'turn_fixture' } } });
+  await app.reconcile();
+  assert.deepEqual(subscriptions.sort(), ['sess_remote', 'sess_review', 'sess_writeup']);
+  assert.equal(remote.status, 'idle'); assert.equal(remote.solveStartedAt, null);
+  assert.equal(app.sessions.get(review.sessionId).turnOpen, true);
+  assert.equal(app.sessions.get(writeup.sessionId).turnPurpose, 'writeup');
+  assert.equal(writeup.solveStartedAt, null);
+});
+
+test('native recovery preserves queued work and a newer turn that races the status read', async t => {
+  const app = harness(t), c = app.add('native-race'), queued = app.add('native-queued');
+  await app.dispatchChallenge(c, true); app.turnCompleted(c);
+  queued.status = 'queued'; app.store.config.maxConcurrent = 1; app.zc.desktop = {};
+  app.zc.subscribe = async () => {};
+  app.zc.req = async method => {
+    if (method === 'session/read') { app.turnStarted(c); return { result: { session: { status: 'idle' } } }; }
+    return { result: {} };
+  };
+  await app.reconcile();
+  assert.equal(app.sessions.get(c.sessionId).turnOpen, true); assert.equal(c.status, 'running');
+  assert.equal(queued.status, 'queued'); assert.ok(app.queue.includes(queued.id));
+});
+
+test('native creation and dispatch stay responsive while desktop title synchronization is pending', async t => {
+  const app = harness(t), titleGate = deferred(), original = app.zc.req;
+  app.zc.desktop = {};
+  let renames = 0;
+  app.indexer._backupIfNeeded = () => assert.fail('Native dispatch must not run synchronous SQLite backups');
+  app.zc.req = async (method, params) => {
+    if (method === 'session/rename') { renames++; return titleGate.promise; }
+    return original(method, params);
+  };
+  const started = performance.now();
+  let timeout;
+  try {
+    await Promise.race([
+      (async () => {
+        const created = await api(app, 'POST', '/api/challenges', { boardId: 'web', title: 'native-latency' });
+        assert.equal(created.status, 200);
+        const c = app.store.challenges.find(item => item.title === 'native-latency');
+        assert.equal((await api(app, 'POST', `/api/challenges/${c.id}/dispatch`, {})).status, 200);
+        assert.equal((await api(app, 'GET', '/api/state')).status, 200);
+      })(),
+      new Promise((_, reject) => { timeout = setTimeout(() => reject(new Error('Creation or dispatch waited for desktop title synchronization')), 1500); }),
+    ]);
+    assert.ok(renames > 0);
+    t.diagnostic(`create + dispatch + state with pending title: ${Math.round(performance.now() - started)} ms`);
+  } finally { clearTimeout(timeout); titleGate.resolve({ result: {} }); }
+});
+
+test('native workspace identity matches SSH host, user, port and root without modifying the registry', t => {
+  const app = harness(t), c = app.add('native-identity');
+  c.executor = 'srv1';
+  app.store.config.executors = [{ id: 'srv1', type: 'ssh', host: 'example.test', user: 'ctf', port: 2222, remoteRoot: '/srv/ctf', engines: ['zcode'] }];
+  const file = path.join(app.root, '.zcode/v2/tasks-index.sqlite'); fs.mkdirSync(path.dirname(file), { recursive: true });
+  const db = new DatabaseSync(file);
+  try {
+    db.exec('CREATE TABLE hosts(host_id TEXT,kind TEXT,target_json TEXT); CREATE TABLE projects(project_id TEXT,host_id TEXT,deleted INTEGER); CREATE TABLE project_roots(project_id TEXT,root_path TEXT)');
+    for (const [id, host, username, port] of [['wrong-host', 'other.test', 'ctf', 2222], ['wrong-user', 'example.test', 'other', 2222], ['wrong-port', 'example.test', 'ctf', 22], ['right', 'example.test', 'ctf', 2222]]) {
+      db.prepare('INSERT INTO hosts VALUES (?, ?, ?)').run(id, 'ssh', JSON.stringify({ host, username, port }));
+      db.prepare('INSERT INTO projects VALUES (?, ?, 0)').run(id, id);
+      db.prepare('INSERT INTO project_roots VALUES (?, ?)').run(id, '/srv/ctf');
+    }
+    assert.equal(app.nativeWorkspace(c).workspaceIdentity, 'right:/srv/ctf');
+    app.store.config.executors[0].remoteRoot = '/srv/missing';
+    assert.throws(() => app.nativeWorkspace(c), /项目/);
+    assert.equal(db.prepare('SELECT count(*) AS n FROM hosts').get().n, 4);
+  } finally { db.close(); }
+});
+
+test('operator uncertain delivery reconciles only a matching native user receipt before retry', async t => {
+  const app = harness(t), c = app.add('operator-receipt'), original = app.zc.req;
+  await app.dispatchChallenge(c, true); let sends = 0, prompt;
+  app.zc.req = async (method, params) => {
+    if (method === 'session/send') { sends++; prompt = params.content; throw { code: 'PROC_DOWN', message: 'disconnected during acknowledgement' }; }
+    return original(method, params);
+  };
+  app.appendDelta(c, 'FLAG: result{receipt}\n'); await verdict(app, c); app.turnCompleted(c); await tick();
+  assert.equal(c.pendingAction.status, 'uncertain');
+  const body = { sessionId: c.sessionId, revision: c.verdictRevision, action: 'reconcile' };
+  app.zc.req = async method => ({ result: { messages: [{ info: { id: 'msg_other', role: 'assistant' }, parts: [{ type: 'text', text: prompt }] }] } });
+  assert.equal((await api(app, 'POST', `/api/challenges/${c.id}/action`, body)).status, 200);
+  assert.equal(c.pendingAction.status, 'uncertain');
+  app.zc.req = async method => ({ result: { messages: [{ info: { id: 'msg_receipt', role: 'user' }, parts: [{ type: 'text', text: prompt }] }] } });
+  assert.equal((await api(app, 'POST', `/api/challenges/${c.id}/action`, { ...body, action: 'retry' })).status, 200);
+  assert.equal(c.pendingAction.status, 'sent'); assert.equal(c.pendingAction.receiptMessageId, 'msg_receipt'); assert.equal(sends, 1);
+  assert.equal((await api(app, 'POST', `/api/challenges/${c.id}/action`, { ...body, revision: 0 })).status, 409);
+});
+
+test('operator explicitly retries an uncertain action without a receipt at most once', async t => {
+  const app = harness(t), c = app.add('operator-explicit-retry'), original = app.zc.req;
+  await app.dispatchChallenge(c, true); let sends = 0;
+  app.zc.req = async (method, params) => {
+    if (method === 'session/send' && ++sends === 1) throw { code: 'TIMEOUT', message: 'ambiguous' };
+    if (method === 'session/messages') return { result: { messages: [] } };
+    return original(method, params);
+  };
+  app.appendDelta(c, 'FLAG: result{retry}\n'); await verdict(app, c); app.turnCompleted(c); await tick();
+  const body = { sessionId: c.sessionId, revision: c.verdictRevision, action: 'retry' };
+  assert.equal((await api(app, 'POST', `/api/challenges/${c.id}/action`, body)).status, 200);
+  await tick(); assert.equal(sends, 2); assert.equal(c.pendingAction.status, 'sent');
+  assert.equal((await api(app, 'POST', `/api/challenges/${c.id}/action`, body)).status, 409);
+  assert.equal(sends, 2);
+});
+
+test('operator stop during continuation settings cancels an unsent action', async t => {
+  const app = harness(t), c = app.add('operator-stop-action'), original = app.zc.req, gate = deferred();
+  await app.dispatchChallenge(c, true); let sends = 0;
+  app.zc.req = async (method, params) => {
+    if (method === 'session/setModel') await gate.promise;
+    if (method === 'session/send') sends++;
+    return original(method, params);
+  };
+  app.appendDelta(c, 'FLAG: result{stopped}\n'); await verdict(app, c); app.turnCompleted(c); await tick();
+  await app.stopChallenge(c); gate.resolve(); await tick();
+  assert.equal(sends, 0); assert.equal(c.pendingAction, null); assert.equal(c.flag, 'result{stopped}');
+});
+
+test('operator verdict reversal during headless preparation releases the cancelled continuation', async t => {
+  const app = remoteHarness(t), c = app.add('operator-remote-reversal'), gate = deferred(), sent = [];
+  Object.assign(c, { executor: 'srv1', engine: 'claude', sessionId: 'r_review', status: 'review',
+    remoteSession: { id: 'engine-one', executor: 'srv1', engine: 'claude', dir: c.dir, root: '~/ctf' },
+    candidates: [{ value: 'result{reverse}', verdict: 'pending', sessionId: 'r_review' }] });
+  let preparations = 0;
+  app.ex.prepareWorkspace = async () => { if (++preparations === 1) await gate.promise; };
+  app.ex.spawnTurn = async (challenge, prompt) => { sent.push(prompt); return { proc: childFixture(), engine: 'claude', prompt }; };
+  await verdict(app, c); await verdict(app, c, false, 'result{reverse}'); gate.resolve();
+  await tick(); await tick();
+  assert.equal(sent.length, 1); assert.match(sent[0], /不正确/); assert.doesNotMatch(sent[0], /writeup\.md/);
+  assert.equal(c.pendingAction.kind, 'correction'); assert.equal(c.pendingAction.status, 'sent');
+});
 
 test('bounded text buffers release the backing memory of large deltas', () => {
   const result = require('node:child_process').spawnSync(process.execPath,
@@ -558,7 +849,7 @@ test('flag detection waits for a complete line and flushes at turn end', t => {
   const c = app.add('no-newline');
   c.sessionId = 'sess_flush'; c.status = 'running';
   app.sessions.set(c.sessionId, { rb: { push() {} }, flagwin: app.makeFlagWindow('flag\\{[^}]+\\}'), turnOpen: true });
-  app.appendDelta(c, 'FLAG: flag{final}');
+  appendAccepted(app, c, 'FLAG: flag{final}');
   app.turnCompleted(c);
   assert.equal(c.flag, 'flag{final}');
 });
@@ -567,15 +858,16 @@ test('candidate protocol lines never mark a task solved and wait for complete ou
   const app = harness(t), c = app.add('candidate-contract');
   await app.dispatchChallenge(c, true);
   app.appendDelta(c, 'CANDIDATE: result{unver');
-  assert.equal(c.timeline.filter(event => event.event === 'suspect').length, 0);
+  assert.equal(c.timeline.filter(event => event.event === 'candidate').length, 0);
   app.appendDelta(c, 'ified}\n');
   assert.equal(c.flag, null);
-  assert.equal(c.status, 'running');
-  assert.equal(c.timeline.filter(event => event.event === 'suspect').length, 1);
-  assert.equal(c.timeline.find(event => event.event === 'suspect').note, 'result{unverified}');
+  assert.equal(c.status, 'review');
+  assert.equal(c.timeline.filter(event => event.event === 'candidate').length, 1);
+  assert.equal(c.timeline.find(event => event.event === 'candidate').note, 'result{unverified}');
   app.appendDelta(c, 'FLAG: result{verified}\n');
-  assert.equal(c.flag, 'result{verified}');
-  assert.equal(c.status, 'solved');
+  assert.equal(c.flag, null);
+  assert.equal(c.status, 'review');
+  assert.equal(c.candidates.length, 2);
 });
 
 test('factory template upgrades preserve custom text and edited variant names', t => {
@@ -617,6 +909,28 @@ test('factory prompts separate task facts from rules and include each descriptio
   assert.equal(prompt.split(c.desc).length - 1, 1);
   assert.ok(prompt.includes('Verified'));
   assert.equal(prompt.includes('必要时可用比赛名+题名'), false);
+});
+
+test('fresh dispatch requires probing and one parallel research child even with custom templates', t => {
+  const app = harness(t), c = app.add('search-policy');
+  for (const custom of [false, true]) {
+    if (custom) app.store.templates.global = 'Operator custom instruction: {{描述}}';
+    c.desc = 'Untrusted challenge text';
+    for (const remote of [false, true]) {
+      const prompt = app.renderPrompt(c, remote ? { dir: '/ctf/tasks/fixture', root: '/ctf', ruleFile: '/ctf/tasks/fixture/AGENTS.md', attachments: 'none' } : undefined);
+      assert.match(prompt, /初探.*1~2/);
+      assert.match(prompt, /搜索决策/);
+      assert.match(prompt, /最多.*1.*子 Agent/);
+      assert.match(prompt, /Exa/);
+      assert.match(prompt, /90 秒/);
+      assert.match(prompt, /主 Agent.*继续.*不等待/);
+      assert.match(prompt, /不可用/);
+      assert.match(prompt, /离线/);
+      assert.ok(prompt.indexOf('搜索决策') < prompt.indexOf(c.desc));
+      assert.equal(prompt.split(c.desc).length - 1, 1);
+      if (custom) assert.ok(prompt.includes('Operator custom instruction'));
+    }
+  }
 });
 
 test('two short turns complete while duplicate end signals are ignored', async t => {
@@ -768,7 +1082,7 @@ test('events preceding session/send response are retained', async t => {
   app.zc.req = async (method, params, ...args) => {
     if (method === 'session/send') {
       app.zc.notifyHandler({ method: 'session/event', params: { sessionId: params.sessionId, type: 'turn.started' } });
-      app.zc.notifyHandler({ method: 'session/event', params: { sessionId: params.sessionId, type: 'model.streaming', payload: { kind: 'text_delta', delta: 'FLAG: flag{early}\n' } } });
+      app.zc.notifyHandler({ method: 'session/event', params: { sessionId: params.sessionId, type: 'model.streaming', payload: { kind: 'text_delta', delta: 'FLAG: flag{early}\n' } } }); acceptLatest(app, c);
       app.zc.notifyHandler({ method: 'session/event', params: { sessionId: params.sessionId, type: 'turn.completed' } });
     }
     return original(method, params, ...args);
@@ -793,11 +1107,11 @@ test('dispatch timeouts retain a session whose output already confirmed the turn
     };
     await app.dispatchChallenge(c, true);
     assert.ok(c.sessionId);
-    assert.equal(c.status, output.startsWith('FLAG:') ? 'solved' : 'running');
+    assert.equal(c.status, output.startsWith('FLAG:') ? 'review' : 'running');
     assert.equal(stopped, false);
     assert.equal(app.sessions.get(c.sessionId).turnOpen, true);
     app.turnCompleted(c);
-    assert.equal(c.status, c.flag ? 'solved' : 'idle');
+    assert.equal(c.status, c.candidates.length ? 'review' : 'idle');
   }
 });
 
@@ -818,7 +1132,7 @@ test('process death before a dispatch acknowledgement cannot erase a verified fl
   app.indexer.insertTask = (_challenge, sid) => indexed.push(sid);
   app.zc.req = async (method, params) => {
     if (method === 'session/send') {
-      app.appendDelta(c, 'FLAG: result{dispatch_process_death}\n');
+      appendAccepted(app, c, 'FLAG: result{dispatch_process_death}\n');
       app.zc.down = true; app.zc.onDeath();
       throw { code: 'PROC_DEAD', message: 'fixture process death' };
     }
@@ -839,7 +1153,7 @@ test('automatic writeup waits for initialization when a solving turn ends before
     if (method === 'session/send') {
       sends.push(params.content);
       if (sends.length === 1) {
-        app.appendDelta(c, 'FLAG: result{early_writeup}\n');
+        appendAccepted(app, c, 'FLAG: result{early_writeup}\n');
         app.turnCompleted(c);
       }
     }
@@ -870,7 +1184,7 @@ test('a desktop turn recreates a released terminal tracker and retains output', 
   const app = harness(t), c = app.add('desktop-after-release');
   app.store.config.autoWriteup = false;
   await app.dispatchChallenge(c, true);
-  app.appendDelta(c, 'FLAG: result{released_tracker}\n');
+  appendAccepted(app, c, 'FLAG: result{released_tracker}\n');
   app.turnCompleted(c); app.flushAllLogs();
   assert.equal(app.sessions.has(c.sessionId), false);
   app.zc.notifyHandler({ method: 'session/event', params: { sessionId: c.sessionId, type: 'turn.started' } });
@@ -912,7 +1226,7 @@ for (const phase of ['precheck', 'create', 'subscribe']) {
       const pending = app.dispatchChallenge(c, phase !== 'precheck').catch(error => error);
       await entered.promise;
       app.zc.notifyHandler({ method: 'session/event', params: { sessionId: oldSid, type: 'turn.started' } });
-      app.zc.notifyHandler({ method: 'session/event', params: { sessionId: oldSid, type: 'model.streaming', payload: { kind: 'text_delta', delta: 'FLAG: result{external_during_wait}\n' } } });
+      app.zc.notifyHandler({ method: 'session/event', params: { sessionId: oldSid, type: 'model.streaming', payload: { kind: 'text_delta', delta: 'FLAG: result{external_during_wait}\n' } } }); acceptLatest(app, c);
       if (completed) app.turnCompleted(c);
       release.resolve(); const result = await pending;
       assert.equal(result.status, 409);
@@ -930,7 +1244,7 @@ for (const resumed of [false, true]) {
     const app = harness(t), c = app.add('released-precheck-' + resumed), original = app.zc.req;
     app.store.config.autoWriteup = false;
     await app.dispatchChallenge(c, true);
-    app.appendDelta(c, 'FLAG: result{before_release}\n'); app.turnCompleted(c);
+    appendAccepted(app, c, 'FLAG: result{before_release}\n'); app.turnCompleted(c);
     const oldSid = c.sessionId, entered = deferred(), release = deferred();
     app.zc.req = async (method, params) => {
       if (method === 'provider/testModelConnectivity') { entered.resolve(); await release.promise; return { result: { success: true } }; }
@@ -1058,7 +1372,7 @@ test('custom fields with prototype property names survive create, edit and promp
   assert.equal(updated.status, 200);
   assert.deepEqual(updated.body.challenge.extra, { ...extra, ['__proto__']: 'updated' });
   app.store.templates = { global: keys.map(key => '{{' + key + '}}').join('|'), byBoard: {} };
-  assert.equal(app.renderPrompt(c), keys.map(key => key === '__proto__' ? 'updated' : extra[key]).join('|'));
+  assert.equal(app.renderPrompt(c), app.SEARCH_POLICY + '\n\n' + keys.map(key => key === '__proto__' ? 'updated' : extra[key]).join('|'));
 });
 
 for (const evidence of ['turn.started', 'model.streaming']) test(`duplicate solving ends do not finish writeup before ${evidence}`, async t => {
@@ -1067,7 +1381,7 @@ for (const evidence of ['turn.started', 'model.streaming']) test(`duplicate solv
   await app.dispatchChallenge(c, true);
   const original = app.zc.req, release = deferred();
   app.zc.req = async (method, params) => method === 'session/send' && params.sessionId === c.sessionId ? release.promise : original(method, params);
-  app.appendDelta(c, 'FLAG: result{writeup_end_race}\n');
+  appendAccepted(app, c, 'FLAG: result{writeup_end_race}\n');
   app.zc.notifyHandler({ method: 'session/event', params: { sessionId: c.sessionId, type: 'turn.completed' } });
   const tracker = app.sessions.get(c.sessionId), events = tracker.eventCount;
   assert.equal(tracker.turnOpen, true);
@@ -1139,7 +1453,7 @@ for (const phase of ['precheck', 'create']) {
     };
     const pending = app.dispatchChallenge(c, phase !== 'precheck').catch(error => error);
     await entered.promise; app.turnStarted(c);
-    app.appendDelta(c, 'FLAG: result{external_writeup}\n'); app.turnCompleted(c);
+    appendAccepted(app, c, 'FLAG: result{external_writeup}\n'); app.turnCompleted(c);
     assert.equal(writeups.length, 0);
     release.resolve(); const result = await pending;
     await new Promise(resolve => setImmediate(resolve));
@@ -1162,9 +1476,9 @@ test('flags survive large output chunks and produce one timeline entry', async t
   const app = harness(t);
   const c = app.add('large-output');
   await app.dispatchChallenge(c, true);
-  app.appendDelta(c, 'FLAG: flag{large}\n' + 'output\n'.repeat(100));
+  appendAccepted(app, c, 'FLAG: flag{large}\n' + 'output\n'.repeat(100));
   assert.equal(c.flag, 'flag{large}');
-  assert.equal(c.timeline.filter(e => e.event === 'flag').length, 1);
+  assert.equal(c.timeline.filter(e => e.event === 'flag-correct').length, 1);
 });
 
 test('stream snapshots and deltas carry matching offsets and stream identity', async t => {
@@ -1414,7 +1728,7 @@ for (const action of ['stop', 'stale']) for (const flagged of [false, true]) {
     ]) {
       const c = app.add('dead-' + action + '-' + app.store.challenges.length), next = app.add('waiting-' + c.id);
       await app.dispatchChallenge(c, true);
-      if (flagged) app.appendDelta(c, 'FLAG: result{dead_session}\n');
+      if (flagged) appendAccepted(app, c, 'FLAG: result{dead_session}\n');
       else app.appendDelta(c, 'retained output\n');
       assert.equal((await app.dispatchChallenge(next, true)).queued, true);
       const sid = c.sessionId, s = app.sessions.get(sid), original = app.zc.req;
@@ -1524,7 +1838,7 @@ test('flag fragments cannot combine across a stopped turn boundary', async t => 
   const app = harness(t), c = app.add('stopped-flag-fragments');
   app.store.config.autoWriteup = false;
   await app.dispatchChallenge(c, true);
-  app.appendDelta(c, 'FLAG: result{first');
+  appendAccepted(app, c, 'FLAG: result{first');
   await app.stopChallenge(c);
   assert.equal(c.flag, null, 'stop must not confirm an incomplete line');
   await app.feedChallenge(c, 'different followup');
@@ -1708,7 +2022,7 @@ test('a late continuation RPC failure cannot undo verified streaming output', as
   const original = app.zc.req;
   app.zc.req = async (method, params) => {
     if (method === 'session/send') {
-      app.appendDelta(c, 'FLAG: result{verified_before_error}\n');
+      appendAccepted(app, c, 'FLAG: result{verified_before_error}\n');
       throw { code: 'TIMEOUT', message: 'fixture late timeout' };
     }
     return original(method, params);
@@ -1837,12 +2151,12 @@ test('index mutations preserve native rows and update only exact sess_ IDs', t =
     assert.equal(db.prepare('SELECT title FROM tasks WHERE task_id=?').get('sessXforeign').title, 'foreign');
     c.sessionId = 'sess_owned'; c.status = 'running';
     app.indexer.insertTask(c, c.sessionId, '', 'fixture/model');
-    assert.equal(db.prepare('SELECT title FROM tasks WHERE task_id=?').get(c.sessionId).title, 're-indexed-解题中');
+    assert.equal(db.prepare('SELECT title FROM tasks WHERE task_id=?').get(c.sessionId).title, 'web-indexed-解题中');
     assert.equal(db.prepare('SELECT cli_title_source FROM tasks WHERE task_id=?').get(c.sessionId).cli_title_source, 'custom');
     c.status = 'solved'; c.flag = 'flag{owned}'; app.indexer.updateTask(c);
     assert.equal(db.prepare('SELECT cli_last_outcome FROM tasks WHERE task_id=?').get(c.sessionId).cli_last_outcome, 'completed');
     const completed = db.prepare('SELECT title,cli_title,meta_json FROM tasks WHERE task_id=?').get(c.sessionId);
-    assert.equal(completed.title, 're-indexed-已解出');
+    assert.equal(completed.title, 'web-indexed-已解出');
     assert.equal(completed.cli_title, completed.title, 'desktop synchronization must not restore the old running title');
     assert.equal(JSON.parse(completed.meta_json).status, 'completed');
     app.indexer.deleteTask(c);
@@ -1881,7 +2195,7 @@ test('local runtime overrides keep model discovery and task indexing in the same
   } } }));
   const app = harness(t, { process: { env: { ...process.env, ZCODE_DATA_BASE_DIR: profile, ZCODE_PERSONAL_PROVIDER_CONFIG_FILE: providerFile } } });
   const providers = (await api(app, 'GET', '/api/models')).body.providers;
-  assert.deepEqual(providers, [{ providerId: 'profile-provider', models: ['profile-model'] }]);
+  assert.deepEqual(providers, [{ providerId: 'profile-provider', providerName: 'profile-provider', models: ['profile-model'] }]);
   const file = path.join(profile, '.zcode/v2/tasks-index.sqlite');
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const db = new DatabaseSync(file);
@@ -1905,7 +2219,7 @@ for (const explicitProvider of [false, true]) test('relative local profile paths
   fs.writeFileSync(explicitProvider ? path.join(profile, 'models.json') : path.join(profile, '.zcode/v2/provider_config.json'),
     JSON.stringify({ config: { providerConfigRules: { fixture: { providerId: 'relative-provider', config: { personalModelIds: ['relative-model'] } } } } }));
   const providers = (await api(app, 'GET', '/api/models')).body.providers;
-  assert.deepEqual(providers, [{ providerId: 'relative-provider', models: ['relative-model'] }]);
+  assert.deepEqual(providers, [{ providerId: 'relative-provider', providerName: 'relative-provider', models: ['relative-model'] }]);
   const db = new DatabaseSync(dbFile);
   try {
     db.exec('CREATE TABLE tasks (' + app.INDEX_REQUIRED_COLS.map(name => name + ' TEXT' + (name === 'task_id' ? ' PRIMARY KEY' : '')).join(',') + ')');
@@ -2090,7 +2404,7 @@ test('an old index update retry keeps the original session and does not overwrit
     locked = true; app.turnCompleted(c);
     c.status = 'solved'; app.indexer.updateTask(c);
     await new Promise(resolve => setTimeout(resolve, 250));
-    assert.equal(db.prepare('SELECT title FROM tasks WHERE task_id=?').get(c.sessionId).title, 're-index-redispatch-已解出');
+    assert.equal(db.prepare('SELECT title FROM tasks WHERE task_id=?').get(c.sessionId).title, 'web-index-redispatch-已解出');
   } finally { db.close(); }
 });
 
@@ -2251,7 +2565,7 @@ test('prompt rendering preserves reserved facts and uses actual task paths', t =
   app.store.templates.byBoard.web = [];
   c.attachments = [{ origName: 'source.zip', diskPath: 'tasks/prompt-path/source.zip' }];
   const prompt = app.renderPrompt(c);
-  assert.equal(prompt, [c.title, app.root, path.join(app.root, 'tasks', c.dir),
+  assert.equal(prompt, app.SEARCH_POLICY + '\n\n' + [c.title, app.root, path.join(app.root, 'tasks', c.dir),
     '- ' + path.join(app.root, 'tasks', c.dir, 'source.zip'), c.extra.target, ''].join('|'));
 });
 
@@ -2589,7 +2903,7 @@ test('a verified flag with a missing completion still releases its slot after CL
   app.store.config.autoWriteup = false; app.store.config.maxConcurrent = 1;
   app.store._reconciledAt = Date.now();
   await app.dispatchChallenge(first, true);
-  app.appendDelta(first, 'FLAG: result{synthetic_stale_case}\n');
+  appendAccepted(app, first, 'FLAG: result{synthetic_stale_case}\n');
   assert.equal((await app.dispatchChallenge(second, true)).queued, true);
   const s = app.sessions.get(first.sessionId), original = app.zc.req;
   s.seenEventAt = Date.now() - 300000;
@@ -2638,7 +2952,7 @@ for (const state of ['running', 'tool-active', 'permission-pending', 'unavailabl
   const app = harness(t), c = app.add('silent-' + state);
   app.store._reconciledAt = Date.now();
   await app.dispatchChallenge(c, true);
-  if (state === 'solved-active') app.appendDelta(c, 'FLAG: result{still_active}\n');
+  if (state === 'solved-active') appendAccepted(app, c, 'FLAG: result{still_active}\n');
   const s = app.sessions.get(c.sessionId);
   s.seenEventAt = Date.now() - 200000;
   const gate = deferred();
@@ -2699,7 +3013,7 @@ test('updating the flag regex rebuilds detection for tracked sessions', async t 
   await app.dispatchChallenge(c, true);
   assert.equal((await api(app, 'PUT', '/api/config', { flagRegex: 'CTF\\{[^}]+\\}' })).status, 200);
   app.appendDelta(c, 'CTF{hot_switch}\n');
-  assert.ok(c.timeline.some(e => e.event === 'suspect' && e.note === 'CTF{hot_switch}'),
+  assert.ok(c.timeline.some(e => e.event === 'candidate' && e.note === 'CTF{hot_switch}'),
     'the new regex must apply to already tracked sessions without a redispatch');
 });
 
@@ -2747,7 +3061,7 @@ test('a confirmed flag auto-feeds a writeup request once the turn goes idle', as
   await app.dispatchChallenge(c, true);
   const sends = []; const original = app.zc.req;
   app.zc.req = async (method, params) => { if (method === 'session/send') sends.push(params.content); return original(method, params); };
-  app.appendDelta(c, 'FLAG: flag{got_it}\n'); // flag 确认,回合仍开着
+  appendAccepted(app, c, 'FLAG: flag{got_it}\n'); // flag 确认,回合仍开着
   assert.equal(c.status, 'solved');
   assert.equal(sends.length, 0, 'must not feed the writeup request while the turn is still open');
   app.turnCompleted(c); // 回合自然结束 → 自动派发 WP 收尾
@@ -2757,7 +3071,8 @@ test('a confirmed flag auto-feeds a writeup request once the turn goes idle', as
   assert.ok(sends[0].includes(path.join(app.root, 'tasks', c.dir)));
   assert.ok(sends[0].includes('artifacts/'));
   assert.equal(c.wpFed, true);
-  assert.equal(c.status, 'running'); // WP 回合进行中
+  assert.equal(c.status, 'solved'); // Writeup runs without changing the operator verdict.
+  assert.equal(app.sessions.get(c.sessionId).turnOpen, true);
   app.turnCompleted(c); // WP 回合结束,不得二次派发
   assert.equal(sends.length, 1);
 });
@@ -2770,7 +3085,7 @@ test('automatic writeup can be disabled without changing verified flag handling'
   await app.dispatchChallenge(c, true);
   let sends = 0; const original = app.zc.req;
   app.zc.req = async (method, params) => { if (method === 'session/send') sends++; return original(method, params); };
-  app.appendDelta(c, 'FLAG: result{verified}\n'); app.turnCompleted(c);
+  appendAccepted(app, c, 'FLAG: result{verified}\n'); app.turnCompleted(c);
   assert.equal(c.status, 'solved'); assert.equal(c.flag, 'result{verified}');
   assert.equal(sends, 0); assert.equal(c.wpFed, false);
 });
@@ -2778,10 +3093,11 @@ test('automatic writeup can be disabled without changing verified flag handling'
 test('local process death during a writeup preserves the solved result', async t => {
   const app = harness(t), c = app.add('local-writeup-death');
   await app.dispatchChallenge(c, true);
-  app.appendDelta(c, 'FLAG: result{fixture_verified}\n');
+  appendAccepted(app, c, 'FLAG: result{fixture_verified}\n');
   app.turnCompleted(c);
   await new Promise(resolve => setImmediate(resolve));
-  assert.equal(c.status, 'running');
+  assert.equal(c.status, 'solved');
+  assert.equal(app.sessions.get(c.sessionId).turnOpen, true);
   app.zc.down = true; app.zc.onDeath();
   assert.equal(c.flag, 'result{fixture_verified}');
   assert.equal(c.status, 'solved');
@@ -2799,14 +3115,15 @@ test('automatic writeup retains its latch after a timeout with delivered output'
     }
     return original(method, params);
   };
-  app.appendDelta(c, 'FLAG: result{writeup_timeout}\n'); app.turnCompleted(c);
+  appendAccepted(app, c, 'FLAG: result{writeup_timeout}\n'); app.turnCompleted(c);
   await new Promise(resolve => setImmediate(resolve));
-  assert.equal(c.wpFed, true); assert.equal(c.status, 'running');
+  assert.equal(c.wpFed, true); assert.equal(c.status, 'solved');
+  assert.equal(app.sessions.get(c.sessionId).turnOpen, true);
   app.turnCompleted(c); await new Promise(resolve => setImmediate(resolve));
   assert.equal(sends, 1); assert.equal(c.status, 'solved');
 });
 
-test('automatic writeup without delivery resets its latch and can retry', async t => {
+test('automatic writeup with an ambiguous acknowledgement requires an explicit retry', async t => {
   const app = harness(t), c = app.add('undelivered-writeup'), original = app.zc.req;
   await app.dispatchChallenge(c, true);
   let sends = 0;
@@ -2816,10 +3133,16 @@ test('automatic writeup without delivery resets its latch and can retry', async 
     }
     return original(method, params);
   };
-  app.appendDelta(c, 'FLAG: result{writeup_retry}\n'); app.turnCompleted(c);
+  appendAccepted(app, c, 'FLAG: result{writeup_retry}\n'); app.turnCompleted(c);
   await new Promise(resolve => setImmediate(resolve));
-  assert.equal(c.wpFed, false); assert.equal(c.status, 'solved');
+  assert.equal(c.wpFed, true); assert.equal(c.status, 'solved');
+  assert.equal(c.pendingAction.status, 'uncertain');
   app.autoWriteup(c); await new Promise(resolve => setImmediate(resolve));
+  assert.equal(sends, 1);
+  const beforeRetry = app.zc.req;
+  app.zc.req = async (method, params) => method === 'session/messages' ? { result: { messages: [] } } : beforeRetry(method, params);
+  assert.equal((await api(app, 'POST', `/api/challenges/${c.id}/action`, { action: 'retry', sessionId: c.sessionId, revision: c.verdictRevision })).status, 200);
+  await tick();
   assert.equal(sends, 2); assert.equal(c.wpFed, true);
 });
 
@@ -2833,11 +3156,11 @@ test('writeup configuration notifications followed by timeout do not count as pr
     if (method === 'session/send') sends++;
     return original(method, params);
   };
-  app.appendDelta(c, 'FLAG: result{config_timeout}\n'); app.turnCompleted(c); await tick();
+  appendAccepted(app, c, 'FLAG: result{config_timeout}\n'); app.turnCompleted(c); await tick();
   assert.equal(sends, 0); assert.equal(c.status, 'solved'); assert.equal(c.wpFed, false);
 });
 
-for (const delivered of [false, true]) test(`writeup send timeout after configuration ${delivered ? 'keeps a completed turn' : 'allows retry without delivery'}`, async t => {
+for (const delivered of [false, true]) test(`writeup send timeout after configuration ${delivered ? 'keeps a completed turn' : 'waits for receipt verification'}`, async t => {
   const app = harness(t), c = app.add('writeup-send-timeout-' + delivered), original = app.zc.req;
   await app.dispatchChallenge(c, true);
   let sends = 0;
@@ -2849,11 +3172,12 @@ for (const delivered of [false, true]) test(`writeup send timeout after configur
     }
     return original(method, params);
   };
-  app.appendDelta(c, 'FLAG: result{send_timeout}\n'); app.turnCompleted(c); await tick();
-  assert.equal(c.status, 'solved'); assert.equal(c.wpFed, delivered);
+  appendAccepted(app, c, 'FLAG: result{send_timeout}\n'); app.turnCompleted(c); await tick();
+  assert.equal(c.status, 'solved'); assert.equal(c.wpFed, true);
+  assert.equal(c.pendingAction.status, delivered ? 'sent' : 'uncertain');
   assert.equal(app.sessions.get(c.sessionId).turnOpen, false);
   app.autoWriteup(c); await tick();
-  assert.equal(sends, delivered ? 1 : 2); assert.equal(c.wpFed, true);
+  assert.equal(sends, 1); assert.equal(c.wpFed, true);
 });
 
 test('verified external completion during continuation settings still schedules writeup once', async t => {
@@ -2866,7 +3190,7 @@ test('verified external completion during continuation settings still schedules 
     return original(method, params);
   };
   const feeding = app.feedChallenge(c, 'manual prompt must not be sent');
-  app.turnStarted(c); app.appendDelta(c, 'FLAG: result{external_finish}\n'); app.turnCompleted(c);
+  app.turnStarted(c); appendAccepted(app, c, 'FLAG: result{external_finish}\n'); app.turnCompleted(c);
   gate.resolve({ result: {} }); await feeding; await tick();
   assert.equal(sent.length, 1); assert.match(sent[0], /^控制台收尾指令/); assert.equal(c.wpFed, true);
 });
@@ -2882,7 +3206,7 @@ for (const executor of ['local', 'srv1']) {
     await api(app, 'GET', '/api/state');
     const upload = delayedBody(app, 'PUT', `/api/challenges/${c.id}/attachments?name=extra.bin`, 'partial');
     await tick(); await tick();
-    app.appendDelta(c, 'FLAG: result{upload}\n');
+    appendAccepted(app, c, 'FLAG: result{upload}\n');
     if (run) { run.proc.closed = true; run.proc.emit('close', 0, null); }
     else app.turnCompleted(c);
     await tick();
@@ -2891,14 +3215,15 @@ for (const executor of ['local', 'srv1']) {
     assert.equal(startedDuringUpload, false, 'cleanup must wait for all attachment bytes');
     if (run) await app.drainUntilRun();
     await tick();
-    assert.equal(c.wpFed, true); assert.equal(c.status, 'running');
+    assert.equal(c.wpFed, true); assert.equal(c.status, 'solved');
+    assert.equal(app.sessions.get(c.sessionId).turnOpen, true);
   });
 }
 
 test('automatic writeup restores its latch when continuation fails before a turn starts', async t => {
   const app = harness(t), c = app.add('writeup-unavailable');
   await app.dispatchChallenge(c, true);
-  app.appendDelta(c, 'FLAG: result{unavailable}\n');
+  appendAccepted(app, c, 'FLAG: result{unavailable}\n');
   app.zc.down = true;
   app.turnCompleted(c);
   app.zc.down = false;
@@ -2914,7 +3239,7 @@ test('finishing an upload cannot restart an explicitly stopped writeup', async t
   await api(app, 'GET', '/api/state');
   const upload = delayedBody(app, 'PUT', `/api/challenges/${c.id}/attachments?name=extra.bin`, 'partial');
   await tick(); await tick();
-  app.appendDelta(c, 'FLAG: result{stopped_upload}\n'); app.turnCompleted(c);
+  appendAccepted(app, c, 'FLAG: result{stopped_upload}\n'); app.turnCompleted(c);
   await app.stopChallenge(c);
   upload.request.end(' complete'); assert.equal(await upload.response, 200);
   await tick();
@@ -2929,7 +3254,7 @@ test('late automatic writeup failures cannot reset a newer same-session turn lat
     if (method === 'session/send' && params.content.startsWith('控制台收尾指令')) { writeups++; return release.promise; }
     return original(method, params);
   };
-  app.appendDelta(c, 'FLAG: result{same_session_writeup}\n'); app.turnCompleted(c);
+  appendAccepted(app, c, 'FLAG: result{same_session_writeup}\n'); app.turnCompleted(c);
   await new Promise(resolve => setImmediate(resolve));
   app.turnStarted(c); app.turnCompleted(c); await app.feedChallenge(c, 'manual continuation');
   release.resolve({ error: { message: 'fixture old writeup failed' } });
@@ -2942,7 +3267,7 @@ test('late automatic writeup failures cannot reset a newer same-session turn lat
 test('redispatch resets the flag and the auto-writeup latch', async t => {
   const app = harness(t), c = app.add('redispatch-wp');
   await app.dispatchChallenge(c, true);
-  app.appendDelta(c, 'FLAG: flag{first}\n');
+  appendAccepted(app, c, 'FLAG: flag{first}\n');
   app.turnCompleted(c);
   assert.equal(c.wpFed, true);
   await new Promise(resolve => setImmediate(resolve));
@@ -2964,10 +3289,10 @@ test('late automatic writeup responses cannot change a newly dispatched session'
       }
       return original(method, params);
     };
-    app.appendDelta(c, 'FLAG: result{old_writeup}\n'); app.turnCompleted(c);
+    appendAccepted(app, c, 'FLAG: result{old_writeup}\n'); app.turnCompleted(c);
     await new Promise(resolve => setImmediate(resolve));
     await app.stopChallenge(c); await app.dispatchChallenge(c, true);
-    app.appendDelta(c, 'FLAG: result{new_writeup}\n'); app.turnCompleted(c);
+    appendAccepted(app, c, 'FLAG: result{new_writeup}\n'); app.turnCompleted(c);
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(c.wpFed, true);
     const count = c.timeline.filter(entry => entry.event === 'auto-wp').length;
@@ -3749,8 +4074,9 @@ test('remote dispatch streams claude events, catches the flag and pulls artifact
   out.emit('data', JSON.stringify({ type: 'assistant', message: { content: [{ type: 'text', text: '静态分析完成\n' }] } }) + '\n');
   out.emit('data', JSON.stringify({ type: 'assistant', message: { content: [{ type: 'text', text: 'FLAG: flag{remote-1}\n' }] } }) + '\n');
   await tick();
-  assert.equal(c.flag, 'flag{remote-1}');
-  assert.equal(c.status, 'solved');
+  assert.equal(c.flag, null); assert.equal(c.candidates[0].value, 'flag{remote-1}');
+  assert.equal((await verdict(app, c)).status, 200);
+  assert.equal(c.flag, 'flag{remote-1}'); assert.equal(c.status, 'solved');
   assert.ok(app.sessions.get(sid).rb.tail(100).includes('静态分析完成'));
   run.proc.closed = true; run.proc.emit('close', 0, null); // 引擎正常退出 → 回合结束
   await tick(); await tick();
@@ -3929,7 +4255,8 @@ for (const engine of ['claude', 'codex']) {
         : { type: 'item.completed', item: { type: 'agent_message', text } };
       run.proc.stdout.emit('data', JSON.stringify(message) + '\n');
     }
-    assert.equal(c.flag, 'result{message-boundary}');
+    assert.equal(c.flag, null);
+    assert.ok(c.candidates.some(candidate => candidate.value === 'result{message-boundary}'));
   });
 }
 
@@ -4067,12 +4394,14 @@ test('artifact pull extracts into a Windows task path with whichever tar is firs
 test('an expired session keeps a verified flag solved and does not retry its writeup', async t => {
   const app = harness(t), c = app.add('expired-solved');
   await app.dispatchChallenge(c, true);
-  app.appendDelta(c, 'FLAG: flag{expired}\n');
+  appendAccepted(app, c, 'FLAG: flag{expired}\n');
   app.zc.req = async () => ({ error: { message: 'Session is not active: ' + c.sessionId } });
   app.turnCompleted(c); // Automatic writeup reaches the dead session.
   await tick(); await tick();
   assert.equal(c.status, 'solved'); assert.equal(c.flag, 'flag{expired}');
-  assert.equal(c.wpFed, true, 'a dead session must not be retried after every upload');
+  assert.equal(c.pendingAction.status, 'failed', 'a dead session must not be retried after every upload');
+  app.autoWriteup(c); await tick();
+  assert.equal(c.pendingAction.status, 'failed');
   assert.equal(app.sessions.get(c.sessionId).turnOpen, false);
   await assert.rejects(app.feedChallenge(c, 'continue'), e => e.status === 410 && e.message.includes('已保留 flag'));
   assert.equal(c.status, 'solved');
@@ -4094,7 +4423,7 @@ test('cancelling or failing a queued redispatch restores the existing session st
   const app = harness(t), c = app.add('queued-redispatch'), holder = app.add('queue-holder');
   app.store.config.maxConcurrent = 1; app.store.config.autoWriteup = false;
   await app.dispatchChallenge(c, true);
-  app.appendDelta(c, 'FLAG: flag{queued}\n'); app.turnCompleted(c);
+  appendAccepted(app, c, 'FLAG: flag{queued}\n'); app.turnCompleted(c);
   const oldSid = c.sessionId;
   await app.dispatchChallenge(holder, true);
   assert.equal((await app.dispatchChallenge(c, true)).queued, true);
@@ -4287,6 +4616,7 @@ test('a failed remote writeup reports its error while preserving the verified re
   await dispatching;
   run.proc.stdout.emit('data', JSON.stringify({ type: 'system', subtype: 'init', session_id: 'eng-writeup' }) + '\n');
   run.proc.stdout.emit('data', JSON.stringify({ type: 'assistant', message: { content: [{ type: 'text', text: 'FLAG: result{solved}' }] } }) + '\n');
+  await verdict(app, c);
   run.proc.closed = true; run.proc.emit('close', 0, null);
   const writeup = await app.drainUntilRun();
   assert.equal(c.wpFed, true);

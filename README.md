@@ -7,21 +7,21 @@
    │  REST(JSON) + 单条 SSE 流
    ▼
 console.js（Node ≥ 24，零 npm 依赖，监听 0.0.0.0:7891）
-   ├─ zcclient：常驻子进程 node zcode.cjs app-server（stdio 行 JSON）
-   ├─ indexer：node:sqlite 直写桌面端任务索引（tasks-index.sqlite）
+   ├─ desktop-client：经本机调试端口连接 zcode 原生会话服务
+   ├─ 原生会话与任务服务：保存对话、工具历史并同步标题
    ├─ upload：附件流式落盘 tasks/<题名>/
-   └─ zcode 远程项目：SSH 桥接远端 zcode 原生会话与项目身份
+   └─ zcode 远程项目：通过桌面已打开的远程项目服务派发，SSH 同步题目文件
 ```
 
 ## 快速开始
 
 ```bash
-node console.js        # 或双击仓库根的「启动控制台.cmd」
+powershell -NoProfile -File start-console.ps1  # 或双击「启动控制台.cmd」
 ```
 
 1. **启动**：无需 `npm install`（零依赖）。启动日志会打印带 token 的访问地址（本机 + 局域网），浏览器打开即用。
-2. **前置**：`D:/Zcode/resources/glm/zcode.cjs` 存在且 zcode 桌面版已登录（路径可在设置页改）。
-3. **用起来**：首页录入题目（题名/描述/URL/靶机 + 附件拖拽）→ 点派发 → 卡片终端实时看输出 → Agent 验旗后输出 `FLAG: <内容>`，卡片自动标 solved。
+2. **前置**：zcode 桌面版已登录；启动器会启用仅本机的 `9231` 调试端口。若桌面版已经在运行但未启用该端口，完成当前工作并退出后重新运行启动器。
+3. **用起来**：左侧“新建题目”粘贴题目、拖入附件、选项目和模型 → “创建并开跑” → 自动切到右侧“正在做题” → 查看输出并人工确认候选 flag。
 
 当前以本机 zcode 为默认，保留 zcode 原生 remote 项目。自建 SSH Claude/Codex 的选择入口、派发、续喂、后台调度和探活已暂停；代码、旧配置和历史记录保留，保存设置不会删除它们。更新代码后重启控制台生效。
 
@@ -30,24 +30,25 @@ node console.js        # 或双击仓库根的「启动控制台.cmd」
 ⚠ 两条最重要的使用红线：
 
 - **不要把 7891 暴露到公网**（无 HTTPS，token 是唯一防线，仅供内网）。
-- **图片附件模型看不到像素**（协议限制，Agent 只能慢速 OCR 降级）——flag 与关键信息务必直接贴进描述文本。
+- **图片题建议同时提供关键文字**：图片读取能力取决于当前运行时；不可读时 Agent 会说明限制并使用已有 OCR。
 
 ## 功能一览
 
 - **板块** = 题型（Web/Misc/Pwn/Crypto/Reverse/Forensics，可增删改 + 自定义表单字段 + 0–8 个快速录入卡）。
-- **录入**：单题 / 连续录入 / 批量粘贴（`题名 | 描述 | URL` 每行一题）；附件拖拽、点击选择、`Ctrl+V` 粘贴截图，流式落盘。
+- **双工作区**：左侧专注录入，右侧按方向查看所有已建题目（含草稿）；切换保留当前页文字、附件和终端。启动或排队成功后自动切到右侧。
+- **录入**：快速卡可选项目、解题方式和模型；`Enter` 仅保存，`Ctrl+Enter` 创建并开跑。支持连续录入、批量粘贴和附件拖拽/粘贴，失败保留草稿，重试复用已建题目。
 - **派发**：一键建 zcode 会话，模型连通性预检；并发闸（默认 4）FIFO 排队；板块列头「▶▶」批量派发草稿；**单题单会话**，桌面端同权可见可接手。
 - **逐题选项目**：单题、快速录入和批量导入均可选择 `local-ctf` / `remote-ctf`；卡片始终显示归属与题目录。远端 zcode 会话归属真实远程项目，支持同会话续喂；新题放在所选项目的 `tasks/` 下。
 - **实时指挥**：SSE 推流进卡片终端，随时续喂一句话（idle/solved 同会话继续，不受闸限制）；「动态」面板看事件时间线；断线自动重连并按偏移补回输出。
-- **flag 双通道**：`FLAG: <内容>` 独占一行 = Agent 已验旗 → 自动 solved（金色横幅 + 提示音）；`CANDIDATE:` 仅提示疑似；裸 `flag{...}` 正则命中金色标记。
-- **自动收尾**：验旗回合自然结束后可自动向同一会话续喂 WP 指令（默认开启，可关），WP 落题目录、不重扫不搬动已有工件。
+- **候选结果与人工判定**：支持多个 flag 格式及候选置信度排序；`FLAG:` / `CANDIDATE:` 都进入待确认，人工点正确才标 solved，点错误在原会话继续。
+- **自动收尾与计时**：正确判定后按设置向同一会话发送 WP 指令；只累计实际解题时间。送达不确定时可核对原会话记录或明确重试。
 - **靶机受限工作流**：「仅本地分析」变体先离线解题，靶机上线后续喂地址，同会话接着打。
 - **查找与整理**：`Ctrl+K` 全字段搜索 + 状态筛选；题目转移板块保留目录/附件/会话/字段；改名、删除（默认保留解题现场目录）。
-- **自愈**：重启对账（活会话恢复跟踪，死会话标 interrupted）；app-server 崩溃自动重启，队列自动续派。
+- **恢复**：桌面连接断开后自动重连，重新订阅并核对原会话；暂停断线期间计时，明确失效才标 interrupted，连接恢复后队列续派。
 - **zcode 远程项目**：附件自动推送、产物回收至 `artifacts/remote-<执行器>/`，通过 `session/resume` 延续远端原生会话。独立并发池与探活只服务启用的 zcode 项目。见 **[远程项目与保留的旧实现](docs/remote-executors.md)**。
-- **Agent 大脑**：仓库根 `AGENTS.md`（路由大脑，派发会话自动加载）+ `brain/`（决策协议/分类深水区/技术类比记忆/工具脚本），见 `docs/agent-brain.md`。
+- **Agent 大脑**：先初探，再说明搜索价值；有价值时派最多一个子 Agent 用 Exa 等已配置 MCP 搜索，主 Agent 立即继续解题。默认与自定义模板均携带该派发契约，见 `docs/agent-brain.md`。
 
-状态机速查：`draft → queued → running ⇄ idle → solved`，任意时刻可 `failed` / `interrupted`。
+状态机速查：`draft → queued → running ⇄ idle → review → solved`，可 `failed` / `interrupted`。
 
 ## 目录
 
@@ -77,6 +78,7 @@ probe/            已验证探针（事件捕获/SQLite 写库/API 冒烟/E2E/�
 | [docs/audit-2026-11-02.md](docs/audit-2026-11-02.md) · [11-03](docs/audit-2026-11-03.md) · [11-05](docs/audit-2026-11-05.md) · [内存专项](docs/audit-memory-2026-11-05.md) | 历轮审计与修复记录 |
 | [docs/audit-2026-11-08.md](docs/audit-2026-11-08.md) | 本轮审计：远程会话恢复、标题同步、状态误判、界面竞态与实机验收 |
 | [docs/audit-2026-11-08-zcode-focus.md](docs/audit-2026-11-08-zcode-focus.md) | 后续完整审计：停止/旧队列兼容、续喂配置、目录隔离、表单草稿，以及暂停自建 Claude/Codex |
+| [docs/audit-2026-11-08-operator-workflow.md](docs/audit-2026-11-08-operator-workflow.md) | 本轮验收：双工作区、并行搜索、人工判定、原生会话实测与验证限制 |
 
 ## 回归验证（probe）
 
@@ -84,7 +86,9 @@ probe/            已验证探针（事件捕获/SQLite 写库/API 冒烟/E2E/�
 
 ```powershell
 node --check console.js
-node --test probe/regression-test.cjs probe/brain-check.cjs
+node --test probe/regression-test.cjs probe/brain-check.cjs probe/desktop-client-test.cjs
+python -B probe/zcode-bridge-check.py
+node probe/ui-check-run.cjs
 node --expose-gc probe/memory-check.cjs
 ```
 
@@ -93,10 +97,11 @@ node --expose-gc probe/memory-check.cjs
 - `memory-check.cjs`：隔离进程 + 显式 GC，检查环形缓冲、flag 窗口、日志截断/重试及 RPC 剩余行的保留内存。
 - 浏览器回归：`node probe/ui-check-run.cjs`（零依赖驱动自起服务，跑 `ui-check.js` 与 `ui-audit-check.cjs`，覆盖 320–1920px 布局/主题/竞态/令牌/终端内存上限，截图写 `output/playwright/`）。
 
-需要真实 app-server 的协议诊断（不属于自动回归）：
+需要真实桌面或 app-server 的协议诊断（不属于自动回归）：
 
 | 脚本 | 用途 |
 |---|---|
+| `native-session-check.cjs` | 独立目录中调用一次真实 Start Plan 回合，核验工具结果、输入回执和新连接恢复；运行时须停止控制台以免竞争桌面订阅 |
 | `capture-sub2.cjs` | 带 deliveryKind 的事件订阅与文本增量捕获 |
 | `brain-load-test.cjs` | 验证会话自动加载根规则，调用一次真实模型回合 |
 | `model-probe.cjs` | 捕获运行时模型及推理等级清单 |
@@ -107,7 +112,7 @@ node --expose-gc probe/memory-check.cjs
 
 - 文本增量必须先 `session/subscribe {sessionId, deliveryKind:"desktop-continuous"}`，随后 `session/event` 通知携带 `model.streaming {kind:"text_delta", delta}`；不订阅收不到任何文本。
 - 回合边界三信号（任一即可，需去重）：`turn.completed` / `operation-event kind=turn-completed` / `state.updated reason=prompt_completed`。
-- `FLAG:` 按完整行识别；最后一行没有换行时在回合结束时补齐检测。控制台信任 `FLAG:` 为 Agent 的验旗声明，不独立核验。
+- `FLAG:` 按完整行识别；最后一行没有换行时在回合结束时补齐检测。控制台记录 Agent 的验旗声明供人工判定，不独立核验。
 - 文本 SSE 带 `sessionId`、`streamId`、`offset`，配对用于断线恢复；偏移按 JavaScript 字符串长度计数。
 - 派发后模型真正开始输出有 ~14s 延迟（建连+排队），属正常。
 - 反向请求自动应答：`session/requestRuntimePreferences` 回 `{nativeSearchEnhancementsEnabled:false}`，其余回 `{}`。

@@ -167,6 +167,7 @@ module.exports = async page => {
     check(specialFields.retry?.['__proto__'] === 'retry-proto', 'retrying an upload must preserve edits to prototype-named fields');
     check(specialFields.prompts === 2 && specialFields.transferred?.extra?.['__proto__'] === 'transfer-value', 'board transfers must collect missing required prototype-named fields');
 
+    await current.locator('#workspace-work').click();
     const attachmentFlow = await current.evaluate(async () => {
       const c = ST.challenges[0], card = els.get(c.id), original = window.fetch;
       const calls = [], releases = [];
@@ -951,7 +952,7 @@ module.exports = async page => {
 
     await current.evaluate(() => closeDrawer());
     state.boards[0].visible = false;
-    await current.evaluate(async () => { await fetchState(true); document.querySelector('#task-search').value = 'Fixture challenge'; applyTaskFilters(); });
+    await current.evaluate(async () => { await fetchState(true); setWorkspace('work'); document.querySelector('#task-search').value = 'Fixture challenge'; applyTaskFilters(); });
     check(await current.locator('.card:visible').count() === 0, 'hidden boards must remain hidden while filtering');
     check(await current.locator('#filter-empty').isVisible() && (await current.locator('#filter-count').textContent()).startsWith('显示 0 /'), 'hidden-board matches must not inflate the visible result count');
 

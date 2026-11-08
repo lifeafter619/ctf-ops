@@ -50,6 +50,7 @@ module.exports = async page => {
     await quick.locator('[name=go]').click();
     await current.waitForFunction(() => ST.challenges.length === 1);
     check(created[0].executor === 'remote-ctf', 'quick entry sends the chosen remote project');
+    await current.locator('#workspace-work').click();
     const first = current.locator('.card').first();
     check(await first.locator('[name=ex]').inputValue() === 'remote-ctf', 'remote project survives card creation');
     check((await first.locator('.project-path').innerText()).includes('/opt/remote-ctf/tasks/'), 'card displays its remote task directory');
@@ -59,6 +60,7 @@ module.exports = async page => {
     await current.waitForFunction(() => ST.challenges[0].executor === 'local');
     await current.evaluate(() => fetchState(true));
     check(await first.locator('[name=ex]').inputValue() === 'local', 'manual per-card change persists after refresh');
+    await current.locator('#workspace-new').click();
     await current.locator('.addbtn').click();
     const form = current.locator('.newform');
     await form.locator('[name=executor]').selectOption('remote-ctf');

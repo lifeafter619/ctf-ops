@@ -7,13 +7,17 @@
 
 ```
 console.js（Node ≥ 24，零 npm 依赖，监听 0.0.0.0:7891）
- ├─ zcclient：常驻子进程 node zcode.cjs app-server（stdio 行 JSON）
- ├─ indexer：node:sqlite 直写桌面端任务索引（tasks-index.sqlite）
+ ├─ zcclient / desktop-client：连接本机 zcode 桌面的原生会话与模型服务
+ ├─ indexer：原生标题同步；保留旧 headless 索引实现
  ├─ upload：附件流式落盘 tasks/<题名>/
- └─ RemoteCliExecutor ×N：SSH 桥接远端 zcode 原生会话（一回合一进程）
+ └─ 远程项目：桌面原生项目服务执行，SSH 同步附件与规则
 ```
 
 ### 1.1 执行器路由（多执行器）
+
+当前默认入口通过本机 `9231` 调试端口连接桌面宿主，使用其原生服务保存完整会话和工具历史。`start-console.ps1` 为新启动的桌面版启用该端口，不终止已有桌面工作。原生远程项目按 `hosts` / `projects` / `project_roots` 的主机、用户名、端口、绝对根目录唯一匹配，再使用精确 `workspaceIdentity`，禁止仅凭目录名选择远程服务。
+
+断开控制台连接不会终止桌面中的回合；恢复时重新订阅并读取原生状态。`review` / `solved` 也恢复跟踪，以接收待完成回合及操作员后续动作。下面关于 stdio 子进程与 SSH 进程组的说明适用于保留的 headless 路径。
 
 2026-11-08 后续审计起，自建 Claude/Codex 暂停：`PAUSED_REMOTE_ENGINES` 是代码内暂停边界，不提供配置开关。实例启动、探活、项目选项只启用 zcode；派发/续喂拒绝暂停引擎，历史队列出队回退。`savedExecutors` 保留完整配置，运行视图过滤暂停引擎；混合配置不能把旧 Claude/Codex 会话静默改成 zcode。以下旧引擎解析说明仅供维护保留代码。
 
@@ -29,7 +33,11 @@ console.js（Node ≥ 24，零 npm 依赖，监听 0.0.0.0:7891）
 
 ## 2. 状态机与并发闸
 
-`draft → queued → running ⇄ idle → solved`；任意时刻可 `failed`（手动停止）/ `interrupted`（会话消亡）。
+`draft → queued → running ⇄ idle → review → solved`；可 `failed`（手动停止）/ `interrupted`（会话消亡）。
+
+模型输出的 `FLAG:` / `CANDIDATE:` 只生成候选；操作员判定绑定 `sessionId` 与 `verdictRevision`。正确判定持久化成功后才发 `flag` SSE，按配置安排 WP；错误判定安排原会话纠正。后续动作发送前保存唯一输入标识，超时/断连记 `uncertain`，原生用户消息中的完整输入回执可确认送达；无法确认时只允许操作员明确重试。实际解题时间与待确认、排队、WP 时间分开累计。
+
+原生回执通过桌面 `conversationRowsRangeV4` 读取最近 200 行，仅 `userInput` 可证明送达，助手回显不算；读取失败或超出窗口时保留不确定状态。安装版本的旧 `readSessionMessages` 校验器与 CLI 消息格式不兼容，因此使用桌面自己的历史投影，不改写核心会话数据库。
 
 - 初始化和实际运行中的回合占并发槽；输出 flag 后回合尚未结束时仍占槽。回合结束后的 idle/solved/failed/interrupted 不占；续喂不受闸限制。
 - running 占满时新派发进 FIFO 队列；app-server 恢复时直接唤醒队列并通知页面，避免累积轮询定时器。
