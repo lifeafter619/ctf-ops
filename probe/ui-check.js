@@ -63,7 +63,8 @@ async (page) => {
   await page.locator('#toasts .toast').first().waitFor();
   check(await page.locator('#health').isVisible(), 'initial state failure must leave a persistent, actionable recovery message');
   await page.evaluate(() => document.querySelector('#health-retry').click());
-  await page.locator('#workspace-work').click();
+  check(await page.locator('#composer').isVisible() && await page.locator('#task-tools').isVisible(), 'wide layout must keep entry and tasks visible side by side');
+  await page.evaluate(() => setWorkspace('work')); // narrow viewports later in this run start on the task pane
   const paintedBeforeModels = await page.locator('.card').first().waitFor({ state: 'visible', timeout: 1000 }).then(() => true, () => false);
   check(paintedBeforeModels, 'initial task rendering must not wait for model discovery');
   if (paintedBeforeModels) {
@@ -76,15 +77,15 @@ async (page) => {
     });
     check(preserved?.providerId === 'saved-provider' && preserved?.modelId === 'saved-model', 'slow model discovery must preserve an existing override when changing reasoning');
     await page.evaluate(() => {
-      const card = els.get(ST.challenges[0].id); card.querySelector('.adv').open = true;
-      card.querySelector('[name=mp]').focus();
+      const card = els.get(ST.challenges[0].id); card.querySelector('[aria-label="展开或收起题目详情"]').click();
+      card.querySelector('.adv').open = true; card.querySelector('[name=mp]').focus();
     });
   }
   releaseModels();
   if (paintedBeforeModels) {
     await page.waitForFunction(() => MODELS.length > 0);
     check(await page.locator('.card[data-cid="c_000000"] [name=mp]').inputValue() === 'saved-provider', 'loading model options must preserve a focused provider selection');
-    await page.evaluate(() => { document.activeElement.blur(); els.get(ST.challenges[0].id).querySelector('.adv').open = false; });
+    await page.evaluate(() => { document.activeElement.blur(); const card = els.get(ST.challenges[0].id); card.querySelector('.adv').open = false; card.querySelector('[aria-label="展开或收起题目详情"]').click(); });
   }
   await page.waitForSelector('.card');
   const identity = await page.evaluate(async () => { const c = ST.challenges[0]; await fetchState(); return ST.challenges[0] === c; });
@@ -139,7 +140,7 @@ async (page) => {
       termMark(c, 'sus', i + ':' + 'x'.repeat(512));
       renderTermInc(t, body);
     }
-    return body.textContent.length <= TERM_CAP_CHARS && !body.textContent.includes('⚑ 疑似 0:xxx') && body.textContent.includes('1799:xxx');
+    return body.textContent.length <= TERM_CAP_CHARS && !body.textContent.includes('疑似 0:xxx') && body.textContent.includes('1799:xxx');
   });
   check(boundedTerminalDOM, 'terminal trimming must remove old DOM as well as stored markers');
   const hasFilters = await page.locator('#task-search').count();
@@ -608,34 +609,19 @@ async (page) => {
   check(quickUploads.retained, 'failed quick uploads must retain their files and description for retry');
   check(quickUploads.retriedSameTask && quickUploads.recovered, 'retrying failed quick uploads must reuse the created challenge without resending successful files');
   check(quickUploads.focused, 'quick entry must return keyboard focus to the title after its controls are enabled');
-  const singleEntryFrozen = await page.evaluate(async () => {
-    const original = window.fetch; showNewForm('web');
-    const form = document.querySelector('.col[data-bid="web"] .newform'); let release;
-    window.fetch = (url, options) => url === '/api/challenges' ? new Promise(resolve => release = resolve) : original(url, options);
-    try {
-      form.querySelector('[name=title]').value = 'fixture single entry';
-      const submit = form.querySelector('[name=ok]').onclick();
-      const frozen = [...form.querySelectorAll('input,textarea,button')].every(control => control.disabled);
-      release(new Response('{"challenge":{"id":"c_abcdef"}}', { headers: { 'Content-Type': 'application/json' } }));
-      await submit;
-      return frozen && [...form.querySelectorAll('input,textarea,button')].every(control => !control.disabled);
-    } finally { window.fetch = original; form.remove(); }
-  });
-  check(singleEntryFrozen, 'single entry must freeze fields and navigation while submitting, then restore them');
   const bulkEntryFrozen = await page.evaluate(async () => {
-    const original = window.fetch; showNewForm('web');
-    const form = document.querySelector('.col[data-bid="web"] .newform');
-    renderBulkForm(form, 'web', ST.boards.find(b => b.id === 'web')); let release;
+    const original = window.fetch, form = document.querySelector('#composer'); let release;
+    form.querySelector('.bulk').open = true;
     window.fetch = (url, options) => url === '/api/challenges' ? new Promise(resolve => release = resolve) : original(url, options);
     try {
       const textarea = form.querySelector('[name=bulk]'); textarea.value = 'fixture bulk entry';
-      const submit = form.querySelector('[name=go]').onclick();
+      const submit = form.querySelector('[name=bulk-go]').onclick();
       const frozen = [...form.querySelectorAll('textarea,button')].every(control => control.disabled);
       release(new Response('{"error":"fixture bulk failure"}', { status: 503, headers: { 'Content-Type': 'application/json' } }));
       await submit;
       return frozen && textarea.value === 'fixture bulk entry' && [...form.querySelectorAll('textarea,button')].every(control => !control.disabled)
         && document.activeElement === textarea;
-    } finally { window.fetch = original; form.remove(); }
+    } finally { window.fetch = original; form.querySelector('[name=bulk]').value = ''; form.querySelector('.bulk').open = false; }
   });
   check(bulkEntryFrozen, 'bulk import must freeze text and navigation while submitting, then preserve failed rows and restore focus');
   await page.locator('#workspace-work').click();

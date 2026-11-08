@@ -802,7 +802,7 @@ test('split Unicode survives a partial disk write and repeated pending flushes',
   assert.deepEqual(fs.readFileSync(file), Buffer.concat([before, Buffer.from('汉🙂')]));
 });
 
-for (const ending of ['turn', 'death', 'SIGINT', 'SIGTERM', 'uncaughtException']) {
+for (const ending of ['turn', 'death', 'SIGINT', 'SIGTERM', 'SIGHUP', 'uncaughtException']) {
   test(`pending Unicode is finalized on ${ending}`, async t => {
     const app = harness(t), c = app.add('unicode-final');
     await app.dispatchChallenge(c, true); app.flushAllLogs();
@@ -1622,6 +1622,35 @@ test('partial custom-field edits preserve other fields and validate the merged v
   assert.equal((await api(app, 'PUT', base, { extra: { target: '' } })).status, 400);
   assert.equal(c.extra.target, 'new target');
   assert.equal(c.extra.hint, 'new hint');
+});
+
+test('legacy cards can fill several newly required fields one edit at a time', async t => {
+  const app = harness(t), c = app.add('required-backfill');
+  app.store.boards.find(b => b.id === c.boardId).fields.push(
+    { key: 'first', label: 'First', required: true }, { key: 'second', label: 'Second', required: true });
+  const base = `/api/challenges/${c.id}`;
+  assert.equal((await api(app, 'PUT', base, { extra: { first: 'one' } })).status, 200, 'an unrelated missing required field must not block this edit');
+  assert.equal((await api(app, 'PUT', base, { extra: { second: 'two' } })).status, 200);
+  assert.equal((await api(app, 'PUT', base, { extra: { second: ' ' } })).status, 400, 'a submitted required field still cannot be blank');
+  assert.equal(c.extra.first, 'one'); assert.equal(c.extra.second, 'two');
+});
+
+test('an unconvertible edit value fails before the task directory is renamed', async t => {
+  const app = harness(t), c = app.add('atomic-rename');
+  const response = await api(app, 'PUT', `/api/challenges/${c.id}`, { title: 'atomic-renamed', desc: { toString: 0 } });
+  assert.ok(response.status >= 400);
+  assert.equal(c.title, 'atomic-rename'); assert.equal(c.dir, 'atomic-rename');
+  assert.ok(fs.existsSync(path.join(app.root, 'tasks', 'atomic-rename')) && !fs.existsSync(path.join(app.root, 'tasks', 'atomic-renamed')));
+});
+
+test('native remote project lookup failures reject instead of throwing synchronously', async t => {
+  const app = harness(t), c = app.add('native-unresolved');
+  app.store.config.executors = [{ type: 'ssh', id: 'remote-ctf', user: 'ctf', host: 'fixture', port: 22, engines: ['zcode'], maxSlots: 1, remoteRoot: '/opt/remote-ctf' }];
+  c.executor = 'remote-ctf'; c.sessionId = 'sess_native_unresolved';
+  app.zc.desktop = { workspaces: new Map(), request: async () => ({ result: {} }) };
+  let pending;
+  assert.doesNotThrow(() => { pending = app.ZcClient.prototype.req.call(app.zc, 'session/rename', { sessionId: c.sessionId, title: 'x' }); });
+  await assert.rejects(pending, error => error.status === 409);
 });
 
 test('failed subscription aborts dispatch and preserves previous task state', async t => {
@@ -3481,6 +3510,13 @@ test('the query token authenticates exactly like the bearer header', async t => 
   assert.equal(await rawGet(app, '/api/state?token=' + encodeURIComponent(token)), 200, 'the browser sends its token as a query parameter');
   assert.equal(await rawGet(app, '/api/state'), 401, 'no token at all is rejected');
   assert.equal(await rawGet(app, '/api/state?token=deadbeef'), 401, 'a wrong query token is rejected');
+  const write = await new Promise((resolve, reject) => {
+    const request = http.request({ host: '127.0.0.1', port: app.server.address().port, method: 'POST',
+      path: '/api/challenges?token=' + encodeURIComponent(token) }, res => { res.resume(); resolve(res.statusCode); });
+    request.on('error', reject); request.end('{"boardId":"web","title":"query-token-write"}');
+  });
+  assert.equal(write, 401, 'a token copied from a download link cannot authorize writes');
+  assert.ok(!app.store.challenges.some(c => c.title === 'query-token-write'));
 });
 
 test('a live SSE stream delivers events and forgets a closed client', async t => {

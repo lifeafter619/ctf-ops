@@ -106,10 +106,17 @@ module.exports = async page => {
     });
     check(oldModelResponse, 'an unauthorized response for an older token must not reopen login after a newer token was validated');
 
-    await current.evaluate(() => { showNewForm('web'); document.querySelector('.newform [name=title]').value = 'Created after schema change'; });
+    await current.evaluate(() => { document.querySelector('#composer [name=title]').value = 'Created after schema change'; document.querySelector('#composer [name=qf_target]').focus(); });
     state.boards[0].fields.push({ key: 'added', label: 'Added' });
-    await current.evaluate(async () => { await fetchState(true); await document.querySelector('.newform [name=ok]').onclick(); });
-    check(posts === 1, 'an open entry form must still submit after a board gains an optional field');
+    const schemaRefresh = await current.evaluate(async () => {
+      await fetchState(true);
+      const kept = document.querySelector('#composer [name=title]').value === 'Created after schema change'
+        && document.activeElement === document.querySelector('#composer [name=qf_target]') && !!document.querySelector('#composer [name=qf_added]');
+      await qSubmit(document.querySelector('#composer'));
+      return kept;
+    });
+    check(schemaRefresh, 'a board field change must add the field to the open composer while keeping its text and focus');
+    check(posts === 1, 'the composer must still submit after a board gains an optional field');
 
     const specialFields = JSON.parse(await current.evaluate(async () => {
       const board = ST.boards[0], previousFields = board.fields, original = window.fetch;
@@ -140,11 +147,7 @@ module.exports = async page => {
       try {
         syncCards();
         const empty = keys.every(key => els.get(ST.challenges[0].id).querySelector(`[name="x_${key}"]`).value === '');
-        const single = document.createElement('div'); renderSingleForm(single, board.id, board);
-        single.querySelector('[name=title]').value = 'Single special fields';
-        for (const key of keys) single.querySelector(`[name="x_${key}"]`).value = 'single-' + key;
-        await single.querySelector('[name=ok]').onclick();
-        const quick = buildQuickCard(board);
+        const quick = document.querySelector('#composer'); renderQuickFields(quick, board);
         quick.querySelector('[name=title]').value = 'Quick special fields';
         for (const key of keys) quick.querySelector(`[name="qf_${key}"]`).value = 'quick-' + key;
         qAddFiles(quick, [new File(['fixture'], 'source.txt')]);
@@ -155,19 +158,19 @@ module.exports = async page => {
         window.prompt = () => { prompts++; return 'transfer-value'; };
         const select = els.get(challenge.id).querySelector('.detail [name=board]'); select.value = destination.id;
         await select.onchange({ target: select });
-        return JSON.stringify({ empty, single: created[0]?.extra, quick: created[1]?.extra, retry: updated[0]?.extra, prompts, transferred });
+        return JSON.stringify({ empty, quick: created[0]?.extra, retry: updated[0]?.extra, prompts, transferred });
       } finally {
         window.fetch = original; window.prompt = originalPrompt; board.fields = previousFields;
-        destination.fields = destinationFields; Object.assign(challenge, previousChallenge); syncCards();
+        destination.fields = destinationFields; Object.assign(challenge, previousChallenge);
+        const quick = document.querySelector('#composer'); delete quick._createdChallenge; delete quick._submittedFields;
+        quick._fieldValues?.clear(); syncBoards(); syncCards();
       }
     }));
     check(specialFields.empty, 'missing custom fields must display empty values instead of inherited prototype properties');
-    check(specialFields.single?.constructor === 'single-constructor' && specialFields.single?.['__proto__'] === 'single-__proto__', 'single entry must submit prototype-named fields as ordinary own properties');
-    check(specialFields.quick?.constructor === 'quick-constructor' && specialFields.quick?.['__proto__'] === 'quick-__proto__', 'quick entry must submit prototype-named fields as ordinary own properties');
+    check(specialFields.quick?.constructor === 'quick-constructor' && specialFields.quick?.['__proto__'] === 'quick-__proto__', 'the composer must submit prototype-named fields as ordinary own properties');
     check(specialFields.retry?.['__proto__'] === 'retry-proto', 'retrying an upload must preserve edits to prototype-named fields');
     check(specialFields.prompts === 2 && specialFields.transferred?.extra?.['__proto__'] === 'transfer-value', 'board transfers must collect missing required prototype-named fields');
 
-    await current.locator('#workspace-work').click();
     const attachmentFlow = await current.evaluate(async () => {
       const c = ST.challenges[0], card = els.get(c.id), original = window.fetch;
       const calls = [], releases = [];
@@ -211,7 +214,7 @@ module.exports = async page => {
     check(attachmentFlow.retryFocus, 'background state refreshes must preserve keyboard focus on attachment retry controls');
 
     const dropped = await current.evaluate(async () => {
-      const c = ST.challenges[0], card = els.get(c.id), board = ST.boards[0], quick = buildQuickCard(board);
+      const c = ST.challenges[0], card = els.get(c.id), quick = document.querySelector('#composer');
       const original = window.fetch, uploaded = [];
       window.fetch = (url, options) => {
         if (url === '/api/challenges/' + c.id + '/attachments') {
@@ -237,18 +240,19 @@ module.exports = async page => {
         const transfer = new DataTransfer(); transfer.items.add(new File(['binary payload'], '附件.zip'));
         quick.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: transfer }));
         card.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: transfer }));
+        const quickFile = qfiles.get(quick)?.[0]?.name;
         const outside = new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: transfer });
-        document.querySelector('h1').dispatchEvent(outside);
+        document.querySelector('#boards').dispatchEvent(outside);
         await new Promise(resolve => setTimeout(resolve, 20));
         return { textPreserved: !text.defaultPrevented && !quickText.defaultPrevented, rejected,
-          quickFile: qfiles.get(quick)?.[0]?.name, uploaded, hint: document.querySelector('#toasts').textContent.includes('ZIP'),
-          outsideBlocked: outside.defaultPrevented && document.querySelector('#toasts').textContent.includes('对应题目卡片') };
-      } finally { window.fetch = original; }
+          quickFile, uploaded, hint: document.querySelector('#toasts').textContent.includes('ZIP'),
+          outsideRouted: outside.defaultPrevented && qfiles.get(quick)?.length === 2 && uploaded.length === 1 };
+      } finally { window.fetch = original; qfiles.set(quick, []); renderQAtts(quick); }
     });
     check(dropped.textPreserved, 'dragging text into task descriptions must retain native text drop behavior');
     check(dropped.rejected && dropped.hint, 'folder drops must explain ZIP preparation without queueing or uploading a fake file');
     check(dropped.quickFile === '附件.zip' && dropped.uploaded.join() === '附件.zip', 'actual file drops must target the selected quick-entry or existing task card');
-    check(dropped.outsideBlocked, 'dropping files outside a task card must prevent navigation and explain where to drop them');
+    check(dropped.outsideRouted, 'dropping files outside any task card must prevent navigation and attach them to the composer');
 
     const attachmentQueues = await current.evaluate(async () => {
       const c = ST.challenges[0], card = els.get(c.id), original = window.fetch;
@@ -282,9 +286,8 @@ module.exports = async page => {
 
     const quickAttachmentGuard = await current.evaluate(async () => {
       const c = ST.challenges[0], board = ST.boards[0], original = window.fetch;
-      const previousSlots = board.slots, previousVisible = board.visible;
-      board.slots = 1; syncBoards();
-      const form = document.querySelector('.col[data-bid="web"] .qcard');
+      const previousVisible = board.visible;
+      const form = document.querySelector('#composer');
       form.querySelector('[name=title]').value = 'quick attachment guard';
       qAddFiles(form, [new File(['q'], 'quick.zip')]);
       let release;
@@ -295,10 +298,8 @@ module.exports = async page => {
         while (!release) await new Promise(resolve => setTimeout(resolve, 0));
         refreshCardShell(c);
         const activeBlocked = els.get(c.id).querySelector('[name=go]').disabled;
-        board.slots = 0; syncBoards(); refreshCardShell(c);
-        const reducedBlocked = form.isConnected && attachmentsPending(c) && els.get(c.id).querySelector('[name=go]').disabled;
         board.visible = false; syncBoards(); refreshCardShell(c);
-        const hiddenBlocked = attachmentsPending(c) && els.get(c.id).querySelector('[name=go]').disabled;
+        const hiddenBlocked = attachmentsPending(c) && els.get(c.id).querySelector('[name=go]').disabled && form.dataset.bid === board.id;
         release(new Response('{"error":"fixture failure"}', { status: 503 })); await pending;
         board.visible = true; syncBoards(); refreshCardShell(c);
         const retryAccessible = form.isConnected && !!form.querySelector('.attrow .x');
@@ -311,11 +312,16 @@ module.exports = async page => {
         qAddFiles(form, [new File(['later'], 'later.zip')]);
         const addedBlocks = attachmentsPending(c) && els.get(c.id).querySelector('[name=go]').disabled;
         form.querySelector('.attrow .x').click();
-        return { activeBlocked, failedBlocked, reducedBlocked, hiddenBlocked, retryAccessible, removedUnblocks, addedBlocks };
-      } finally { window.fetch = original; form.remove(); board.slots = previousSlots; board.visible = previousVisible; syncBoards(); refreshCardShell(c); }
+        return { activeBlocked, failedBlocked, hiddenBlocked, retryAccessible, removedUnblocks, addedBlocks };
+      } finally {
+        window.fetch = original; board.visible = previousVisible;
+        const resetComposer = form => { delete form._createdChallenge; delete form._submittedFields; qfiles.set(form, []); renderQAtts(form);
+        form.querySelectorAll('[name=title],[name=desc],[name=hint],[name^=qf_]').forEach(input => input.value = ''); };
+        resetComposer(form); syncBoards(); refreshCardShell(c);
+      }
     });
     check(quickAttachmentGuard.activeBlocked && quickAttachmentGuard.failedBlocked, 'quick-created cards must not dispatch while their entry form has active or failed attachments');
-    check(quickAttachmentGuard.reducedBlocked && quickAttachmentGuard.hiddenBlocked && quickAttachmentGuard.retryAccessible, 'reducing slots or hiding boards must retain active or failed quick attachments and their retry access');
+    check(quickAttachmentGuard.hiddenBlocked && quickAttachmentGuard.retryAccessible, 'hiding the composer board must keep its category, active or failed attachments and retry access');
     check(quickAttachmentGuard.removedUnblocks, 'removing the final failed quick attachment must immediately restore task dispatch');
     check(quickAttachmentGuard.addedBlocks, 'adding files to an already-created quick form must restore its attachment guard');
 
@@ -324,9 +330,9 @@ module.exports = async page => {
       const results = [];
       try {
         for (const duringUpload of [false, true]) {
-          ST.boards = previousBoards; const board = ST.boards[0], previousSlots = board.slots;
-          c.boardId = board.id; board.slots = 1; syncBoards(); syncCards();
-          const form = document.querySelector('.col[data-bid="web"] .qcard');
+          ST.boards = previousBoards; const board = ST.boards[0];
+          c.boardId = board.id; syncBoards(); syncCards();
+          const form = document.querySelector('#composer');
           form.querySelector('[name=title]').value = 'removed board upload'; qAddFiles(form, [new File(['q'], 'board.zip')]);
           let release, releaseCard;
           window.fetch = (url, options) => url === '/api/challenges' ? Promise.resolve(new Response(JSON.stringify({ challenge: { id: c.id } })))
@@ -341,16 +347,17 @@ module.exports = async page => {
           const guarded = attachmentsPending(c) && els.get(c.id).querySelector('[name=go]').disabled;
           if (duringUpload) { release(new Response('{"error":"fixture failure"}', { status: 503 })); await pending; }
           if (cardUpload) { releaseCard(new Response('{"ok":true}')); await cardUpload; }
-          const retry = els.get(c.id).querySelector('[name=retry-upload]');
-          const retained = failedUploads.get(c.id)?.[0]?.name === 'board.zip' && !!retry;
-          els.get(c.id).querySelector('.upload-state .x')?.click();
+          const retained = qfiles.get(form)?.[0]?.name === 'board.zip' && !!form.querySelector('.attrow .x') && form.dataset.bid === 'misc';
+          form.querySelector('.attrow .x')?.click();
           results.push({ guarded, retained, unblocked: !attachmentsPending(c) && !els.get(c.id).querySelector('[name=go]').disabled });
-          board.slots = previousSlots;
+          const resetComposer = form => { delete form._createdChallenge; delete form._submittedFields; qfiles.set(form, []); renderQAtts(form);
+        form.querySelectorAll('[name=title],[name=desc],[name=hint],[name^=qf_]').forEach(input => input.value = ''); };
+          resetComposer(form);
         }
       } finally { window.fetch = original; ST.boards = previousBoards; c.boardId = previousBoardId; failedUploads.delete(c.id); syncBoards(); syncCards(); }
       return results;
     });
-    check(removedBoards.every(r => r.guarded && r.retained && r.unblocked), 'deleting a transferred task\'s original board must preserve active and failed quick attachments on the surviving task');
+    check(removedBoards.every(r => r.guarded && r.retained && r.unblocked), 'deleting the composer\'s board must keep its failed attachments guarding the surviving task until removed');
 
     const lateAttachments = await current.evaluate(async () => {
       const c = ST.challenges[0], original = window.fetch, originalConfirm = window.confirm, card = els.get(c.id);
@@ -860,16 +867,26 @@ module.exports = async page => {
       try {
         for (const value of [undefined, { writeText: async () => { throw new Error('clipboard denied'); } }]) {
           Object.defineProperty(navigator, 'clipboard', { configurable: true, value });
-          const input = document.querySelector('#d-body [name=tk]');
-          input.value = 'masked';
-          let error = '';
-          try { await document.querySelector('#d-body [name=copy]').onclick(); } catch (e) { error = e.message; }
-          results.push(!error && input.value === TOKEN && input.selectionStart === 0 && input.selectionEnd === TOKEN.length);
+          for (const works of [true, false]) {
+            let copied = null;
+            // LAN http 页面没有 clipboard API:先走 execCommand,仍失败才选中文本让用户 Ctrl+C
+            document.execCommand = command => {
+              const area = document.activeElement;
+              if (command === 'copy' && works) copied = area.value.slice(area.selectionStart, area.selectionEnd);
+              return works;
+            };
+            const input = document.querySelector('#d-body [name=tk]');
+            input.value = 'masked';
+            let error = '';
+            try { await document.querySelector('#d-body [name=copy]').onclick(); } catch (e) { error = e.message; }
+            results.push(!error && (works ? copied === TOKEN && input.value === 'masked'
+              : input.value === TOKEN && input.selectionStart === 0 && input.selectionEnd === TOKEN.length));
+          }
         }
-      } finally { if (saved) Object.defineProperty(navigator, 'clipboard', saved); else delete navigator.clipboard; }
+      } finally { delete document.execCommand; if (saved) Object.defineProperty(navigator, 'clipboard', saved); else delete navigator.clipboard; }
       return results;
     });
-    check(clipboard.every(Boolean), 'copying a token must offer selected text when the clipboard API is absent or denied');
+    check(clipboard.every(Boolean), 'copying a token must fall back to execCommand, then to selected text, when the clipboard API is absent or denied');
 
     const resetAuthorization = await current.evaluate(async () => {
       await openDrawer(); await renderDrawer('sys');

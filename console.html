@@ -3,303 +3,312 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
 <title>CTF OPS · 调度台</title>
 <style>
-/* ================= 主题:深色默认 · 浅色覆盖 · 跟随系统 ================= */
+/* ================= 主题:浅色默认 · 深色覆盖 · 跟随系统 ================= */
 :root{
-  --bg0:#141210; --bg1:#1c1915; --bg2:#241f17; --bg3:#100e0a;
-  --line:#2d2820; --line2:#453d2b;
-  --tx:#eae4d4; --dim:#b9af9b; --faint:#a69b85;
-  --acc:#e8a33d; --acc-ink:#1c1405;
-  --c-draft:#9a927e; --c-queued:#e3c14f; --c-running:#5fc98a; --c-idle:#56b8c9;
-  --c-solved:#ffd166; --c-failed:#e2604f; --c-interrupted:#e08a4a;
-  --mono:"Cascadia Mono",Consolas,"Courier New",monospace;
-  --sans:Bahnschrift,"Segoe UI","Microsoft YaHei UI",sans-serif;
-  color-scheme:dark;
+  --bg0:#f6f6f7; --bg1:#fff; --bg2:#fff; --bg3:#f1f1f3;
+  --line:#e4e4e7; --line2:#d4d4d8;
+  --tx:#09090b; --dim:#52525b; --faint:#6b6b74;
+  --acc:#09090b; --acc-ink:#fff; --focus:#2563eb; --ring:rgba(37,99,235,.18);
+  --c-draft:#a1a1aa; --c-queued:#d97706; --c-running:#2563eb; --c-idle:#52525b; --c-review:#c2410c;
+  --c-solved:#15803d; --c-failed:#dc2626; --c-interrupted:#dc2626;
+  --flag:#fde047; --flag-ink:#09090b;
+  --mono:"Cascadia Mono",Consolas,ui-monospace,monospace;
+  --sans:system-ui,"Segoe UI","PingFang SC","Microsoft YaHei UI",sans-serif;
+  color-scheme:light;
 }
-@media (prefers-color-scheme: light){
-  :root:not([data-theme="dark"]){
-    --bg0:#eee8da; --bg1:#f7f3e8; --bg2:#fffdf5; --bg3:#e9e2d0;
-    --line:#d8cdb4; --line2:#bfb08a;
-    --tx:#2b261b; --dim:#625847; --faint:#73664f;
-    --acc:#94600d; --acc-ink:#fffdf5;
-    --c-draft:#73664f; --c-queued:#846314; --c-running:#216b40; --c-idle:#246d7b;
-    --c-solved:#865b0a; --c-failed:#b84438; --c-interrupted:#99581e;
-    color-scheme:light;
+@media (prefers-color-scheme: dark){
+  :root:not([data-theme="light"]){
+    --bg0:#09090b; --bg1:#121214; --bg2:#0c0c0e; --bg3:#1c1c1f;
+    --line:#26262a; --line2:#3a3a40;
+    --tx:#fafafa; --dim:#a1a1aa; --faint:#8e8e98;
+    --acc:#fafafa; --acc-ink:#09090b; --focus:#60a5fa; --ring:rgba(96,165,250,.28);
+    --c-draft:#71717a; --c-queued:#f59e0b; --c-running:#3b82f6; --c-idle:#a1a1aa; --c-review:#fb923c;
+    --c-solved:#22c55e; --c-failed:#f87171; --c-interrupted:#f87171;
+    color-scheme:dark;
   }
 }
-:root[data-theme="light"]{
-  --bg0:#eee8da; --bg1:#f7f3e8; --bg2:#fffdf5; --bg3:#e9e2d0;
-  --line:#d8cdb4; --line2:#bfb08a;
-  --tx:#2b261b; --dim:#625847; --faint:#73664f;
-  --acc:#94600d; --acc-ink:#fffdf5;
-  --c-draft:#73664f; --c-queued:#846314; --c-running:#216b40; --c-idle:#246d7b;
-  --c-solved:#865b0a; --c-failed:#b84438; --c-interrupted:#99581e;
-  color-scheme:light;
+:root[data-theme="dark"]{
+  --bg0:#09090b; --bg1:#121214; --bg2:#0c0c0e; --bg3:#1c1c1f;
+  --line:#26262a; --line2:#3a3a40;
+  --tx:#fafafa; --dim:#a1a1aa; --faint:#8e8e98;
+  --acc:#fafafa; --acc-ink:#09090b; --focus:#60a5fa; --ring:rgba(96,165,250,.28);
+  --c-draft:#71717a; --c-queued:#f59e0b; --c-running:#3b82f6; --c-idle:#a1a1aa; --c-review:#fb923c;
+  --c-solved:#22c55e; --c-failed:#f87171; --c-interrupted:#f87171;
+  color-scheme:dark;
 }
 *{box-sizing:border-box;margin:0;padding:0}
 [hidden]{display:none!important}
 html,body{height:100%}
 body{background:var(--bg0);color:var(--tx);font:14px/1.5 var(--sans);overflow:hidden;display:flex;flex-direction:column;height:100dvh}
-::selection{background:rgba(232,163,61,.35)}
+::selection{background:var(--ring)}
 button{font:inherit;color:inherit;background:none;border:0;cursor:pointer}
-input,textarea,select{font:inherit;color:var(--tx);background:var(--bg2);border:1px solid var(--line);border-radius:5px;padding:7px 9px;outline:0;width:100%;min-width:0;min-height:36px}
-input:focus,textarea:focus,select:focus{border-color:var(--acc)}
-input[type="checkbox"]{width:18px;min-height:18px;accent-color:var(--acc);flex:none}
-.checkrow{display:flex;align-items:center;gap:9px;cursor:pointer}
-button:focus-visible,input:focus-visible,textarea:focus-visible,select:focus-visible,[tabindex]:focus-visible,summary:focus-visible{outline:2px solid var(--acc);outline-offset:3px}
-button:disabled{opacity:.5;cursor:not-allowed}
-input::placeholder,textarea::placeholder{color:var(--faint)}
-textarea{resize:vertical;min-height:44px}
-::-webkit-scrollbar{width:9px;height:9px}
-::-webkit-scrollbar-thumb{background:var(--line2);border-radius:5px;border:2px solid var(--bg0)}
+input,textarea,select{font:inherit;color:var(--tx);background:var(--bg2);border:1px solid var(--line2);border-radius:6px;padding:6px 10px;outline:0;width:100%;min-width:0;min-height:34px}
+input:focus,textarea:focus,select:focus{border-color:var(--focus);box-shadow:0 0 0 3px var(--ring)}
+input[type="checkbox"]{width:16px;min-height:16px;accent-color:var(--tx);flex:none}
+.checkrow{display:flex;align-items:center;gap:8px;cursor:pointer}
+button:focus-visible,[tabindex]:focus-visible,summary:focus-visible,a:focus-visible{outline:2px solid var(--focus);outline-offset:2px}
+button:disabled{opacity:.45;cursor:not-allowed}
+input::placeholder,textarea::placeholder{color:var(--faint);opacity:1}
+textarea{resize:vertical;min-height:40px}
+kbd{font:10.5px/1.4 var(--mono);color:var(--faint);border:1px solid var(--line2);border-radius:4px;padding:0 4px}
+::-webkit-scrollbar{width:10px;height:10px}
+::-webkit-scrollbar-thumb{background:var(--line2);border-radius:6px;border:3px solid transparent;background-clip:padding-box}
 ::-webkit-scrollbar-track{background:transparent}
+.hint{font-size:11.5px;color:var(--faint);font-weight:400}
+.mono{font-family:var(--mono)}
+code{font:11px var(--mono);background:var(--bg3);border:1px solid var(--line);border-radius:4px;padding:0 4px}
+.linkish{color:var(--focus);text-decoration:underline;cursor:pointer}
 
 /* ---------- 顶栏 ---------- */
-#top{min-height:64px;display:flex;flex-wrap:wrap;align-items:center;gap:12px;padding:12px 20px;border-bottom:1px solid var(--line);background:var(--bg1);flex:none}
-.top-actions{display:flex;gap:8px;align-items:center;margin-left:12px}
-#brand{display:flex;align-items:baseline;gap:9px;white-space:nowrap}
-#brand b{font-size:15px;letter-spacing:.14em;font-weight:700}
-#brand b i{color:var(--acc);font-style:normal}
-#brand span{font-size:11px;color:var(--faint);letter-spacing:.08em}
-#srv-dot{width:7px;height:7px;border-radius:50%;background:var(--c-failed);flex:none}
-#srv-dot.ok{background:var(--c-running)}
-#connection-label{font-size:12px;color:var(--dim)}
-#health{display:flex;align-items:center;gap:12px;padding:9px 20px;background:var(--bg2);border-bottom:1px solid var(--line2);color:var(--c-failed);flex:none}
+#top{min-height:52px;display:flex;flex-wrap:wrap;align-items:center;gap:8px 16px;padding:8px 20px;background:var(--bg1);border-bottom:1px solid var(--line);flex:none}
+#brand{font-weight:800;font-size:15px;letter-spacing:.08em;white-space:nowrap}
+#brand i{font-style:normal;color:var(--faint)}
+#conn{display:flex;align-items:center;gap:7px;font-size:12px;color:var(--dim);white-space:nowrap}
+#srv-dot{width:8px;height:8px;border-radius:50%;background:var(--c-failed);flex:none}
+#srv-dot.ok{background:var(--c-solved)}
+#stats{display:flex;gap:16px;margin-left:auto;font-size:12px;color:var(--dim);white-space:nowrap}
+#stats b{font:600 13px var(--mono);color:var(--tx);margin-left:5px}
+#stats .s-run b{color:var(--c-running)} #stats .s-flag b{color:var(--c-solved)}
+.top-actions{display:flex;gap:6px;align-items:center}
+.tbtn{display:inline-flex;align-items:center;justify-content:center;gap:6px;border:1px solid var(--line);border-radius:6px;padding:4px 10px;min-height:32px;min-width:32px;color:var(--dim);background:var(--bg1);font-size:12.5px;white-space:nowrap}
+.tbtn:hover{color:var(--tx);border-color:var(--line2);background:var(--bg3)}
+.tbtn.on{color:var(--tx);border-color:var(--tx)}
+.tbtn svg{width:16px;height:16px;flex:none}
+#health{display:flex;align-items:center;gap:12px;padding:8px 20px;background:color-mix(in srgb,var(--c-failed) 8%,var(--bg1));border-bottom:1px solid var(--line);color:var(--c-failed);font-size:13px;flex:none}
 #health span{flex:1;min-width:0;overflow-wrap:anywhere}
 .log-warning{font-size:12px;color:var(--c-failed);overflow-wrap:anywhere}
-#stats{display:flex;gap:16px;margin-left:auto;font-size:12px;color:var(--dim);white-space:nowrap}
-#stats b{font-family:var(--mono);color:var(--tx);font-weight:600;margin-left:5px}
-#stats .s-run b{color:var(--c-running)} #stats .s-flag b{color:var(--c-solved)}
-.tbtn{border:1px solid var(--line2);border-radius:5px;padding:7px 11px;min-height:36px;color:var(--dim);font-size:13px;white-space:nowrap}
-.tbtn:hover{color:var(--tx);border-color:var(--line2)}
-.tbtn.on{color:var(--acc);border-color:var(--acc)}
-#workspace-nav{display:flex;align-items:center;gap:20px;padding:14px 20px;background:var(--bg1);border-bottom:1px solid var(--line2);flex:none}
-.workspace-tabs{display:flex;gap:4px;padding:4px;background:var(--bg3);border:1px solid var(--line2);border-radius:8px}
-.workspace-tabs button{min-height:44px;padding:10px 24px;border-radius:5px;font-weight:700;color:var(--dim);white-space:nowrap}
-.workspace-tabs button[aria-selected="true"]{background:var(--acc);color:var(--acc-ink)}
-.workspace-tabs button:hover{box-shadow:inset 0 0 0 1px var(--acc)}
-#workspace-count{font:12px var(--mono);margin-left:8px;padding:2px 7px;border:1px solid currentColor;border-radius:10px}
-#workspace-hint{color:var(--dim);font-size:13px}
-#task-tools{display:flex;align-items:center;flex-wrap:wrap;gap:8px;padding:10px 20px;border-bottom:1px solid var(--line);background:var(--bg1);flex:none}
-#task-search{flex:1;min-width:180px;max-width:480px}
-#task-status{width:140px}
-#filter-count{font-size:12px;color:var(--dim);margin-left:auto;white-space:nowrap}
-#filter-empty{padding:16px 20px;color:var(--dim);border-bottom:1px solid var(--line)}
 
-/* ---------- 板块区 ---------- */
-#boards{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,340px),1fr));grid-auto-rows:max-content;gap:16px;padding:20px;overflow:auto;align-items:start;align-content:start;flex:1;min-height:0}
-.col{min-width:0;display:flex;flex-direction:column;background:var(--bg1);border:1px solid var(--line);border-radius:8px;overflow:hidden}
-.col-h{display:flex;align-items:center;gap:8px;padding:12px 14px;min-height:46px;cursor:pointer;user-select:none;border-bottom:1px solid var(--line)}
-.col-h:hover{background:var(--bg3)}
-.col-h .nm{font-size:12px;font-weight:700;letter-spacing:.14em;text-transform:uppercase;color:var(--dim)}
-.col-h .ct{font-family:var(--mono);font-size:11px;color:var(--faint);background:var(--bg2);border-radius:8px;padding:0 7px}
-.col-h .car{margin-left:auto;color:var(--faint);font-size:10px;transition:transform .18s}
+/* ---------- 布局:宽屏左右分栏(录入常驻),窄屏切换 ---------- */
+#workspace-nav{display:none}
+.workspace-tabs{display:flex;gap:4px;padding:3px;background:var(--bg3);border-radius:8px;width:100%}
+.workspace-tabs button{flex:1;min-height:40px;padding:6px 12px;border-radius:6px;font-weight:600;color:var(--dim);white-space:nowrap}
+.workspace-tabs button[aria-selected="true"]{background:var(--bg1);color:var(--tx);box-shadow:0 1px 2px rgba(0,0,0,.1)}
+#workspace-count{font:11px var(--mono);margin-left:6px;padding:0 6px;border-radius:9px;background:var(--line)}
+#app{flex:1;min-height:0;display:grid;grid-template-columns:minmax(340px,420px) minmax(0,1fr)}
+#entry{min-height:0;overflow-y:auto;background:var(--bg1);border-right:1px solid var(--line)}
+#work{min-width:0;min-height:0;display:flex;flex-direction:column}
+#task-tools{display:flex;align-items:center;flex-wrap:wrap;gap:8px;padding:10px 20px;border-bottom:1px solid var(--line);background:var(--bg1);flex:none}
+#task-search{flex:1;min-width:160px;max-width:420px}
+#task-status{width:130px}
+#filter-count{font-size:12px;color:var(--faint);margin-left:auto;white-space:nowrap}
+#filter-empty,#tasks-empty{padding:48px 20px;color:var(--faint);text-align:center}
+#boards{flex:1;min-height:0;overflow:auto;padding:16px 20px 28px;display:flex;flex-direction:column;gap:22px}
+
+/* ---------- 录入台 ---------- */
+#composer{padding:18px 20px 28px;display:flex;flex-direction:column;gap:12px;max-width:680px;margin:0 auto}
+.cmp-h{display:flex;align-items:center;gap:10px}
+.cmp-h h2{font-size:15px;font-weight:700}
+.cmp-h .checkrow{margin-left:auto;font-size:12px;color:var(--dim)}
+.cat-chips{display:flex;flex-wrap:wrap;gap:6px}
+.cat-chips:empty::before{content:"没有可用题型，请在设置 → 板块中添加或显示";font-size:12px;color:var(--c-failed)}
+.cat-chips button{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--line2);border-radius:999px;padding:3px 10px 3px 12px;min-height:30px;font-size:13px;font-weight:600;color:var(--dim);background:var(--bg1)}
+.cat-chips button:hover{color:var(--tx);border-color:var(--tx)}
+.cat-chips button[aria-checked="true"]{background:var(--acc);border-color:var(--acc);color:var(--acc-ink)}
+.cat-chips button[aria-checked="true"] kbd{color:inherit;border-color:currentColor;opacity:.6}
+.fld{display:flex;flex-direction:column;gap:4px;min-width:0}
+.fld>label{font-size:12px;font-weight:600;color:var(--dim);display:flex;align-items:baseline;gap:6px}
+#composer [name=title]{font-size:15px;font-weight:600;min-height:38px}
+#composer [name=desc]{min-height:118px}
+.q-row{display:flex;flex-direction:column;gap:12px}
+.q-row:empty{display:none}
+.dropzone{border:1.5px dashed var(--line2);border-radius:8px;color:var(--dim);font-size:13px;text-align:center;padding:16px 12px;cursor:pointer;background:var(--bg0)}
+.dropzone:hover{border-color:var(--tx);color:var(--tx)}
+.qcard.drag .dropzone,body.file-drag #composer .dropzone{border-style:solid;border-color:var(--focus);color:var(--focus);background:var(--ring)}
+.q-config{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px 10px;padding-top:12px;border-top:1px solid var(--line)}
+.q-config .model-field{grid-column:1/-1}
+.q-config .fld>label{font-weight:500}
+.q-actions{display:flex;gap:8px;position:sticky;bottom:0;z-index:1;margin:0 -20px;padding:10px 20px;background:var(--bg1);border-top:1px solid var(--line)}
+.q-actions .btn{min-height:42px}
+.q-actions [name=start]{flex:1}
+.entry-tip{font-size:11.5px;color:var(--faint);line-height:1.7}
+details.bulk{border-top:1px solid var(--line);padding-top:10px}
+details.bulk summary{font-size:12.5px;color:var(--dim);cursor:pointer}
+details.bulk[open] summary{margin-bottom:8px}
+.bulk-foot{display:flex;align-items:center;gap:8px;margin-top:8px}
+.bulk-foot .btn{margin-left:auto}
+
+/* ---------- 题目分组 ---------- */
+.col{min-width:0}
+.col-h{display:flex;align-items:center;gap:10px;padding:0 2px 10px;min-height:32px;cursor:pointer;user-select:none}
+.col-h .nm{font-size:12px;font-weight:700;letter-spacing:.12em;text-transform:uppercase}
+.col-h .ct{font:12px var(--mono);color:var(--faint);margin-right:auto}
+.col-h .car{color:var(--faint);font-size:10px;transition:transform .15s}
+.col-h:hover .nm{text-decoration:underline}
 .col.closed .car{transform:rotate(-90deg)}
 .col.closed .col-b{display:none}
-.col-b{display:flex;flex-direction:column;gap:12px;padding:12px;overflow-y:auto;max-height:78dvh;min-height:0}
-.col-empty{color:var(--faint);font-size:12px;text-align:center;padding:14px 0 6px}
-.addbtn{border:1px dashed var(--line2);border-radius:6px;color:var(--dim);padding:9px;min-height:38px;font-size:13px;flex:none}
-.addbtn:hover{color:var(--acc);border-color:var(--acc)}
+.col-b{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,340px),1fr));gap:12px;align-items:start}
 
-/* ---------- 快速录入卡 ---------- */
-.qcard{border:1px solid var(--line2);border-radius:6px;padding:14px;display:flex;flex-direction:column;gap:12px;flex:none;background:var(--bg2)}
-.qcard.drag{border-color:var(--acc);border-style:solid;background:var(--bg2)}
-.qcard.drag .dropzone{color:var(--acc);border-color:var(--acc)}
-.qcard .q-t{display:flex;gap:6px}
-.qcard .q-t input{font-weight:700;font-size:16px;flex:1;min-width:0;background:var(--bg1);border-color:var(--line2);padding:9px 10px}
-.qcard .q-t input:hover{border-color:var(--line)}
-.qcard .q-t input:focus{background:var(--bg2);border-color:var(--acc)}
-.qcard .q-t .btn{padding:4px 11px}
-.qcard textarea{font-size:14px;min-height:100px;resize:vertical;background:var(--bg1)}
-.qcard .q-row{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px}
-.qcard .q-row input{font-size:13px;padding:6px 8px}
-.qcard .dropzone{padding:12px;font-size:12px;color:var(--dim);min-height:44px}
-.qcard .attrow{gap:4px}
-.qcard .fld label{margin-bottom:2px}
-.q-config{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
-.q-config .model-field{grid-column:1/-1}
-.q-actions{display:flex;gap:8px;align-items:center;border-top:1px solid var(--line);padding-top:12px}
-.q-actions [name=start]{flex:1;min-height:44px}
-.q-actions [name=go]{min-height:44px}
-.entry-tip{font-size:11px;color:var(--faint)}
-body[data-workspace="new"] .col-b{max-height:none}
-body[data-workspace="new"] .col-h .ct{display:none}
-body[data-workspace="work"] #boards{grid-template-columns:repeat(auto-fit,minmax(min(100%,390px),1fr))}
-
-/* ---------- 新题目表单 ---------- */
-.newform{background:var(--bg2);border:1px solid var(--line2);border-radius:6px;padding:10px;display:flex;flex-direction:column;gap:7px}
-.newform .row2{display:flex;gap:7px}
-.newform .fbtns{display:flex;gap:7px;justify-content:flex-end}
-
-/* ---------- 卡片 ---------- */
-.card{background:var(--bg2);border:1px solid var(--line);border-radius:6px;overflow:hidden;flex:none}
-.card.drag{border-color:var(--acc);border-style:dashed}
-.card-h{display:grid;grid-template-columns:minmax(0,1fr) auto auto;align-items:center;gap:6px;padding:10px 12px 0}
-.card-h .chip{grid-column:1}
-.card-h .solve-timer{grid-column:2 / -1;justify-self:end}
-.card-h .iconbtn{width:auto;min-width:44px;border:1px solid var(--line2);font-size:12px}
-.chip{display:inline-flex;align-items:center;gap:5px;font-size:11px;color:var(--dim);white-space:nowrap}
-.chip .dot{width:7px;height:7px;border-radius:50%;background:var(--c-draft);flex:none}
-.chip.draft .dot{background:var(--c-draft)} .chip.queued .dot{background:var(--c-queued)}
-.chip.running .dot{background:var(--c-running);animation:pulse 1.5s ease-in-out infinite}
-.chip.idle .dot{background:var(--c-idle)} .chip.solved .dot{background:var(--c-solved)}
-.chip.failed .dot{background:var(--c-failed)} .chip.interrupted .dot{background:var(--c-interrupted)}
-@keyframes pulse{0%,100%{opacity:1}50%{opacity:.2}}
-.card-h .ttl{flex:1;min-width:0}
-.card-h .ttl input{background:transparent;border-color:transparent;padding:4px 0;font-weight:700;font-size:15px;text-overflow:ellipsis}
-.card-h .ttl input:hover{border-color:var(--line)}
-.card-h .ttl input:focus{background:var(--bg2);border-color:var(--acc)}
-.iconbtn{color:var(--dim);font-size:14px;padding:6px;border-radius:5px;width:32px;height:32px;flex:none}
+/* ---------- 按钮 ---------- */
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;border:1px solid transparent;border-radius:6px;padding:5px 14px;min-height:34px;font-size:13px;font-weight:600;white-space:nowrap}
+.btn.acc{background:var(--acc);color:var(--acc-ink)}
+.btn.acc:hover:not(:disabled){opacity:.85}
+.btn.ghost{border-color:var(--line2);background:var(--bg1);color:var(--tx);font-weight:500}
+.btn.ghost:hover:not(:disabled){background:var(--bg3)}
+.btn.red{border-color:color-mix(in srgb,var(--c-failed) 45%,transparent);background:var(--bg1);color:var(--c-failed);font-weight:500}
+.btn.red:hover:not(:disabled){background:color-mix(in srgb,var(--c-failed) 8%,var(--bg1))}
+.btn:disabled{opacity:.4;cursor:not-allowed}
+.iconbtn{color:var(--dim);font-size:12px;padding:3px 8px;border-radius:6px;min-height:28px;flex:none}
 .iconbtn:hover{color:var(--tx);background:var(--bg3)}
-.flagbar{margin:8px 10px 0;background:#ffd166;color:#241b04;border-radius:5px;padding:7px 10px;font-family:var(--mono);font-size:12.5px;font-weight:600;cursor:copy;display:flex;gap:8px;align-items:center;word-break:break-all}
-.flagbar small{font-family:var(--sans);font-weight:400;opacity:.75;margin-right:2px}
-.flagbar small{flex:none}
-.candidate-list{display:grid;gap:7px;margin:8px 10px}
-.candidate-row{border:1px solid var(--line);border-radius:5px;padding:8px;display:flex;gap:8px;align-items:center;flex-wrap:wrap}
-.candidate-value{font-family:var(--mono);overflow-wrap:anywhere;flex:1;min-width:120px;user-select:all}
-.candidate-row.incorrect{opacity:.6}
-.candidate-row.correct{border-color:var(--c-solved)}
-.candidate-confidence,.solve-timer{font-size:12px;color:var(--dim);font-variant-numeric:tabular-nums}
-.solve-timer{white-space:nowrap}
-.action-status{font-size:12px;color:var(--dim);margin:4px 10px;overflow-wrap:anywhere}
-.card-b{padding:10px 12px 12px;display:flex;flex-direction:column;gap:10px}
-.detail{display:flex;flex-direction:column;gap:9px}
-.fld label{display:block;font-size:12px;color:var(--dim);margin-bottom:4px}
-.fld textarea{font-size:12.5px}
-.summary{font-size:12px;color:var(--dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.summary a{color:var(--c-idle);text-decoration:none}
-.attrow{display:flex;flex-wrap:wrap;gap:5px}
-.att{display:inline-flex;align-items:center;gap:5px;background:var(--bg3);border:1px solid var(--line);border-radius:4px;padding:2px 7px;font-size:11px;font-family:var(--mono);color:var(--dim);max-width:100%}
-.att b{font-weight:400;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.att a{color:var(--dim);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.att .x{color:var(--faint)} .att .x:hover{color:var(--c-failed)}
-.att.up{border-color:var(--acc);color:var(--acc)}
-.dropzone{border:1px dashed var(--line2);border-radius:5px;color:var(--faint);font-size:11px;text-align:center;padding:7px;cursor:pointer}
-.dropzone:hover{color:var(--dim);border-color:var(--dim)}
-.card.drag .dropzone{color:var(--acc);border-color:var(--acc)}
-details.adv{border-top:1px dashed var(--line);padding-top:6px}
-details.adv summary{font-size:11px;color:var(--faint);cursor:pointer;letter-spacing:.06em;list-style:none}
-details.adv summary:hover{color:var(--dim)}
-.adv .row3{display:flex;gap:6px;margin-top:6px}
-.row3{display:flex;gap:8px;align-items:center}
+.iconbtn.danger:hover{color:var(--c-failed)}
+.x{color:var(--faint);padding:2px 6px;border-radius:4px;line-height:1.2}
+.x:hover{color:var(--c-failed);background:var(--bg3)}
+
+/* ---------- 题目卡片 ---------- */
+.card{position:relative;background:var(--bg1);border:1px solid var(--line);border-radius:10px;overflow:hidden;min-width:0;box-shadow:0 1px 2px rgba(0,0,0,.04)}
+/* 屏幕外的卡片跳过排版与绘制:题目多时刷新/滚动开销只随可见卡片数增长 */
+.card{content-visibility:auto;contain-intrinsic-size:auto 220px}
+.card::before{content:"";position:absolute;inset:0 auto 0 0;width:3px;background:var(--st,transparent)}
+.card[data-status="queued"]{--st:var(--c-queued)} .card[data-status="running"]{--st:var(--c-running)}
+.card[data-status="idle"]{--st:var(--c-idle)} .card[data-status="review"]{--st:var(--c-review)}
+.card[data-status="solved"]{--st:var(--c-solved)} .card[data-status="failed"],.card[data-status="interrupted"]{--st:var(--c-failed)}
+.card.drag,.card.flash{border-color:var(--focus);box-shadow:0 0 0 3px var(--ring)}
+.card:focus{outline:none}
+.card-h{display:flex;flex-wrap:wrap;align-items:center;gap:2px 6px;padding:10px 12px 0 14px}
+.card-h .solve-timer{margin-right:auto}
+.card-h .ttl{flex:1 1 100%;min-width:0}
+.card-h .ttl input{background:transparent;border-color:transparent;padding:2px 6px;margin-left:-6px;width:calc(100% + 6px);min-height:32px;font-weight:700;font-size:15px;text-overflow:ellipsis}
+.card-h .ttl input:hover{border-color:var(--line)}
+.card-h .ttl input:focus{background:var(--bg2);border-color:var(--focus)}
+.chip{display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--dim);white-space:nowrap}
+.chip .dot{width:8px;height:8px;border-radius:50%;background:var(--c-draft);flex:none}
+.chip.queued .dot{background:var(--c-queued)} .chip.idle .dot{background:var(--c-idle)}
+.chip.running .dot{background:var(--c-running);animation:pulse 1.6s ease-in-out infinite}
+.chip.review{color:var(--c-review);font-weight:700} .chip.review .dot{background:var(--c-review)}
+.chip.solved .dot{background:var(--c-solved)}
+.chip.failed .dot,.chip.interrupted .dot{background:var(--c-failed)}
+@keyframes pulse{50%{opacity:.25}}
+.solve-timer{font:12px var(--mono);color:var(--faint);font-variant-numeric:tabular-nums;white-space:nowrap}
+.flagbar{margin:10px 12px 0 14px;background:var(--flag);color:var(--flag-ink);border-radius:6px;padding:7px 10px;font:600 13px var(--mono);cursor:copy;display:flex;gap:10px;align-items:center;word-break:break-all}
+.flagbar small{font:700 10.5px var(--sans);letter-spacing:.1em;flex:none}
+.flagbar .copy-hint{margin-left:auto;font:11px var(--sans);opacity:.7;flex:none}
+.candidate-list{display:grid;gap:6px;margin:10px 12px 0 14px}
+.candidate-list:empty{display:none}
+.candidate-row{border:1px solid var(--c-review);border-radius:8px;padding:7px 8px;display:flex;gap:6px;align-items:center;flex-wrap:wrap;background:color-mix(in srgb,var(--c-review) 6%,var(--bg1))}
+.candidate-row.correct{border-color:var(--c-solved);background:color-mix(in srgb,var(--c-solved) 7%,var(--bg1))}
+.candidate-row.incorrect{opacity:.6;border-color:var(--line);background:none}
+.candidate-value{font:600 12.5px var(--mono);overflow-wrap:anywhere;flex:1 1 100%;min-width:0;user-select:all;cursor:copy}
+.candidate-confidence{font-size:12px;color:var(--dim);font-variant-numeric:tabular-nums;margin-right:auto}
+.candidate-row .btn{min-height:28px;padding:2px 10px;font-size:12px}
+.action-status{display:flex;flex-wrap:wrap;gap:6px;align-items:center;font-size:12px;color:var(--dim);margin:8px 12px 0 14px;overflow-wrap:anywhere}
+.action-status:empty{display:none}
+.action-status .btn{min-height:28px;padding:2px 10px;font-size:12px}
+.card-b{padding:10px 12px 12px 14px;display:flex;flex-direction:column;gap:10px}
+.proj{display:grid;grid-template-columns:auto minmax(0,1fr);gap:4px 8px;align-items:center}
+.proj>label{font-size:12px;color:var(--faint);font-weight:500}
+.proj .project-path{grid-column:1/-1;font:11px var(--mono);color:var(--faint);overflow-wrap:anywhere}
+.proj .project-path:empty{display:none}
+.proj select{min-height:30px;padding:3px 8px;font-size:12.5px}
+.row3{display:flex;gap:6px;align-items:center}
 .row3>*{min-width:0;flex:1}
 .row3>.btn{flex:none}
-.adv select,.adv input{font-size:12px;padding:4px 6px}
-.dispatchrow{display:flex;gap:8px;align-items:center;margin-top:2px}
-.exbadge{font-size:11px;line-height:1;padding:3px 6px;border-radius:9px;background:var(--c-accent,#4a7);color:#fff;flex:none}
-.vsel{flex:1;min-width:0;font-size:12px;padding:5px 7px}
-.btn{border-radius:5px;padding:7px 13px;min-height:36px;font-size:13px;font-weight:600;white-space:nowrap}
-.btn.acc{background:var(--acc);color:var(--acc-ink)}
-.btn.acc:hover{filter:brightness(1.1)}
-.btn.ghost{border:1px solid var(--line2);color:var(--tx);background:var(--bg1);font-weight:500}
-.btn.ghost:hover{color:var(--tx);border-color:var(--dim)}
-.btn.red{border:1px solid var(--c-failed);color:var(--c-failed);font-weight:400}
-.btn.red:hover{background:var(--bg3)}
-.btn:disabled{opacity:.4;cursor:not-allowed}
+.detail{display:flex;flex-direction:column;gap:10px;padding:10px;border:1px solid var(--line);border-radius:8px;background:var(--bg0)}
+.detail .fld textarea{font-size:13px}
+details.adv summary,details.tline summary{font-size:12px;color:var(--faint);cursor:pointer;width:max-content}
+details.adv summary:hover,details.tline summary:hover{color:var(--tx)}
+.adv .row3{margin-top:6px}
+.adv select,.adv input{font-size:12.5px}
+.attrow{display:flex;flex-wrap:wrap;gap:6px}
+.attrow:empty{display:none}
+.att{display:inline-flex;align-items:center;gap:6px;background:var(--bg3);border:1px solid var(--line);border-radius:6px;padding:2px 2px 2px 8px;font:12px var(--mono);color:var(--dim);max-width:100%}
+.att b,.att a{font-weight:400;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:inherit}
+.att a:hover{color:var(--tx)}
+.att small{color:var(--faint);flex:none}
+.upload-state{font-size:12px;color:var(--dim);align-items:center}
+.dispatchrow{display:flex;gap:8px;align-items:center}
+.vsel{flex:1;min-width:0;font-size:12.5px;min-height:34px}
 
 /* ---------- 终端 ---------- */
-.term{--dim:#b9af9b;--faint:#a69b85;--c-solved:#ffd166;--acc:#e8a33d;background:#12100c;border:1px solid var(--line);border-radius:5px;overflow:hidden;display:flex;flex-direction:column;color:#c9c2b0;color-scheme:dark}
-.term-h{display:flex;align-items:center;gap:8px;padding:8px 10px;min-height:36px;font-size:12px;color:var(--dim);cursor:pointer;user-select:none}
-.term-h:hover{color:var(--dim)}
-.term-h .live{margin-left:auto;font-family:var(--mono);font-size:12px;color:var(--faint);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:60%}
+.term{--dim:#a1a1aa;--faint:#8e8e98;background:#09090b;border:1px solid #27272a;border-radius:8px;overflow:hidden;display:flex;flex-direction:column;color:#d4d4d8;color-scheme:dark}
+.term-h{display:flex;align-items:center;gap:8px;padding:5px 10px;min-height:34px;font-size:12px;color:var(--dim);cursor:pointer;user-select:none}
+.term-h .tg{color:#e4e4e7;font-size:12px;font-weight:600;flex:none}
+.term-h .live{flex:1;min-width:0;font:12px var(--mono);color:var(--faint);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .term-h a{color:var(--dim);font-size:12px;white-space:nowrap;padding:4px;flex:none}
-.term-body{display:none;max-height:250px;overflow-y:auto;padding:7px 9px;font-family:var(--mono);font-size:12px;line-height:1.55;white-space:pre-wrap;word-break:break-all}
+.term-h a:hover{color:#fafafa}
+.term-body{display:none;max-height:260px;overflow-y:auto;padding:8px 10px;border-top:1px solid #27272a;font:12px/1.55 var(--mono);white-space:pre-wrap;word-break:break-all}
 .term.open .term-body{display:block}
-.term.open{max-height:290px}
-.term .ln{color:#c9c2b0}
-.term .ln.mark{color:var(--c-solved);background:rgba(255,209,102,.08);border-radius:3px}
-.term .ln.flagline{color:var(--c-solved);background:rgba(255,209,102,.08);border-radius:3px}
-.term .ln.sys{color:var(--faint);font-style:italic}
-.term .ph{color:var(--faint);font-style:italic}
-.term mark{background:rgba(255,209,102,.16);color:var(--c-solved);border-radius:2px;padding:0 2px}
-.term .caret{display:inline-block;width:7px;height:13px;background:var(--acc);vertical-align:-2px;animation:pulse 1s steps(2) infinite}
+.term .ln{color:#d4d4d8}
+.term .ln.mark,.term .ln.flagline{color:#fde047;background:rgba(253,224,71,.08);border-radius:3px}
+.term .ln.sys,.term .ph{color:var(--faint);font-style:italic}
+.term mark{background:rgba(253,224,71,.18);color:#fde047;border-radius:2px;padding:0 2px}
+.term .caret{display:inline-block;width:7px;height:13px;background:#e4e4e7;vertical-align:-2px;animation:pulse 1s steps(2) infinite}
 .feedrow{display:flex;gap:6px}
-.feedrow input{flex:1;min-width:0;font-size:12.5px}
-.feedrow .btn{padding:5px 11px}
+.feedrow input{flex:1;font-size:13px}
 
 /* ---------- 动态时间线 ---------- */
-details.tline{border-top:1px dashed var(--line);padding-top:6px}
-details.tline summary{font-size:11px;color:var(--faint);cursor:pointer;letter-spacing:.06em;list-style:none}
-details.tline summary:hover{color:var(--dim)}
-.tl-b{display:flex;flex-direction:column;gap:2px;padding:6px 2px 2px;font-size:11.5px;color:var(--dim)}
+.tl-b{display:flex;flex-direction:column;gap:2px;padding:6px 0 0;font-size:12px;color:var(--dim)}
 .tl-b .ti{display:flex;gap:8px}
 .tl-b .ti time{font-family:var(--mono);color:var(--faint);flex:none}
-.tl-b .ti .fl{color:var(--c-solved)}
+.tl-b .ti .fl{color:var(--c-solved);font-weight:600}
 
 /* ---------- 设置抽屉 ---------- */
-#drawer{position:fixed;top:0;right:0;bottom:0;width:520px;max-width:100vw;background:var(--bg1);border-left:1px solid var(--line2);box-shadow:-12px 0 32px rgba(0,0,0,.16);transform:translateX(110%);visibility:hidden;transition:transform .24s ease,visibility .24s;z-index:40;display:flex;flex-direction:column}
+#drawer{position:fixed;top:0;right:0;bottom:0;width:540px;max-width:100vw;background:var(--bg1);border-left:1px solid var(--line);box-shadow:-16px 0 40px rgba(0,0,0,.12);transform:translateX(105%);visibility:hidden;transition:transform .2s ease;z-index:40;display:flex;flex-direction:column}
 #drawer.open{transform:none;visibility:visible}
-#drawer{transition-property:transform}
-#drawer .d-h{display:flex;align-items:center;padding:13px 16px;border-bottom:1px solid var(--line);gap:6px}
-#drawer .d-h b{font-size:13px;letter-spacing:.1em}
-#drawer .d-tabs{display:flex;border-bottom:1px solid var(--line)}
-#drawer .d-tabs button{flex:1;padding:9px;font-size:12px;color:var(--faint);border-bottom:2px solid transparent;letter-spacing:.08em}
-#drawer .d-tabs button.on{color:var(--acc);border-bottom-color:var(--acc)}
-#drawer .d-b{flex:1;overflow-y:auto;padding:14px 16px;display:flex;flex-direction:column;gap:14px}
+#drawer .d-h{display:flex;align-items:center;padding:14px 18px;border-bottom:1px solid var(--line);gap:6px}
+#drawer .d-h b{font-size:15px}
+#drawer .d-tabs{display:flex;gap:4px;padding:8px 14px;border-bottom:1px solid var(--line)}
+#drawer .d-tabs button{flex:1;padding:6px 10px;border-radius:6px;font-size:13px;color:var(--dim)}
+#drawer .d-tabs button:hover{background:var(--bg3);color:var(--tx)}
+#drawer .d-tabs button.on{background:var(--bg3);color:var(--tx);font-weight:700}
+#drawer .d-b{flex:1;overflow-y:auto;padding:16px 18px;display:flex;flex-direction:column;gap:14px}
 .d-content{display:flex;flex-direction:column;gap:14px}
-#drawer-backdrop{position:fixed;inset:0;background:rgba(20,18,16,.35);z-index:39}
-.sec{border:1px solid var(--line);border-radius:6px;padding:11px;display:flex;flex-direction:column;gap:8px}
-.sec>.sec-t{font-size:11px;letter-spacing:.12em;color:var(--dim);text-transform:uppercase;display:flex;align-items:center}
+#drawer-backdrop{position:fixed;inset:0;background:rgba(0,0,0,.3);z-index:39}
+.sec{border:1px solid var(--line);border-radius:10px;padding:14px;display:flex;flex-direction:column;gap:10px}
+.sec>.sec-t{font-size:13px;font-weight:700;display:flex;align-items:center;gap:8px}
 .sec>.sec-t .rt{margin-left:auto}
-.mono{font-family:var(--mono)}
-.hint{font-size:11px;color:var(--faint)}
-.varitem{border:1px solid var(--line);border-radius:5px;padding:8px;display:flex;flex-direction:column;gap:6px;background:var(--bg2)}
+.varitem{border:1px solid var(--line);border-radius:8px;padding:10px;display:flex;flex-direction:column;gap:8px;background:var(--bg0)}
 .varitem .vh{display:flex;gap:6px;align-items:center}
-.varitem textarea{font-family:var(--mono);font-size:11.5px;min-height:90px;line-height:1.5}
+.varitem textarea{font:12px/1.5 var(--mono);min-height:100px}
 .boardrow{display:flex;gap:6px;align-items:center}
 .fieldrow{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.2fr) auto;gap:6px;align-items:center;padding:8px 0;border-bottom:1px solid var(--line)}
 .fieldrow input:nth-child(4){grid-column:1 / 3}
-.fieldrow input{font-size:12px;padding:4px 6px}
+.fieldrow input{font-size:12.5px}
 .exrow{min-width:0;border-top:1px solid var(--line);padding:10px 0;display:flex;flex-direction:column;gap:8px}
 .ex-head,.ex-actions{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
 .ex-head [name=del]{margin-left:auto}
 .ex-fields{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
-.ex-fields .fld{min-width:0}
 .ex-fields input,.ex-fields select{width:100%;min-width:0}
 .ex-wide{grid-column:1 / -1}
 .ex-status{display:flex;flex-wrap:wrap;gap:4px 12px;overflow-wrap:anywhere}
 .ex-status .ex-note{flex-basis:100%}
 .ex-actions .hint{flex:1;min-width:140px;overflow-wrap:anywhere}
-.x{color:var(--faint);padding:3px 7px;border-radius:4px}
-.x:hover{color:var(--c-failed);background:var(--bg3)}
-.linkish{color:var(--c-idle);text-decoration:underline;cursor:pointer}
-.newform code,.hint code{background:var(--bg3);border:1px solid var(--line);border-radius:3px;padding:0 5px;font-family:var(--mono);font-size:10.5px}
 
 /* ---------- 启动遮罩 / toast ---------- */
 #boot{position:fixed;inset:0;background:var(--bg0);z-index:60;display:none;align-items:center;justify-content:center}
 #boot.show{display:flex}
-#boot .bx{width:340px;max-width:calc(100vw - 32px);background:var(--bg1);border:1px solid var(--line2);border-radius:8px;padding:26px;display:flex;flex-direction:column;gap:12px;text-align:center}
-#boot h1{font-size:16px;letter-spacing:.2em}
-#boot h1 i{color:var(--acc);font-style:normal}
-#boot p{font-size:12px;color:var(--dim)}
-#toasts{position:fixed;right:16px;bottom:16px;display:flex;flex-direction:column;gap:8px;z-index:70}
-.toast{background:var(--bg1);color:var(--tx);border:1px solid var(--line2);border-left:3px solid var(--acc);border-radius:5px;padding:9px 13px;font-size:13px;max-width:min(360px,calc(100vw - 32px));animation:tin .22s cubic-bezier(.2,.8,.2,1);word-break:break-all}
-.toast.err{border-left-color:var(--c-failed)}
-.toast.ok{border-left-color:var(--c-running)}
-@keyframes tin{from{transform:translateY(12px);opacity:0}to{transform:none;opacity:1}}
+#boot .bx{width:360px;max-width:calc(100vw - 32px);background:var(--bg1);border:1px solid var(--line);border-radius:12px;padding:28px;display:flex;flex-direction:column;gap:12px;text-align:center;box-shadow:0 8px 30px rgba(0,0,0,.06)}
+#boot h1{font-size:18px;letter-spacing:.1em}
+#boot h1 i{font-style:normal;color:var(--faint)}
+#boot p{font-size:12.5px;color:var(--dim)}
+#toasts{position:fixed;right:16px;bottom:16px;display:flex;flex-direction:column;gap:8px;z-index:70;pointer-events:none}
+.toast{pointer-events:auto;background:var(--tx);color:var(--bg1);border-radius:8px;padding:9px 14px;font-size:13px;max-width:min(380px,calc(100vw - 32px));box-shadow:0 6px 20px rgba(0,0,0,.18);animation:tin .18s ease-out;overflow-wrap:anywhere}
+.toast.ok{box-shadow:inset 3px 0 var(--c-solved),0 6px 20px rgba(0,0,0,.18)}
+.toast.err{background:#dc2626;color:#fff}
+@keyframes tin{from{transform:translateY(8px);opacity:0}to{transform:none;opacity:1}}
+
+@media (max-width:999px){
+  #workspace-nav{display:flex;padding:8px 12px;background:var(--bg1);border-bottom:1px solid var(--line);flex:none}
+  #app{grid-template-columns:minmax(0,1fr)}
+  #entry{border-right:0}
+  body[data-workspace="new"] #work,body[data-workspace="work"] #entry{display:none}
+}
 @media (max-width:640px){
-  #top{padding:10px 12px;gap:8px}
-  #brand span{display:none}
-  #stats{gap:10px;font-size:12px}
-  .top-actions{width:100%;margin-left:0;justify-content:flex-end}
-  #boards{padding:12px;gap:12px}
+  #top{padding:8px 12px}
+  #stats{order:3;width:100%;margin-left:0;gap:12px}
+  .top-actions{margin-left:auto}
+  #composer{padding:14px 12px 24px}
+  .q-actions{margin:0 -12px;padding:10px 12px}
+  #boards{padding:12px}
   #task-tools{padding:10px 12px}
   #task-search{max-width:none;flex-basis:100%}
-  .col-b{max-height:none}
-  .col-h{min-height:44px}
   input,textarea,select{font-size:16px}
-  .qcard input,.qcard textarea,.vsel,.feedrow input,.adv input,.adv select{font-size:16px}
-  .btn,.tbtn,.iconbtn,.x{min-height:44px}
-  .iconbtn{width:44px}
-  .x{min-width:44px}
+  .btn,.tbtn,.iconbtn,.x,.cat-chips button,.proj select{min-height:44px}
+  .tbtn,.x{min-width:44px}
+  .q-config{grid-template-columns:minmax(0,1fr)}
   .boardrow{flex-wrap:wrap}
-  .newform .fbtns{flex-wrap:wrap}
   #drawer .d-b{padding:12px}
-  .qcard .q-row{grid-template-columns:minmax(0,1fr)}
-  #workspace-nav{padding:10px 12px;gap:8px;flex-direction:column;align-items:stretch}
-  .workspace-tabs button{flex:1;padding:10px 12px}
-  #workspace-hint{font-size:12px}
 }
 @media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
 </style>
@@ -307,43 +316,73 @@ details.tline summary:hover{color:var(--dim)}
 <body data-workspace="new">
 
 <header id="top">
-  <div id="brand"><b>CTF<i>·</i>OPS</b><span>zcode 调度台</span></div>
-  <div id="srv-dot" title="app-server 状态"></div>
-  <span id="connection-label" aria-live="polite">连接中</span>
+  <div id="brand">CTF<i>·</i>OPS</div>
+  <div id="conn"><span id="srv-dot"></span><span id="connection-label" aria-live="polite">连接中</span></div>
   <div id="stats">
     <span>题目<b id="st-total">0</b></span>
     <span class="s-run">进行中<b id="st-run">0</b></span>
     <span class="s-flag">解出<b id="st-solved">0</b></span>
   </div>
   <div class="top-actions">
-  <button class="tbtn" id="btn-theme" title="主题:跟随系统">◐ 跟随系统</button>
-  <button class="tbtn" id="btn-sound" title="flag 提示音">🔈 静音</button>
-  <button class="tbtn" id="btn-set">⚙ 设置</button>
+    <button class="tbtn" id="btn-theme" aria-label="切换主题"></button>
+    <button class="tbtn" id="btn-sound" aria-label="flag 提示音"></button>
+    <button class="tbtn" id="btn-set">设置</button>
   </div>
 </header>
+<div id="health" role="status" hidden><span></span><button class="tbtn" id="health-retry">重新检查</button></div>
 
 <nav id="workspace-nav" aria-label="工作区">
   <div class="workspace-tabs" role="tablist" aria-label="题目工作区">
-    <button id="workspace-new" role="tab" aria-controls="boards" aria-selected="true">＋ 新建题目</button>
-    <button id="workspace-work" role="tab" aria-controls="boards" aria-selected="false" tabindex="-1">正在做题<span id="workspace-count">0</span></button>
+    <button id="workspace-new" role="tab" aria-controls="entry" aria-selected="true">新建题目</button>
+    <button id="workspace-work" role="tab" aria-controls="work" aria-selected="false" tabindex="-1">正在做题<span id="workspace-count">0</span></button>
   </div>
-  <span id="workspace-hint">按方向录入 · 拖入附件 · 创建后直接开跑</span>
 </nav>
 
-<div id="task-tools" role="search" aria-label="查找题目" hidden>
-  <input id="task-search" type="search" aria-label="搜索题目" placeholder="搜索题名、描述、地址、附件或 flag · Ctrl+K">
-  <select id="task-status" aria-label="筛选题目状态">
-    <option value="">全部状态</option><option value="draft">草稿</option><option value="queued">排队中</option>
-    <option value="running">运行中</option><option value="idle">待续喂</option><option value="review">待确认</option><option value="solved">已解出</option>
-    <option value="failed">已停止</option><option value="interrupted">已中断</option>
-  </select>
-  <button class="tbtn" id="filter-clear">清除筛选</button>
-  <span id="filter-count" aria-live="polite"></span>
+<div id="app">
+  <aside id="entry" role="tabpanel" aria-labelledby="workspace-new">
+    <div class="qcard" id="composer" data-bid="">
+      <div class="cmp-h">
+        <h2>新建题目</h2>
+        <label class="checkrow" title="粘贴到空白栏后，光标自动跳到下一栏；在 CTF 平台复制后切回来直接 Ctrl+V"><input type="checkbox" id="paste-advance"> 粘贴后跳下一栏</label>
+      </div>
+      <div class="cat-chips" role="radiogroup" aria-label="题型"></div>
+      <div class="fld"><label>题名</label><input name="title" autocomplete="off" placeholder="粘贴题名"></div>
+      <div class="fld"><label>描述</label><textarea name="desc" rows="5" placeholder="粘贴题目描述"></textarea></div>
+      <div class="fld"><label>提示 <span class="hint">可选 · 合并进描述</span></label><textarea name="hint" rows="2" placeholder="粘贴题目提示 · 没有就按 Enter 跳过"></textarea></div>
+      <div class="q-row"></div>
+      <div class="dropzone" tabindex="0" role="button" aria-label="选择本题附件">拖入附件到页面任意空白处 · 点击选择 · Ctrl+V 粘贴文件</div>
+      <div class="attrow"></div>
+      <div class="q-config">
+        <div class="fld"><label>解题项目</label><select name="executor"></select></div>
+        <div class="fld"><label>解题方式</label><select name="variant"></select></div>
+        <div class="fld model-field"><label>模型</label><select name="qmodel"></select></div>
+      </div>
+      <div class="q-actions"><button class="btn ghost" name="go" title="Ctrl+S">仅保存</button><button class="btn acc" name="start" title="Ctrl+Enter">创建并开跑</button></div>
+      <div class="entry-tip"><kbd>Enter</kbd> 下一栏（空栏跳过） · <kbd>Ctrl</kbd>+<kbd>Enter</kbd> 创建并开跑 · <kbd>Ctrl</kbd>+<kbd>S</kbd> 仅保存 · <kbd>Alt</kbd>+数字 切换题型。项目、方式和模型会保留给下一题。</div>
+      <details class="bulk">
+        <summary>批量导入</summary>
+        <div class="fld"><label>每行一题 <span class="hint"><code>题名 | 描述 | 靶机</code> 后两列可省略</span></label>
+          <textarea name="bulk" rows="6" class="mono" placeholder="ezsql | 登录框有注入 | http://1.2.3.4:8000/&#10;easy_rsa&#10;pwn1 | nc 待定"></textarea></div>
+        <div class="bulk-foot"><span class="hint" name="preview"></span><button class="btn ghost" name="bulk-go">导入为草稿</button></div>
+      </details>
+    </div>
+  </aside>
+  <section id="work" role="tabpanel" aria-labelledby="workspace-work">
+    <div id="task-tools" role="search" aria-label="查找题目">
+      <input id="task-search" type="search" aria-label="搜索题目" placeholder="搜索题名、描述、地址、附件或 flag · Ctrl+K">
+      <select id="task-status" aria-label="筛选题目状态">
+        <option value="">全部状态</option><option value="draft">草稿</option><option value="queued">排队中</option>
+        <option value="running">运行中</option><option value="idle">待续喂</option><option value="review">待确认</option><option value="solved">已解出</option>
+        <option value="failed">已停止</option><option value="interrupted">已中断</option>
+      </select>
+      <button class="tbtn" id="filter-clear">清除筛选</button>
+      <span id="filter-count" aria-live="polite"></span>
+    </div>
+    <div id="filter-empty" hidden>没有匹配的题目，可更换关键词或清除筛选。</div>
+    <div id="tasks-empty" hidden>还没有题目 · 在左侧粘贴题名开始</div>
+    <main id="boards"></main>
+  </section>
 </div>
-<div id="filter-empty" hidden>没有匹配的题目，可更换关键词或清除筛选。</div>
-<div id="health" role="status" hidden><span></span><button class="tbtn" id="health-retry">重新检查</button></div>
-
-<main id="boards" role="tabpanel" aria-labelledby="workspace-new"></main>
 
 <div id="drawer-backdrop" hidden></div>
 <aside id="drawer" role="dialog" aria-modal="true" aria-labelledby="drawer-title" tabindex="-1">
@@ -357,7 +396,7 @@ details.tline summary:hover{color:var(--dim)}
 
 <div id="boot"><div class="bx">
   <h1>CTF<i>·</i>OPS</h1>
-  <p>输入访问令牌进入调度台<br><span class="hint" style="letter-spacing:.05em">令牌见 console.js 启动日志 · data/config.json</span></p>
+  <p>输入访问令牌进入调度台<br><span class="hint">令牌见 console.js 启动日志 · data/config.json</span></p>
   <input id="boot-token" type="password" aria-label="访问令牌" autocomplete="current-password" placeholder="访问令牌" autofocus title="令牌见 console.js 启动日志，可粘贴后回车">
   <button class="btn acc" id="boot-go">进入</button>
 </div></div>
@@ -371,7 +410,19 @@ const $ = s => document.querySelector(s);
 const el = (tag, cls, html) => { const e = document.createElement(tag); if (cls) e.className = cls; if (html != null) e.innerHTML = html; return e; };
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const fmtSize = n => n == null ? '' : n < 1024 ? n + 'B' : n < 1048576 ? (n/1024).toFixed(1) + 'K' : (n/1048576).toFixed(1) + 'M';
-const debounce = (fn, ms) => { let t; return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); }; };
+// 局域网 http://192.168.x.x 不是安全上下文,navigator.clipboard 不存在;回退到 execCommand 才能一键复制 flag
+async function copyText(text) {
+  try { await navigator.clipboard.writeText(text); return true; } catch {}
+  const area = el('textarea'), active = document.activeElement;
+  area.value = text; area.readOnly = true; area.style.cssText = 'position:fixed;top:0;left:-9999px;opacity:0';
+  document.body.append(area); area.focus(); area.select();
+  let copied = false; try { copied = document.execCommand('copy'); } catch {}
+  area.remove(); active?.focus?.({ preventScroll: true });
+  return copied;
+}
+async function copyWithToast(text, label) {
+  if (await copyText(text)) toast(label + ' 已复制', 'ok'); else toast('浏览器禁止复制，请选中后按 Ctrl+C', 'err');
+}
 let fieldId = 0;
 function labelFields(root) {
   for (const field of root.querySelectorAll('.fld')) {
@@ -414,8 +465,9 @@ function loadModels() {
 let soundOn = localStorage.getItem('ops-sound') === '1';
 
 function toast(msg, kind) {
-  const t = el('div', 'toast' + (kind ? ' ' + kind : ''), esc(msg));
-  $('#toasts').append(t);
+  const box = $('#toasts'), t = el('div', 'toast' + (kind ? ' ' + kind : ''), esc(msg));
+  while (box.childElementCount >= 4) box.firstElementChild.remove(); // 批量上传/疑似 flag 刷屏时只留最近几条
+  box.append(t);
   setTimeout(() => { t.style.opacity = '0'; t.style.transition = 'opacity .3s'; setTimeout(() => t.remove(), 320); }, kind === 'err' ? 5200 : 3200);
 }
 
@@ -502,7 +554,7 @@ function handleSSE(m) {
     refreshCardShell(c); updateStats(); applyTaskFilters(); fetchStateSoon();
   }
   else if (m.type === 'candidate' && c) { fetchStateSoon(); if (soundOn) beep(); toast('待确认 flag：' + c.title); }
-  else if (m.type === 'suspect' && c) { termMark(c, 'sus', m.data); toast('⚑ 疑似 flag [' + c.title + ']: ' + m.data); }
+  else if (m.type === 'suspect' && c) { termMark(c, 'sus', m.data); toast('疑似 flag [' + c.title + ']: ' + m.data); }
   else if (m.type === 'error' && c) toast(m.data, 'err');
   else if (m.type === 'refresh') fetchStateSoon();
 }
@@ -575,8 +627,14 @@ function updateStats() {
   $('#st-run').textContent = ST.challenges.filter(c => c.turnActive || c.status === 'running' || c.status === 'queued').length;
   $('#st-solved').textContent = ST.challenges.filter(c => c.status === 'solved').length;
   $('#workspace-count').textContent = ST.challenges.length;
+  // 操作者多在 CTF 平台标签页:待确认数挂到标签标题,切走也能看到
+  const review = ST.challenges.filter(c => c.status === 'review').length;
+  document.title = (review ? `(${review}) 待确认 · ` : '') + 'CTF OPS · 调度台';
 }
 
+// 宽屏录入台与题目并排常驻;窄屏才用两个标签切换
+const narrowLayout = matchMedia('(max-width: 999px)');
+const composerShown = () => !narrowLayout.matches || workspace === 'new';
 let workspace = 'new';
 function setWorkspace(next, cid) {
   workspace = next === 'work' ? 'work' : 'new';
@@ -585,20 +643,24 @@ function setWorkspace(next, cid) {
     const button = $('#workspace-' + view), selected = view === workspace;
     button.setAttribute('aria-selected', String(selected)); button.tabIndex = selected ? 0 : -1;
   }
-  $('#boards').setAttribute('aria-labelledby', 'workspace-' + workspace);
-  $('#task-tools').hidden = workspace !== 'work';
-  $('#workspace-hint').textContent = workspace === 'new' ? '按方向录入 · 拖入附件 · Ctrl+Enter 创建并开跑' : '按方向查看进度 · 确认结果 · 在原会话继续';
   if (cid) { $('#task-search').value = ''; $('#task-status').value = ''; }
-  for (const col of document.querySelectorAll('.col')) {
-    col.classList.toggle('closed', localStorage.getItem((workspace === 'new' ? 'ops-entry-fold-' : 'ops-fold-') + col.dataset.bid) === '1');
-    col.querySelector('.col-h').setAttribute('aria-expanded', String(!col.classList.contains('closed')));
-  }
   applyTaskFilters();
-  const card = cid && els.get(cid);
-  if (card) {
-    const col = card.closest('.col'); col.classList.remove('closed'); col.querySelector('.col-h').setAttribute('aria-expanded', 'true');
-    card.focus({ preventScroll: true }); card.scrollIntoView({ block: 'nearest' });
+  if (cid) revealCard(cid, true);
+}
+function revealCard(cid, focus) {
+  const card = els.get(cid);
+  // 被筛选隐藏时清掉筛选让新题露出来;操作者正在编辑筛选框时不动它
+  const editingFilter = [$('#task-search'), $('#task-status')].includes(document.activeElement);
+  if (card?.hidden && !editingFilter && ($('#task-search').value || $('#task-status').value)) {
+    $('#task-search').value = ''; $('#task-status').value = ''; applyTaskFilters();
   }
+  if (!card || card.hidden) return;
+  const col = card.closest('.col');
+  if (col?.classList.contains('closed')) { col.classList.remove('closed'); col.querySelector('.col-h').setAttribute('aria-expanded', 'true'); }
+  if (focus) card.focus({ preventScroll: true });
+  card.scrollIntoView({ block: 'nearest' });
+  card.classList.add('flash'); clearTimeout(card._flash);
+  card._flash = setTimeout(() => card.classList.remove('flash'), 1600);
 }
 for (const view of ['new', 'work']) {
   const button = $('#workspace-' + view);
@@ -613,95 +675,71 @@ for (const view of ['new', 'work']) {
 function applyTaskFilters() {
   if (!ST) return;
   const query = $('#task-search').value.trim().toLowerCase(), status = $('#task-status').value;
-  const working = workspace === 'work', filtering = working && !!(query || status);
+  const filtering = !!(query || status);
   // 未筛选时的快速路径:跳过每题的附件/字段大字符串拼接(该函数随每条 status SSE 触发,非筛选期全是白算)
   const visibleBoards = new Set(ST.boards.filter(b => b.visible !== false).map(b => b.id));
+  const totals = new Map(), shownByBoard = new Map(), drafts = new Set();
   let shown = 0;
   for (const c of ST.challenges) {
+    totals.set(c.boardId, (totals.get(c.boardId) || 0) + 1);
+    if (c.status === 'draft') drafts.add(c.boardId);
     const card = els.get(c.id); if (!card) continue;
-    let matches = working && visibleBoards.has(c.boardId);
+    let matches = visibleBoards.has(c.boardId);
     if (filtering && matches) {
       const content = [c.title, c.desc, c.url, c.flag, ...Object.values(c.extra || {}), ...(c.attachments || []).map(a => a.origName)].join('\n').toLowerCase();
       matches = content.includes(query) && (!status || (status === 'running' ? c.turnActive || c.status === 'running' : c.status === status));
     }
     card.hidden = !matches;
-    if (matches) shown++;
+    if (matches) { shown++; shownByBoard.set(c.boardId, (shownByBoard.get(c.boardId) || 0) + 1); }
   }
-  for (const b of ST.boards) {
-    const col = $(`.col[data-bid="${b.id}"]`); if (!col) continue;
-    const total = ST.challenges.filter(c => c.boardId === b.id).length;
-    const matches = [...col.querySelectorAll('.card')].filter(c => !c.hidden).length;
+  for (const col of document.querySelectorAll('#boards .col')) {
+    const bid = col.dataset.bid, total = totals.get(bid) || 0, matches = shownByBoard.get(bid) || 0;
+    col.hidden = !matches; // 空方向不占位,题目区只剩有题的分组
     col.querySelector('.ct').textContent = filtering ? matches + '/' + total : total;
-    col.querySelectorAll('.qcard,.newform,.addbtn').forEach(e => e.hidden = working);
-    col.querySelector('.col-h .tbtn').hidden = !working || !ST.challenges.some(c => c.boardId === b.id && c.status === 'draft');
-    col.querySelector('.col-empty').textContent = filtering ? '没有匹配的题目' : working ? '此方向还没有题目，去左侧新建' : '点击下方按钮录入题目';
-    col.querySelector('.col-empty').style.display = matches || (!working && col.querySelector('.qcard,.newform')) ? 'none' : '';
+    col.querySelector('.col-h .tbtn').hidden = !drafts.has(bid);
   }
   $('#filter-count').textContent = '显示 ' + shown + ' / ' + ST.challenges.length;
   $('#filter-empty').hidden = !filtering || shown > 0;
+  $('#tasks-empty').hidden = filtering || shown > 0;
   $('#filter-clear').disabled = !filtering;
 }
 // 搜索即键即滤(几十题规模下每键全量过滤无感,防抖反而引入可感的结果延迟)
 $('#task-search').oninput = $('#task-status').onchange = applyTaskFilters;
 $('#filter-clear').onclick = () => { $('#task-search').value = ''; $('#task-status').value = ''; applyTaskFilters(); };
 document.addEventListener('keydown', e => {
-  if ($('#drawer').classList.contains('open')) return;
+  if ($('#drawer').classList.contains('open') || $('#boot').classList.contains('show')) return;
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); setWorkspace('work'); $('#task-search').focus(); }
+  // Alt+1…9 直接切换录入题型(用 code,不受键盘布局影响)
+  if (e.altKey && !e.ctrlKey && !e.metaKey && /^Digit[1-9]$/.test(e.code)) {
+    const board = entryBoards()[Number(e.code.slice(5)) - 1];
+    if (board) { e.preventDefault(); selectComposerBoard(board.id); }
+  }
   if (e.key === 'Escape' && document.activeElement === $('#task-search')) $('#filter-clear').click();
 });
 
-/* ---- 板块列 ---- */
+/* ---- 题目分组 ---- */
 function syncBoards() {
   const box = $('#boards');
   const have = new Set([...box.querySelectorAll('.col')].map(x => x.dataset.bid));
   let previous = null;
-  for (const b of [...ST.boards].sort((a, b) => a.order - b.order)) {
+  for (const b of boardsInOrder()) {
     if (!have.has(b.id)) box.append(buildCol(b));
     const col = box.querySelector(`.col[data-bid="${b.id}"]`);
-    col.hidden = b.visible === false;
     col.querySelector('.nm').textContent = b.name;
-    syncQuick(col, b);
-    for (const form of col.querySelectorAll('.newform')) syncSingleFields(form, b);
+    col.querySelector('.col-h').setAttribute('aria-label', '展开或收起 ' + b.name);
     if (col.previousElementSibling !== previous) box.insertBefore(col, previous ? previous.nextElementSibling : box.firstElementChild);
     previous = col;
   }
-  for (const col of [...box.querySelectorAll('.col')]) {
-    if (!ST.boards.some(b => b.id === col.dataset.bid)) {
-      col.querySelectorAll('.qcard').forEach(retireQuickForm);
-      col.remove();
-    }
-  }
-  const options = projectOptions();
-  for (const select of box.querySelectorAll('.qcard [name=executor], .newform [name=executor]')) {
-    if (select.disabled || select.dataset.options === options) continue;
-    const selected = select.value;
-    select.innerHTML = options;
-    if ([...select.options].some(option => option.value === selected)) select.value = selected;
-    select.dataset.options = options;
-  }
+  for (const col of [...box.querySelectorAll('.col')]) if (!ST.boards.some(b => b.id === col.dataset.bid)) col.remove();
+  syncComposer();
 }
-/* 快速录入卡编排:每板块常驻 b.slots 个,提交后清空重用 */
-function syncQuick(col, b) {
-  const body = col.querySelector('.col-b');
-  const want = b.slots == null ? 1 : Math.max(0, Math.min(8, Number(b.slots) || 0));
-  const qcards = [...body.querySelectorAll('.qcard')];
-  for (let i = qcards.length; i < want; i++) body.prepend(buildQuickCard(b));
-  if (qcards.length > want) qcards.slice(want).forEach(q => {
-    if (!q._submitting && !qfiles.get(q)?.length && ![...q.querySelectorAll('input,textarea')].some(input => input.value)) q.remove();
-  });
-  for (const f of body.querySelectorAll('.qcard')) { renderQuickFields(f, b); syncQuickConfig(f, b); }
-  body.querySelector('.col-empty').style.display = (ST.challenges.some(c => c.boardId === b.id) || want > 0) ? 'none' : '';
-}
+const boardsInOrder = () => [...ST.boards].sort((a, b) => a.order - b.order);
+const entryBoards = () => ST ? boardsInOrder().filter(b => b.visible !== false) : [];
 const isFileDrag = e => Array.from(e.dataTransfer?.types || []).includes('Files');
-document.addEventListener('dragover', e => { if (isFileDrag(e)) e.preventDefault(); });
-document.addEventListener('drop', e => {
-  if (!isFileDrag(e)) return;
-  e.preventDefault();
-  if (!e.target.closest?.('.qcard,.card')) toast('请把附件拖入对应题目卡片；也可以先添加题目', 'err');
-});
+const clipboardFiles = e => [...(e.clipboardData?.items || [])].filter(i => i.kind === 'file').map(i => i.getAsFile()).filter(Boolean);
 function droppedFiles(transfer) {
   if (Array.from(transfer?.items || []).some(item => item.kind === 'file' && item.webkitGetAsEntry?.()?.isDirectory)) {
-    toast('文件夹请先压缩为 ZIP，再拖入本题卡片', 'err');
+    toast('文件夹请先压缩为 ZIP，再拖入', 'err');
     return [];
   }
   return Array.from(transfer?.files || []);
@@ -710,44 +748,72 @@ function projectOptions() {
   return '<option value="local">local-ctf（本机 zcode）</option>' + (ST.config.executors || []).map(e =>
     `<option value="${esc(e.id)}">${esc(e.id)}（远程 ${esc(e.engines.join('/'))}）</option>`).join('');
 }
-function buildQuickCard(b) {
-  const f = el('div', 'qcard');
-  f.tabIndex = -1;
-  f.innerHTML = `<div class="q-t"><input name="title" aria-label="题名" placeholder="题名"></div>
-    <textarea name="desc" aria-label="题目描述" rows="3" placeholder="粘贴题目描述、提示和关键信息…"></textarea>
-    <div class="q-row"></div>
-    <div class="dropzone">＋ 选择附件，或拖入文件 / 粘贴截图</div>
-    <div class="attrow"></div>
-    <div class="q-config">
-      <div class="fld"><label>解题项目</label><select name="executor" aria-label="解题项目">${projectOptions()}</select></div>
-      <div class="fld"><label>解题方式</label><select name="variant" aria-label="解题方式"></select></div>
-      <div class="fld model-field"><label>模型</label><select name="qmodel" aria-label="模型"></select></div>
-    </div>
-    <div class="q-actions"><button class="btn ghost" name="go">仅保存</button><button class="btn acc" name="start">创建并开跑 →</button></div>
-    <div class="entry-tip">Enter 保存 · Ctrl+Enter 开跑 · 成功后自动切到正在做题</div>`;
-  renderQuickFields(f, b);
-  syncQuickConfig(f, b);
-  labelFields(f);
-  const dropzone = f.querySelector('.dropzone');
-  dropzone.onclick = () => { if (f._submitting) return; const inp = el('input'); inp.type = 'file'; inp.multiple = true; inp.onchange = () => qAddFiles(f, inp.files); inp.click(); };
-  dropzone.tabIndex = 0; dropzone.setAttribute('role', 'button'); dropzone.setAttribute('aria-label', '选择本题附件');
-  dropzone.onkeydown = e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); dropzone.click(); } };
-  f.addEventListener('dragover', e => { if (isFileDrag(e)) { e.preventDefault(); f.classList.add('drag'); } });
-  f.addEventListener('dragleave', () => f.classList.remove('drag'));
-  f.addEventListener('drop', e => { f.classList.remove('drag'); if (isFileDrag(e)) { e.preventDefault(); qAddFiles(f, droppedFiles(e.dataTransfer)); } });
-  f.addEventListener('paste', e => {
-    const files = [...(e.clipboardData?.items || [])].filter(i => i.kind === 'file').map(i => i.getAsFile()).filter(Boolean);
-    if (files.length) { qAddFiles(f, files); e.preventDefault(); }
-  });
-  f.addEventListener('keydown', e => {
-    if (e.isComposing || e.key !== 'Enter') return;
-    if (e.ctrlKey || e.metaKey) { e.preventDefault(); qSubmit(f, b, true); }
-    else if (e.target.name === 'title') { e.preventDefault(); qSubmit(f, b); }
-  });
-  f.querySelector('[name=go]').onclick = () => qSubmit(f, b);
-  f.querySelector('[name=start]').onclick = () => qSubmit(f, b, true);
-  return f;
+
+/* ================= 录入台:单一表单,按复制顺序 题名→描述→提示→靶机→附件 ================= */
+const composer = $('#composer');
+const qfiles = new WeakMap(); // 录入表单 → File[]
+const quickUploads = new Set(); // 已建题但附件未传完的录入表单;对应题目的派发按钮保持禁用
+const composerBoard = () => ST?.boards.find(b => b.id === composer.dataset.bid) || null;
+const entryFields = () => [...composer.querySelectorAll('[name=title],[name=desc],[name=hint],.q-row input')];
+const pasteAdvance = $('#paste-advance');
+pasteAdvance.checked = localStorage.getItem('ops-paste-advance') !== '0';
+pasteAdvance.onchange = () => localStorage.setItem('ops-paste-advance', pasteAdvance.checked ? '1' : '0');
+// 粘贴推进到下一个空栏;回车推进到紧邻下一栏;最后一栏之后落到附件区
+function nextEntryTarget(from, emptyOnly) {
+  const list = entryFields(), rest = list.slice(list.indexOf(from) + 1);
+  return (emptyOnly ? rest.find(input => !input.value) : rest[0]) || composer.querySelector('.dropzone');
 }
+function syncComposer() {
+  const boards = entryBoards(), chips = composer.querySelector('.cat-chips');
+  const signature = JSON.stringify(boards.map(b => [b.id, b.name]));
+  if (chips.dataset.sig !== signature) {
+    chips.dataset.sig = signature;
+    chips.replaceChildren(...boards.map((b, i) => {
+      const chip = el('button', '', esc(b.name) + (i < 9 ? `<kbd>${i + 1}</kbd>` : ''));
+      chip.type = 'button'; chip.dataset.bid = b.id; chip.setAttribute('role', 'radio');
+      if (i < 9) chip.title = 'Alt+' + (i + 1);
+      chip.onclick = () => selectComposerBoard(b.id);
+      return chip;
+    }));
+  }
+  let bid = composer.dataset.bid;
+  // 已建题待重试时保留原题型(即使被隐藏),避免重试把题目悄悄挪到别的板块;板块被删除才回退
+  const pinned = (composer._submitting || composer._createdChallenge) && ST.boards.some(b => b.id === bid);
+  if (!pinned && !boards.some(b => b.id === bid)) bid = (boards.find(b => b.id === localStorage.getItem('ops-entry-board')) || boards[0])?.id || '';
+  applyComposerBoard(bid);
+  const select = composer.querySelector('[name=executor]'), options = projectOptions();
+  if (!select.disabled && select.dataset.options !== options) {
+    const selected = select.value;
+    select.innerHTML = options; select.dataset.options = options;
+    if ([...select.options].some(option => option.value === selected)) select.value = selected;
+  }
+  if (composer._submitting) setFormBusy(composer, true);
+}
+function selectComposerBoard(bid) {
+  if (composer._submitting || !entryBoards().some(b => b.id === bid) || bid === composer.dataset.bid) return;
+  // 已建题待重试时切题型,重试会把已建的题改到别的板块
+  if (composer._createdChallenge) { toast('已建题等待重试：重试成功，或移除失败附件后保存，才能切换题型', 'err'); return; }
+  localStorage.setItem('ops-entry-board', bid);
+  applyComposerBoard(bid);
+}
+function applyComposerBoard(bid) {
+  composer.dataset.bid = bid;
+  for (const chip of composer.querySelectorAll('.cat-chips button')) {
+    const on = chip.dataset.bid === bid;
+    chip.setAttribute('aria-checked', String(on)); chip.tabIndex = on ? 0 : -1;
+  }
+  const b = composerBoard();
+  composer.querySelector('[name=bulk-go]').textContent = b ? '导入到 ' + b.name : '导入为草稿';
+  if (b) { renderQuickFields(composer, b); syncQuickConfig(composer, b); }
+}
+composer.querySelector('.cat-chips').onkeydown = e => {
+  const chips = [...composer.querySelectorAll('.cat-chips button')], i = chips.indexOf(document.activeElement);
+  const step = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[e.key];
+  if (i < 0 || !step) return;
+  e.preventDefault();
+  const next = chips[(i + step + chips.length) % chips.length];
+  selectComposerBoard(next.dataset.bid); next.focus();
+};
 function syncQuickConfig(f, b) {
   if (f._submitting) return;
   const variants = ST.variants[b.id] || [];
@@ -760,37 +826,39 @@ function syncQuickConfig(f, b) {
     const select = f.querySelector(`[name=${name}]`);
     if (select.dataset.options === html) continue;
     const previous = select.value, label = select.selectedOptions[0]?.textContent;
-    select.innerHTML = html; select.dataset.options = html;
+    // 切换题型时变体随板块重置;同板块的列表刷新(或模型列表)保留已选值
+    const keep = name === 'qmodel' || select.dataset.bid === b.id;
+    select.innerHTML = html; select.dataset.options = html; select.dataset.bid = b.id;
     if ([...select.options].some(option => option.value === previous)) select.value = previous;
-    else if (previous) { const option = new Option(label, previous); select.add(option); select.value = previous; }
+    else if (previous && keep) { const option = new Option(label, previous); select.add(option); select.value = previous; }
   }
 }
+// 按 key 复用已有输入框:板块字段变化或切换题型时保留已输入的值与焦点
 function renderQuickFields(f, b) {
-  const signature = JSON.stringify(b.fields || []);
-  if (f.dataset.fields === signature) return;
-  f.dataset.fields = signature;
-  const row = f.querySelector('.q-row');
-  const values = Object.fromEntries([...row.querySelectorAll('[name^=qf_]')].map(i => [i.name, i.value]));
-  row.querySelectorAll('[name^=qf_]').forEach(i => i.remove());
-  for (const fd of (b.fields || [])) {
-    const inp = el('input'); inp.name = 'qf_' + fd.key; inp.value = values[inp.name] || '';
-    inp.placeholder = fd.label + (fd.required ? ' *' : ''); inp.setAttribute('aria-label', inp.placeholder);
-    row.append(inp);
+  const row = f.querySelector('.q-row'), fields = b.fields || [], signature = JSON.stringify(fields);
+  if (row.dataset.fields === signature) return;
+  row.dataset.fields = signature;
+  const stash = f._fieldValues || (f._fieldValues = new Map());
+  for (const item of [...row.children]) {
+    if (fields.some(field => field.key === item.dataset.key)) continue;
+    stash.set(item.dataset.key, item.querySelector('input').value); item.remove();
   }
+  fields.forEach((field, index) => {
+    let item = [...row.children].find(x => x.dataset.key === field.key);
+    if (!item) {
+      item = el('div', 'fld'); item.dataset.key = field.key;
+      const input = el('input'); input.name = 'qf_' + field.key; input.autocomplete = 'off'; input.value = stash.get(field.key) || '';
+      item.append(el('label'), input);
+    }
+    item.querySelector('label').textContent = field.label + (field.required ? ' *' : '');
+    item.querySelector('input').placeholder = field.placeholder || '';
+    if (row.children[index] !== item) row.insertBefore(item, row.children[index] || null);
+  });
+  labelFields(row);
   if (f._submitting) setFormBusy(f, true);
 }
-const qfiles = new WeakMap(); // qcard el → File[]
-const quickUploads = new Set(); // Created tasks keep their attachment guard even if their board is deleted.
-function retireQuickForm(f) {
-  f._retired = true;
-  if (f._submitting) return;
-  const c = ST.challenges.find(c => c.id === f._createdChallenge), files = qfiles.get(f) || [];
-  if (c && files.length) failedUploads.set(c.id, [...(failedUploads.get(c.id) || []), ...files]);
-  qfiles.delete(f); quickUploads.delete(f);
-  if (c) refreshCardShell(c);
-}
 function qAddFiles(f, files) {
-  if (f._submitting) return;
+  if (f._submitting) { toast('正在提交，请稍后再添加附件', 'err'); return; }
   const arr = qfiles.get(f) || [];
   for (const file of files) if (file) arr.push(file);
   qfiles.set(f, arr);
@@ -799,17 +867,20 @@ function qAddFiles(f, files) {
 function renderQAtts(f) {
   const ar = f.querySelector('.attrow');
   const arr = qfiles.get(f) || [];
-  ar.innerHTML = arr.map((a, i) => `<span class="att"><b>${esc(a.name)}</b> ${fmtSize(a.size)}<button class="x" data-i="${i}" aria-label="移除 ${esc(a.name)}">✕</button></span>`).join('');
+  ar.innerHTML = arr.map((a, i) => `<span class="att"><b>${esc(a.name)}</b><small>${fmtSize(a.size)}</small><button class="x" data-i="${i}" aria-label="移除 ${esc(a.name)}">✕</button></span>`).join('');
   ar.querySelectorAll('.x').forEach(x => x.onclick = e => { e.stopPropagation(); arr.splice(Number(x.dataset.i), 1); qfiles.set(f, arr); renderQAtts(f); });
   if (f._createdChallenge && (f._submitting || arr.length)) quickUploads.add(f); else quickUploads.delete(f);
-  const c = ST.challenges.find(c => c.id === f._createdChallenge);
+  const c = ST?.challenges.find(c => c.id === f._createdChallenge);
   if (c) refreshCardShell(c);
 }
 async function qSubmit(f, b, start = false) {
   if (f._submitting) return;
+  b ||= composerBoard();
+  if (!b) { toast('没有可用题型，请在设置 → 板块中添加或显示', 'err'); return; }
   const title = f.querySelector('[name=title]').value.trim();
   if (!title) { toast('题名必填', 'err'); f.querySelector('[name=title]').focus(); return; }
-  const desc = f.querySelector('[name=desc]').value;
+  const rawDesc = f.querySelector('[name=desc]').value, hint = f.querySelector('[name=hint]').value.trim();
+  const desc = hint ? (rawDesc.trim() ? rawDesc.trimEnd() + '\n\n' : '') + '提示：' + hint : rawDesc;
   const url = '';
   const extra = Object.create(null);
   for (const fd of (b.fields || [])) {
@@ -817,15 +888,14 @@ async function qSubmit(f, b, start = false) {
     extra[fd.key] = inp ? inp.value.trim() : '';
   }
   const files = [...(qfiles.get(f) || [])];
-  const btn = f.querySelector('[name=go]');
-  setFormBusy(f, true); btn.textContent = '保存中…';
-  const startButton = f.querySelector('[name=start]'); startButton.textContent = start ? '准备开跑…' : '创建并开跑 →';
+  const btn = f.querySelector('[name=go]'), startButton = f.querySelector('[name=start]');
+  setFormBusy(f, true); (start ? startButton : btn).textContent = start ? '提交中…' : '保存中…';
+  let cid = f._createdChallenge, done = false;
   try {
     const model = f.querySelector('[name=qmodel]').value;
     const variant = f.querySelector('[name=variant]').value;
     const fields = { boardId: b.id, title, desc, url, extra, executor: f.querySelector('[name=executor]').value,
       variantId: variant === ST.variants[b.id]?.[0]?.id ? null : variant || null, model: model ? JSON.parse(model) : null };
-    let cid = f._createdChallenge;
     if (!cid) {
       cid = (await api('POST', '/api/challenges', fields)).challenge.id; f._createdChallenge = cid;
       if (fields.model || fields.variantId) await api('PUT', '/api/challenges/' + cid, { model: fields.model, variantId: fields.variantId });
@@ -846,31 +916,132 @@ async function qSubmit(f, b, start = false) {
     }
     qfiles.set(f, failed); renderQAtts(f);
     if (failed.length) return;
-    if (start) {
-      startButton.textContent = '启动中…';
-      const result = await api('POST', `/api/challenges/${cid}/dispatch`, {});
-      toast(result.queued ? '已进入解题队列' : '已开跑：' + title, 'ok');
-    } else toast('已保存：' + title + ' · 在「正在做题」中查看或开跑', 'ok');
-    delete f._createdChallenge; delete f._submittedFields;
-    f.querySelectorAll('[name=title],[name=url]').forEach(i => i.value = '');
-    for (const fd of (b.fields || [])) { const i = f.querySelector(`[name="qf_${fd.key}"]`); if (i) i.value = ''; }
-    f.querySelector('[name=desc]').value = '';
-    qfiles.set(f, []); renderQAtts(f);
-    if (start) {
-      setWorkspace('work');
-      await fetchState(true);
-      setWorkspace('work', cid);
-    }
+    // 建题与附件已落盘:立即清空放行下一题,派发在后台进行(失败时题目以草稿留在右侧,可就地重试)
+    done = true;
+    delete f._createdChallenge; delete f._submittedFields; f._fieldValues?.clear();
+    f.querySelectorAll('[name=title],[name=desc],[name=hint],[name^=qf_]').forEach(i => i.value = '');
+    if (!start) toast('已保存：' + title, 'ok');
   } catch (e) {
     if (e.status === 404) { delete f._createdChallenge; delete f._submittedFields; toast('原题目已删除，附件已保留；请更换题名后重新录入', 'err'); }
     else toast(e.message, 'err');
   }
   finally {
-    setFormBusy(f, false); if (f._retired) retireQuickForm(f); renderQAtts(f);
-    btn.textContent = f._createdChallenge ? '重试保存' : '仅保存'; startButton.textContent = f._createdChallenge ? '重试开跑 →' : '创建并开跑 →';
-    if (workspace === 'new') f.querySelector('[name=title]').focus(); fetchStateSoon();
+    setFormBusy(f, false); renderQAtts(f);
+    btn.textContent = f._createdChallenge ? '重试保存' : '仅保存'; startButton.textContent = f._createdChallenge ? '重试开跑' : '创建并开跑';
+    // 提交期间操作者若已在别处输入(卡片续喂/改名、搜索框),不抢焦点,免得后续按键落进题名栏
+    const active = document.activeElement;
+    const typingElsewhere = active && !composer.contains(active) && active.matches('input,textarea,select,[contenteditable]');
+    if (composerShown() && !typingElsewhere) f.querySelector('[name=title]').focus();
+    fetchStateSoon();
   }
+  if (done && start) await startInBackground(cid, title);
 }
+async function startInBackground(cid, title) {
+  await fetchState(true).catch(() => {});
+  const c = challengesById.get(cid);
+  if (!c || !els.has(cid)) { toast(`「${title}」已保存但未能开跑，请在右侧重试`, 'err'); return; }
+  if (c.status !== 'draft' || els.get(cid)._dispatching) return; // 已在卡片上手动开跑
+  refreshCardShell(c); // 快照读取失败时按钮可能还停在上传中的禁用态
+  await doDispatch(c, false);
+}
+(function wireComposer() {
+  labelFields(composer);
+  const dropzone = composer.querySelector('.dropzone');
+  dropzone.onclick = () => {
+    if (composer._submitting) return;
+    const inp = el('input'); inp.type = 'file'; inp.multiple = true; inp.onchange = () => qAddFiles(composer, inp.files); inp.click();
+  };
+  dropzone.onkeydown = e => { if ((e.key === 'Enter' || e.key === ' ') && !e.ctrlKey && !e.metaKey && !e.altKey) { e.preventDefault(); dropzone.click(); } };
+  composer.addEventListener('dragover', e => { if (isFileDrag(e)) { e.preventDefault(); composer.classList.add('drag'); } });
+  composer.addEventListener('dragleave', () => composer.classList.remove('drag'));
+  composer.addEventListener('drop', e => { composer.classList.remove('drag'); if (isFileDrag(e)) { e.preventDefault(); qAddFiles(composer, droppedFiles(e.dataTransfer)); } });
+  composer.addEventListener('paste', e => {
+    const files = clipboardFiles(e);
+    if (files.length) { e.preventDefault(); qAddFiles(composer, files); return; }
+    if (!e.target.matches('input:not([type=checkbox]),textarea')) { pasteIntoComposer(e); return; }
+    // 只记录"空栏粘贴";真正跳转放在随后的 input 事件里——它与粘贴插入同属一个任务,
+    // 计时器则可能晚几十毫秒,期间紧跟的按键会落进旧栏
+    if (pasteAdvance.checked && !e.target.value && entryFields().includes(e.target)) e.target._pasteAdvance = true;
+  });
+  composer.addEventListener('input', e => {
+    const advance = e.target._pasteAdvance; e.target._pasteAdvance = false;
+    if (advance && e.inputType === 'insertFromPaste' && e.target.value) nextEntryTarget(e.target, true).focus();
+  });
+  composer.addEventListener('keydown', e => {
+    if (e.isComposing) return;
+    const mod = e.ctrlKey || e.metaKey;
+    if (e.target.closest('.bulk')) {
+      if (mod && e.key === 'Enter') { e.preventDefault(); composer.querySelector('[name=bulk-go]').click(); }
+      return;
+    }
+    if (mod && e.key === 'Enter') { e.preventDefault(); qSubmit(composer, null, true); }
+    else if (mod && e.key.toLowerCase() === 's') { e.preventDefault(); qSubmit(composer); }
+    else if (e.key === 'Enter' && !e.shiftKey && entryFields().includes(e.target) && (e.target.tagName === 'INPUT' || !e.target.value)) {
+      e.preventDefault(); nextEntryTarget(e.target, false).focus(); // 多行框有内容时 Enter 仍是换行
+    }
+  });
+  // 点击录入台空白处(包括从其他窗口点回来)不丢失当前输入框焦点,紧接着 Ctrl+V 仍落在原处
+  composer.addEventListener('mousedown', e => {
+    if (e.button || e.target.closest('input,textarea,select,button,a,label,summary,.dropzone,.att')) return;
+    if (composer.contains(document.activeElement) && document.activeElement !== composer) e.preventDefault();
+  });
+  composer.querySelector('[name=go]').onclick = () => qSubmit(composer);
+  composer.querySelector('[name=start]').onclick = () => qSubmit(composer, null, true);
+  const bulk = composer.querySelector('[name=bulk]'), preview = composer.querySelector('[name=preview]');
+  bulk.oninput = () => { const n = parseBulk(bulk.value).length; preview.textContent = n ? `识别 ${n} 题` : ''; };
+  const bulkGo = composer.querySelector('[name=bulk-go]');
+  bulkGo.onclick = () => runAction(bulkGo, async () => {
+    const b = composerBoard(), rows = parseBulk(bulk.value);
+    if (composer._submitting) return;
+    if (!b) { toast('没有可用题型，请在设置 → 板块中添加或显示', 'err'); return; }
+    if (!rows.length) { toast('没有可导入的行', 'err'); return; }
+    let ok = 0; const remain = [], reasons = new Set();
+    setFormBusy(composer, true);
+    try {
+      for (const row of rows) {
+        try { await api('POST', '/api/challenges', { boardId: b.id, title: row.title, desc: row.desc, extra: row.target ? { target: row.target } : {}, executor: composer.querySelector('[name=executor]').value }); ok++; }
+        catch (e) { remain.push(row.raw); reasons.add(e.message); }
+      }
+      toast(`已导入 ${ok} 题到 ${b.name}` + (remain.length ? `，${remain.length} 行失败已保留：${[...reasons].join('；')}` : ''), remain.length ? 'err' : 'ok');
+      bulk.value = remain.join('\n'); bulk.oninput();
+    }
+    finally { setFormBusy(composer, false); bulk.focus(); fetchStateSoon(); }
+  });
+})();
+// 拖到卡片以外的任何位置、或焦点不在输入框时粘贴:都交给录入台,不必瞄准小目标
+let fileDragTimer = 0;
+document.addEventListener('dragover', e => {
+  if (!isFileDrag(e)) return;
+  e.preventDefault(); document.body.classList.add('file-drag');
+  clearTimeout(fileDragTimer); fileDragTimer = setTimeout(() => document.body.classList.remove('file-drag'), 200);
+});
+document.addEventListener('drop', e => {
+  if (!isFileDrag(e)) return;
+  e.preventDefault(); document.body.classList.remove('file-drag');
+  if (e.target.closest?.('.card,#composer') || $('#boot').classList.contains('show')) return;
+  if (composerShown() && !$('#drawer').classList.contains('open')) {
+    const files = droppedFiles(e.dataTransfer);
+    if (files.length && !composer._submitting) toast(`已添加 ${files.length} 个附件到新建题目`, 'ok');
+    qAddFiles(composer, files);
+  } else toast('请把附件拖入对应题目卡片，或切到「新建题目」', 'err');
+});
+// 文字填入录入台第一个空栏(焦点不在可输入框时)
+function pasteIntoComposer(e) {
+  const text = e.clipboardData?.getData('text/plain'), field = entryFields().find(input => !input.value);
+  if (!text?.trim() || !field || composer._submitting) return;
+  e.preventDefault(); field.value = text.trim();
+  (pasteAdvance.checked ? nextEntryTarget(field, true) : field).focus();
+}
+document.addEventListener('paste', e => {
+  if (e.defaultPrevented || !composerShown() || $('#drawer').classList.contains('open') || $('#boot').classList.contains('show')) return;
+  if (e.target.closest?.('#composer,.card,input,textarea,select,[contenteditable]')) return;
+  const files = clipboardFiles(e);
+  if (files.length) { e.preventDefault(); qAddFiles(composer, files); return; }
+  pasteIntoComposer(e);
+});
+addEventListener('beforeunload', e => {
+  if (composer._submitting || pendingUploads.size || qfiles.get(composer)?.length || entryFields().some(input => input.value.trim())) e.preventDefault();
+});
 function buildCol(b) {
   const col = el('div', 'col'); col.dataset.bid = b.id;
   const h = el('div', 'col-h');
@@ -893,105 +1064,16 @@ function buildCol(b) {
   };
   h.append(all);
   h.append(el('span', 'car', '▼'));
-  if (localStorage.getItem((workspace === 'new' ? 'ops-entry-fold-' : 'ops-fold-') + b.id) === '1') col.classList.add('closed');
+  if (localStorage.getItem('ops-fold-' + b.id) === '1') col.classList.add('closed');
   h.setAttribute('aria-expanded', String(!col.classList.contains('closed')));
   h.onclick = () => {
     col.classList.toggle('closed');
     h.setAttribute('aria-expanded', String(!col.classList.contains('closed')));
-    localStorage.setItem((workspace === 'new' ? 'ops-entry-fold-' : 'ops-fold-') + b.id, col.classList.contains('closed') ? '1' : '0');
+    localStorage.setItem('ops-fold-' + b.id, col.classList.contains('closed') ? '1' : '0');
   };
   h.onkeydown = e => { if (e.target === h && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); h.click(); } };
-  const body = el('div', 'col-b');
-  const empty = el('div', 'col-empty', '暂无题目');
-  const add = el('button', 'addbtn', '+ 更多录入 / 批量导入');
-  add.onclick = () => showNewForm(b.id);
-  body.append(empty, add);
-  col.append(h, body);
+  col.append(h, el('div', 'col-b'));
   return col;
-}
-function showNewForm(bid) {
-  setWorkspace('new');
-  const col = $(`.col[data-bid="${bid}"]`);
-  if (!col) return;
-  if (col.querySelector('.newform')) { col.querySelector('.newform [name=title], .newform [name=bulk]')?.focus(); return; }
-  const b = ST.boards.find(x => x.id === bid);
-  const f = el('div', 'newform');
-  col.querySelector('.col-b').prepend(f);
-  renderSingleForm(f, bid, b);
-  f.querySelector('[name=title]').focus();
-}
-
-function syncSingleFields(form, board) {
-  const box = form.querySelector('.single-fields');
-  if (!box || form._submitting) return;
-  const fields = board.fields || [], signature = JSON.stringify(fields);
-  if (box.dataset.fields === signature) return;
-  box.dataset.fields = signature;
-  for (const row of [...box.children]) if (!fields.some(field => row.dataset.key === field.key)) row.remove();
-  fields.forEach((field, index) => {
-    let row = [...box.children].find(item => item.dataset.key === field.key);
-    if (!row) { row = el('div', 'fld'); row.dataset.key = field.key; row.append(el('label'), el('input')); }
-    row.querySelector('label').textContent = field.label + (field.required ? ' *' : '');
-    const input = row.querySelector('input'); input.name = 'x_' + field.key; input.placeholder = field.placeholder || '';
-    if (box.children[index] !== row) box.insertBefore(row, box.children[index] || null);
-  });
-  labelFields(box);
-}
-function renderSingleForm(f, bid, b) {
-  f.innerHTML = `<div class="fld"><label>题名 * <span class="hint">回车录入 · 录完不清空可连录 · Esc 收起</span></label><input name="title" placeholder="如 ezsql"></div>
-    <div class="fld"><label>解题项目</label><select name="executor">${projectOptions()}</select></div>
-    <div class="fld"><label>描述 <span class="hint">关键信息建议直接粘贴文本</span></label><textarea name="desc" rows="2" placeholder="题目线索、提示…"></textarea></div>
-    <div class="single-fields" style="display:contents"></div>
-    <div class="fbtns"><button class="linkish" name="bulk">批量粘贴导入</button><span style="flex:1"></span><button class="btn ghost" name="c">收起</button><button class="btn acc" name="ok">录入</button></div>`;
-  syncSingleFields(f, b);
-  const readAndPost = async () => {
-    const extra = Object.create(null);
-    for (const input of f.querySelectorAll('input[name^="x_"]')) extra[input.name.slice(2)] = input.value;
-    await api('POST', '/api/challenges', { boardId: bid, title: f.querySelector('[name=title]').value,
-      desc: f.querySelector('[name=desc]').value, extra, executor: f.querySelector('[name=executor]').value });
-  };
-  f.querySelector('[name=c]').onclick = () => f.remove();
-  f.querySelector('[name=bulk]').onclick = () => renderBulkForm(f, bid, b);
-  const submit = f.querySelector('[name=ok]');
-  submit.onclick = () => runAction(submit, async () => {
-    setFormBusy(f, true);
-    try { await readAndPost(); f.querySelectorAll('[name=title],[name=url]').forEach(i => i.value = ''); f.querySelector('[name=desc]').value = ''; f.querySelector('[name=title]').focus(); }
-    catch (e) { toast(e.message, 'err'); }
-    finally { setFormBusy(f, false); f.querySelector('[name=title]').focus(); fetchStateSoon(); }
-  });
-  f.querySelector('[name=title]').onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); f.querySelector('[name=ok]').click(); } if (e.key === 'Escape') f.remove(); };
-  labelFields(f);
-}
-
-function renderBulkForm(f, bid, b) {
-  f.innerHTML = `<div class="fld"><label>批量导入 · 每行一题 <span class="hint">格式 <code>题名 | 描述 | 目标地址</code>，后两列可省略；重名行跳过</span></label>
-    <textarea name="bulk" rows="7" class="mono" placeholder="ezsql | 登录框有注入 | http://1.2.3.4:8000/&#10;easy_rsa&#10;pwn1 | nc 待定"></textarea></div>
-    <div class="fld"><label>这批题目的解题项目（录入后可逐题调整）</label><select name="executor">${projectOptions()}</select></div>
-    <div class="hint" name="preview"></div>
-    <div class="fbtns"><button class="linkish" name="back">← 返回单题</button><span style="flex:1"></span><button class="btn acc" name="go">导入</button></div>`;
-  const ta = f.querySelector('[name=bulk]');
-  const pv = f.querySelector('[name=preview]');
-  const upd = () => { pv.textContent = parseBulk(ta.value).length ? `识别 ${parseBulk(ta.value).length} 题` : ''; };
-  ta.oninput = upd;
-  f.querySelector('[name=back]').onclick = () => { renderSingleForm(f, bid, b); f.querySelector('[name=title]').focus(); };
-  const submit = f.querySelector('[name=go]');
-  submit.onclick = () => runAction(submit, async () => {
-    const rows = parseBulk(ta.value);
-    if (!rows.length) { toast('没有可导入的行', 'err'); return; }
-    let ok = 0; const remain = [], reasons = new Set();
-    setFormBusy(f, true);
-    try {
-      for (const row of rows) {
-        try { await api('POST', '/api/challenges', { boardId: bid, title: row.title, desc: row.desc, extra: row.target ? { target: row.target } : {}, executor: f.querySelector('[name=executor]').value }); ok++; }
-        catch (e) { remain.push(row.raw); reasons.add(e.message); }
-      }
-      toast(`已导入 ${ok} 题` + (remain.length ? `，${remain.length} 行失败已保留：${[...reasons].join('；')}` : ''), remain.length ? 'err' : 'ok');
-      ta.value = remain.join('\n'); upd();
-      if (!remain.length) f.remove();
-    }
-    finally { setFormBusy(f, false); if (f.isConnected) ta.focus(); fetchStateSoon(); }
-  });
-  labelFields(f);
 }
 function parseBulk(text) {
   return String(text || '').split('\n').map(l => l.trim()).filter(Boolean).map(raw => {
@@ -1012,20 +1094,18 @@ function syncCards() {
   for (const b of ST.boards) {
     const body = $(`.col[data-bid="${b.id}"] .col-b`); if (!body) continue;
     const list = ST.challenges.filter(c => c.boardId === b.id);
-    const col = body.parentElement;
-    col.querySelector('.col-h .ct').textContent = list.length;
     for (const c of list) {
       let card = els.get(c.id);
       if (!card) { card = buildCard(c); els.set(c.id, card); }
       card.dataset.bid = c.boardId;
-      if (card.parentElement !== body) body.insertBefore(card, body.querySelector('.addbtn'));
+      if (card.parentElement !== body) body.append(card);
     }
     // 仅在顺序错乱时重排(搬移节点会打断输入焦点)
     const nodes = list.map(c => els.get(c.id));
     const existing = [...body.querySelectorAll('.card')];
     let ordered = existing.length === nodes.length;
     if (ordered) for (let i = 0; i < existing.length; i++) if (existing[i] !== nodes[i]) { ordered = false; break; }
-    if (!ordered) nodes.forEach(n => body.insertBefore(n, body.querySelector('.addbtn')));
+    if (!ordered) nodes.forEach(n => body.append(n));
   }
   for (const c of ST.challenges) refreshCardShell(c);
   applyTaskFilters();
@@ -1041,10 +1121,10 @@ function buildCard(c) {
   ttl.append(tinp);
   const edit = el('button', 'iconbtn', '详情'); edit.title = '展开/收起详情';
   edit.setAttribute('aria-label', '展开或收起题目详情');
-  const del = el('button', 'iconbtn', '删除'); del.title = '删除题目';
+  const del = el('button', 'iconbtn danger', '删除'); del.title = '删除题目';
   del.setAttribute('aria-label', '删除题目');
   const timer = el('span', 'solve-timer'); timer.setAttribute('aria-label', '累计解题时间');
-  h.append(chip, timer, ttl, edit, del);
+  h.append(chip, timer, edit, del, ttl);
   card.append(h);
 
   const flagbar = el('div', 'flagbar', ''); flagbar.style.display = 'none';
@@ -1053,8 +1133,8 @@ function buildCard(c) {
   const actionStatus = el('div', 'action-status'); actionStatus.setAttribute('role', 'status'); card.append(actionStatus);
 
   const body = el('div', 'card-b');
-  const project = el('div', 'fld');
-  project.innerHTML = '<label>解题项目</label><div class="row3"><select name="ex" aria-label="解题项目"></select><select name="eng" aria-label="引擎"></select></div><div class="hint project-path" style="overflow-wrap:anywhere"></div>';
+  const project = el('div', 'fld proj');
+  project.innerHTML = '<label>项目</label><div class="row3"><select name="ex" aria-label="解题项目"></select><select name="eng" aria-label="引擎"></select></div><div class="project-path"></div>';
   const detail = el('div', 'detail'); detail.style.display = 'none';
   detail.innerHTML = `
     <div class="fld"><label>所属板块</label><select name="board" aria-label="转移题目板块"></select></div>
@@ -1062,13 +1142,13 @@ function buildCard(c) {
     <div class="xflds"></div>
     <div class="fld"><label>附件 <span class="hint">图片关键信息请写入描述</span></label>
       <div class="dropzone">拖入文件 / ZIP 保存到本题目录 · Ctrl+V 粘贴截图</div><div class="attrow"></div></div>
-    <details class="adv" open><summary>本题模型与模式</summary>
+    <details class="adv"><summary>本题模型与模式</summary>
       <div class="row3"><select name="mode" aria-label="Agent 模式"><option value="yolo">yolo 无人值守</option><option value="build">build 确认</option><option value="plan">plan 只读</option></select></div>
       <div class="row3"><select name="mp" aria-label="模型渠道"></select><input name="mm" aria-label="模型名称" list="mlist-${c.id}" placeholder="模型"><select name="mr" aria-label="推理等级"><option value="low">low</option><option value="high">high</option><option value="max">max</option></select></div>
       <datalist id="mlist-${c.id}"></datalist>
     </details>`;
   const disp = el('div', 'dispatchrow');
-  disp.innerHTML = `<select class="vsel" aria-label="提示词变体"></select><button class="btn acc" name="go">▶ 派发</button>`;
+  disp.innerHTML = `<select class="vsel" aria-label="提示词变体"></select><button class="btn acc" name="go">派发</button>`;
   const term = el('div', 'term');
   term.innerHTML = `<div class="term-h"><button class="tg" aria-expanded="false" aria-controls="term-${c.id}">▸ 实时输出</button><span class="live"></span><a name="download-log" download>下载日志</a></div><div class="term-body" id="term-${c.id}" tabindex="0" aria-label="本题实时输出"></div>`;
   const logWarning = el('div', 'log-warning'); logWarning.hidden = true; logWarning.setAttribute('role', 'status');
@@ -1079,7 +1159,7 @@ function buildCard(c) {
   const tline = el('details', 'tline');
   tline.innerHTML = `<summary>动态</summary><div class="tl-b"></div>`;
   const feed = el('div', 'feedrow');
-  feed.innerHTML = `<input aria-label="续喂指令" placeholder="续喂一句话: 靶机已开放 nc 1.2.3.4 9999 …"><button class="btn ghost" name="send">发送</button>`;
+  feed.innerHTML = `<input aria-label="续喂指令" placeholder="续喂一句话，如：靶机已开放 nc 1.2.3.4 9999"><button class="btn ghost" name="send">发送</button>`;
   const uploadState = el('div', 'upload-state attrow'); uploadState.setAttribute('role', 'status');
   body.append(project, detail, uploadState, disp, term, logWarning, tline, feed);
   card.append(body);
@@ -1089,7 +1169,7 @@ function buildCard(c) {
   card.addEventListener('dragleave', () => card.classList.remove('drag'));
   card.addEventListener('drop', e => { card.classList.remove('drag'); if (isFileDrag(e)) { e.preventDefault(); uploadFiles(c, droppedFiles(e.dataTransfer)); } });
   card.addEventListener('paste', e => {
-    const files = [...(e.clipboardData?.items || [])].filter(i => i.kind === 'file').map(i => i.getAsFile()).filter(Boolean);
+    const files = clipboardFiles(e);
     if (files.length) { uploadFiles(c, files); e.preventDefault(); }
   });
   tinp.onchange = () => saveField(c, { title: tinp.value });
@@ -1120,8 +1200,8 @@ function buildCard(c) {
   };
   const dropzone = detail.querySelector('.dropzone');
   dropzone.tabIndex = 0; dropzone.setAttribute('role', 'button'); dropzone.setAttribute('aria-label', '选择本题附件');
-  dropzone.onkeydown = e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); dropzone.click(); } };
-  edit.onclick = () => { card._detailTouched = true; detail.style.display = detail.style.display === 'none' ? '' : 'none'; };
+  dropzone.onkeydown = e => { if ((e.key === 'Enter' || e.key === ' ') && !e.ctrlKey && !e.metaKey && !e.altKey) { e.preventDefault(); dropzone.click(); } };
+  edit.onclick = () => { detail.style.display = detail.style.display === 'none' ? '' : 'none'; };
   del.onclick = () => runAction(del, async () => {
     if (!confirm(`删除题目「${c.title}」？`)) return;
     // 第二个确认决定是否连同磁盘目录一起删除；取消则保留目录（保留后无法用同名题名重新进入）
@@ -1134,7 +1214,6 @@ function buildCard(c) {
   feed.querySelector('input').onkeydown = e => { if (e.key === 'Enter') doFeed(c); };
 
   labelFields(card);
-  body.insertBefore(detail.querySelector('.adv'), detail);
   return card;
 }
 
@@ -1221,13 +1300,12 @@ async function uploadFiles(c, files) {
     if (previous) await previous;
     const failed = [];
     for (const f of batch) {
-      toast('上传 ' + f.name + ' …');
       try {
         const result = await api('PUT', '/api/challenges/' + c.id + '/attachments', f, f);
         if (Array.isArray(result?.attachments)) c.attachments = result.attachments;
-        toast(f.name + ' 已保存到本题目录', 'ok');
       } catch (e) { failed.push(f); toast(f.name + ' 上传失败: ' + e.message, 'err'); }
     }
+    if (batch.length > failed.length) toast(`已上传 ${batch.length - failed.length} 个附件到「${c.title}」`, 'ok');
     const retained = (failedUploads.get(c.id) || []).filter(file => !batch.includes(file)).concat(failed);
     if (retained.length && ST.challenges.includes(c)) failedUploads.set(c.id, retained); else failedUploads.delete(c.id);
   } finally {
@@ -1235,9 +1313,12 @@ async function uploadFiles(c, files) {
     release(); refreshCardShell(c); fetchStateSoon();
   }
 }
-async function doDispatch(c) {
+async function doDispatch(c, reveal = true) {
   const go = els.get(c.id)?.querySelector('[name=go]');
-  if (go?.disabled) return;
+  if (go?.disabled) {
+    if (!reveal && !els.get(c.id)._dispatching) toast(`「${c.title}」已保存为草稿，暂不能开跑（附件未传完或执行器暂停），请在卡片上重试`, 'err');
+    return;
+  }
   const card = els.get(c.id); card._dispatching = true;
   if (go) { go.disabled = true; go.textContent = '派发中…'; }
   const sel = els.get(c.id)?.querySelector('.vsel');
@@ -1246,12 +1327,14 @@ async function doDispatch(c) {
     if (sel && sel.value !== (c.variantId || '')) await api('PUT', '/api/challenges/' + c.id, { variantId: sel.value || null });
     requireAttachmentsReady(c);
     const r = await api('POST', `/api/challenges/${c.id}/dispatch`, {});
-    toast(r.queued ? '并发已满，已进入队列' : '已派发 → ' + c.title, 'ok');
-    setWorkspace('work', c.id);
+    toast(r.queued ? `「${c.title}」并发已满，已排队` : '已开跑：' + c.title, 'ok');
+    reveal ? setWorkspace('work', c.id) : revealCard(c.id, false);
   } catch (e) {
-    if (e.precheck) {
+    // 后台开跑时操作者正在录下一题:弹 confirm 会被回车/空格误确认成强制派发,只提示
+    if (e.precheck && !reveal) toast(`「${c.title}」${e.message}；已保存为草稿，可在卡片上点「派发」确认后强制开跑`, 'err');
+    else if (e.precheck) {
       if (confirm(e.message + '\n\n仍要派发？')) {
-        try { requireAttachmentsReady(c); await api('POST', `/api/challenges/${c.id}/dispatch`, { force: true }); toast('已强派', 'ok'); setWorkspace('work', c.id); }
+        try { requireAttachmentsReady(c); await api('POST', `/api/challenges/${c.id}/dispatch`, { force: true }); toast('已强制开跑：' + c.title, 'ok'); reveal ? setWorkspace('work', c.id) : revealCard(c.id, false); }
         catch (e2) { toast(e2.message, 'err'); }
       }
     } else toast(e.message, 'err');
@@ -1283,10 +1366,10 @@ const CHIP_TXT = { draft: '草稿', queued: '排队中', running: '运行中', i
 function refreshCardShell(c) {
   const card = els.get(c.id); if (!card) return;
   const chip = card.querySelector('.chip');
-  chip.className = 'chip ' + c.status;
+  chip.className = 'chip ' + c.status; card.dataset.status = c.status;
   chip.querySelector('.txt').textContent = (CHIP_TXT[c.status] || c.status) + (c.queuePos ? ' #' + c.queuePos : '');
 
-  // 详情展开策略:draft 默认展开,派发后默认折叠;用户手动切换后尊重用户
+  // 详情默认折叠(录入在左侧完成,题目区保持紧凑);用户手动展开后保持
   const detail = card.querySelector('.detail');
   const boardSelect = detail.querySelector('[name=board]');
   const boardOptions = JSON.stringify(ST.boards.map(b => [b.id, b.name, b.visible]));
@@ -1304,7 +1387,6 @@ function refreshCardShell(c) {
   warning.hidden = !c.logWriteError && !c.logDropped;
   warning.textContent = [c.logWriteError && '日志写入失败，正在重试：' + c.logWriteError,
     c.logDropped && `磁盘故障期间已舍弃 ${c.logDropped} 个字符，请保留当前终端输出`].filter(Boolean).join('；');
-  if (!card._detailTouched) detail.style.display = c.status === 'draft' ? '' : 'none';
 
   const tinp = card.querySelector('.ttl input');
   if (document.activeElement !== tinp) tinp.value = editedValue(c, 'title', c.title);
@@ -1312,11 +1394,8 @@ function refreshCardShell(c) {
   const fb = card.querySelector('.flagbar');
   if (c.flag) {
     fb.style.display = ''; fb.className = 'flagbar';
-    fb.innerHTML = `<small>🎯 FLAG</small><span>${esc(c.flag)}</span>`;
-    fb.onclick = async () => {
-      try { await navigator.clipboard.writeText(c.flag); toast('flag 已复制', 'ok'); }
-      catch { toast('浏览器禁止复制，请选中 flag 手动复制', 'err'); }
-    };
+    fb.innerHTML = `<small>FLAG</small><span>${esc(c.flag)}</span><span class="copy-hint">点击复制</span>`;
+    fb.onclick = () => copyWithToast(c.flag, 'flag');
     fb.tabIndex = 0; fb.setAttribute('role', 'button'); fb.setAttribute('aria-label', '复制 flag');
     fb.onkeydown = e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); fb.click(); } };
   } else fb.style.display = 'none';
@@ -1352,12 +1431,6 @@ function refreshCardShell(c) {
   exSel.disabled = exLocked; engSel.disabled = exLocked;
   const projectPath = card.querySelector('.project-path');
   projectPath.textContent = [c.projectPath ? '题目录：' + c.projectPath : '', continuationBlocked(c)].filter(Boolean).join(' · ');
-  // 远程执行徽标(非 local 时在派发行前显示执行器/引擎)
-  const disp2 = card.querySelector('.dispatchrow');
-  const wantBadge = curEx !== 'local' ? `@${curEx}` : '@local-ctf';
-  let badge = disp2.querySelector('.exbadge');
-  if (wantBadge && !badge) { badge = el('span', 'exbadge'); disp2.insertBefore(badge, disp2.firstChild); }
-  if (badge) { badge.textContent = wantBadge; badge.title = curEx !== 'local' ? `远程项目 ${curEx} · 引擎 ${engSel.value || ''}` : '本机 local-ctf · zcode'; }
   // 自定义字段
   const b = ST.boards.find(x => x.id === c.boardId);
   const xf = detail.querySelector('.xflds');
@@ -1425,7 +1498,7 @@ function refreshCardShell(c) {
   const TL_TXT = { created: '创建', dispatched: '派发', redispatched: '重新派发', queued: '排队', flag: 'flag', suspect: '疑似',
     'manual-message': '续喂', stopped: '手动停止', interrupted: '中断', 'turn-completed': '回合结束', 'external-turn': '外部接手',
     'proc-dead': '进程退出', 'reconcile-dead': '会话消失', 'session-dead': '会话失效', unqueued: '取消排队', 'dispatch-failed': '派发失败', moved: '转移板块',
-    'auto-wp': '📝 自动派发写 WP' };
+    'auto-wp': '自动写 WP' };
   const tlb = tld.querySelector('.tl-b');
   const tlSig = JSON.stringify((c.timeline || []).slice(-8).map(e => [e.t, e.event, e.note]));
   if (tld.dataset.sig !== tlSig) {
@@ -1464,16 +1537,16 @@ function refreshCardShell(c) {
   }
   const feedInp = card.querySelector('.feedrow input');
   const running = c.turnActive || c.status === 'running', queued = c.status === 'queued';
-  go.textContent = card._dispatching ? '派发中…' : c.status === 'draft' ? '▶ 派发' : '↻ 重新派发';
+  go.textContent = card._dispatching ? '派发中…' : c.status === 'draft' ? '派发' : '重新派发';
   go.style.display = (running || queued) ? 'none' : '';
   go.disabled = !!c.executionPaused || !!card._dispatching || attachmentsPending(c);
   const stopBtn = ensureStopBtn(card);
   stopBtn.style.display = (running || queued) ? '' : 'none';
-  stopBtn.textContent = queued ? '取消排队' : '■ 停止';
+  stopBtn.textContent = queued ? '取消排队' : '停止';
   const interrupted = c.status === 'interrupted' && !(c.executor && c.executor !== 'local' && c.remoteSession?.id);
   feedInp.disabled = !canFeed(c) || card._feeding || attachmentsPending(c);
   feedInp.placeholder = continuationBlocked(c) || (running ? '回合进行中…' : queued ? '排队中…' : interrupted ? '会话已中断 · 请重新派发' :
-    c.status === 'draft' ? '派发后可在此续喂' : '续喂一句话: 靶机已开放 nc 1.2.3.4 9999 …');
+    c.status === 'draft' ? '派发后可在此续喂' : '续喂一句话，如：靶机已开放 nc 1.2.3.4 9999');
   card.querySelector('[name=send]').disabled = feedInp.disabled;
 
   // 终端摘要行
@@ -1489,7 +1562,7 @@ function refreshCardShell(c) {
 function ensureStopBtn(card) {
   let b = card.querySelector('[name=stop]');
   if (!b) {
-    b = el('button', 'btn red', '■ 停止'); b.name = 'stop';
+    b = el('button', 'btn red', '停止'); b.name = 'stop';
     b.onclick = () => runAction(b, async () => {
       const c = ST.challenges.find(x => x.id === b.closest('.card').dataset.cid);
       if (!confirm(c.status === 'queued' ? '取消排队？' : '停止该会话回合？（状态记为已停止）')) return;
@@ -1503,7 +1576,7 @@ function updateSolveTimer(c, card) {
   const total = Math.floor(((Number(c.solveMs) || 0) + (c.solveStartedAt ? Math.max(0, Date.now() - c.solveStartedAt) : 0)) / 1000);
   const hours = Math.floor(total / 3600), minutes = Math.floor(total / 60) % 60, seconds = total % 60;
   const value = (hours ? hours + ':' : '') + String(minutes).padStart(2, '0') + ':' + String(seconds).padStart(2, '0');
-  card.querySelector('.solve-timer').textContent = '⏱ ' + value;
+  card.querySelector('.solve-timer').textContent = value;
 }
 setInterval(() => {
   if (document.hidden) return;
@@ -1536,13 +1609,16 @@ function renderCandidates(c, card) {
   container.dataset.signature = signature; container.replaceChildren();
   candidates.map((item, index) => ({ item, index })).sort((a, b) => (b.item.confidence ?? -1) - (a.item.confidence ?? -1) || a.index - b.index).forEach(({ item }) => {
     const row = el('div', 'candidate-row ' + item.verdict);
-    const value = el('span', 'candidate-value', esc(item.value));
+    const value = el('span', 'candidate-value', esc(item.value)); value.title = '点击复制，提交到比赛平台核对';
     const confidence = el('span', 'candidate-confidence', item.confidence == null ? '未评级' : Math.round(item.confidence * 100) + '%');
     const correct = el('button', 'btn ' + (item.verdict === 'pending' ? 'acc' : 'ghost'), item.verdict === 'correct' ? '✓ 已确认' : '确认正确');
     const incorrect = el('button', 'btn red', item.verdict === 'incorrect' ? '✕ 已排除' : '标记错误');
     correct.disabled = card._verdictSaving || item.verdict === 'correct'; incorrect.disabled = card._verdictSaving || item.verdict === 'incorrect';
+    correct.name = 'correct'; incorrect.name = 'incorrect';
     correct.onclick = () => submitVerdict(c, item, true, card); incorrect.onclick = () => submitVerdict(c, item, false, card);
-    row.append(value, confidence, correct, incorrect); container.append(row);
+    const copy = el('button', 'btn ghost', '复制'); copy.name = 'copy';
+    copy.onclick = value.onclick = () => copyWithToast(item.value, 'flag');
+    row.append(value, confidence, copy, correct, incorrect); container.append(row);
   });
   const action = card.querySelector('.action-status'), pending = c.pendingAction;
   action.replaceChildren();
@@ -1718,7 +1794,7 @@ function renderTermInc(t, box) {
   for (let i = t.r.i; i < t.items.length; i++) {
     const it = t.items[i];
     if (it.k === 'mark') {
-      const d = el('div', it.kind === 'sys' ? 'ln sys' : 'ln mark', (it.kind === 'flag' ? '🎯 ' : it.kind === 'sus' ? '⚑ 疑似 ' : '— ') + esc(it.value));
+      const d = el('div', it.kind === 'sys' ? 'ln sys' : 'ln mark', (it.kind === 'flag' ? 'FLAG ' : it.kind === 'sus' ? '疑似 ' : '— ') + esc(it.value));
       box.append(d); t.r = { i: i + 1, c: 0, atStart: true };
       while (box.children.length > 4000) box.firstElementChild.remove();
       continue;
@@ -1779,12 +1855,25 @@ function termCaret(c, running) {
 
 /* ---- 主题 ---- */
 let theme = localStorage.getItem('ops-theme') || 'auto';
-const THEME_BTN = { auto: '◐ 跟随系统', light: '☀ 浅色', dark: '🌙 深色' };
+const svg = path => '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + path + '</svg>';
+const THEME_BTN = { auto: '跟随系统', light: '浅色', dark: '深色' };
+const THEME_ICON = {
+  auto: svg('<circle cx="12" cy="12" r="9"/><path d="M12 3a9 9 0 0 1 0 18z" fill="currentColor"/>'),
+  light: svg('<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/>'),
+  dark: svg('<path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/>'),
+};
+const BELL = '<path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/>';
+function renderSoundButton() {
+  const b = $('#btn-sound');
+  b.innerHTML = svg(BELL + (soundOn ? '' : '<path d="M3 3l18 18"/>'));
+  b.title = soundOn ? 'flag 提示音：开（点击关闭）' : 'flag 提示音：关（点击开启）';
+  b.classList.toggle('on', soundOn);
+}
 function applyTheme() {
   document.documentElement.removeAttribute('data-theme');
   if (theme === 'light' || theme === 'dark') document.documentElement.dataset.theme = theme;
   const b = $('#btn-theme');
-  if (b) { b.textContent = THEME_BTN[theme]; b.title = '主题:' + THEME_BTN[theme] + '（点击切换）'; b.classList.toggle('on', theme !== 'auto'); }
+  if (b) { b.innerHTML = THEME_ICON[theme]; b.title = '主题：' + THEME_BTN[theme] + '（点击切换）'; b.classList.toggle('on', theme !== 'auto'); }
 }
 $('#btn-theme').onclick = () => {
   theme = theme === 'auto' ? 'light' : theme === 'light' ? 'dark' : 'auto';
@@ -1807,8 +1896,7 @@ function beep() {
 }
 $('#btn-sound').onclick = () => {
   soundOn = !soundOn; localStorage.setItem('ops-sound', soundOn ? '1' : '0');
-  $('#btn-sound').textContent = soundOn ? '🔊 提示音' : '🔈 静音';
-  $('#btn-sound').classList.toggle('on', soundOn);
+  renderSoundButton();
   if (soundOn) beep();
 };
 
@@ -1827,7 +1915,7 @@ document.querySelectorAll('.d-tabs button').forEach((button, index) => button.on
   event.preventDefault(); tabs[next].focus(); tabs[next].click();
 });
 let drawerReturnFocus = null, drawerVersion = 0;
-const drawerBackground = () => document.querySelectorAll('#top,#workspace-nav,#task-tools,#boards,#health');
+const drawerBackground = () => document.querySelectorAll('#top,#workspace-nav,#app,#health');
 function closeDrawer() {
   drawerVersion++;
   $('#drawer').classList.remove('open'); $('#drawer-backdrop').hidden = true;
@@ -1958,32 +2046,26 @@ function renderBoardTab(body) {
   for (const b of ST.boards) {
     const s = el('div', 'sec');
     const h = el('div', 'boardrow');
-    const nm = el('input'); nm.value = b.name; nm.style.maxWidth = '120px'; nm.style.fontWeight = '700'; nm.setAttribute('aria-label', '板块名称');
+    const nm = el('input'); nm.value = b.name; nm.style.fontWeight = '700'; nm.setAttribute('aria-label', '板块名称');
     nm.onchange = async () => { try { await api('PUT', '/api/boards/' + b.id, { name: nm.value }); } catch (e) { toast(e.message, 'err'); } };
-    const sl = el('input'); sl.type = 'number'; sl.min = '0'; sl.max = '8'; sl.value = b.slots || 0;
-    sl.style.maxWidth = '58px'; sl.title = '首页快速录入框数量';
-    sl.setAttribute('aria-label', sl.title);
-    sl.onchange = async () => {
-      try { await api('PUT', '/api/boards/' + b.id, { slots: Number(sl.value) }); toast('录入框数已更新', 'ok'); }
-      catch (e) { toast(e.message, 'err'); }
-    };
     const vis = el('button', 'tbtn' + (b.visible === false ? '' : ' on'));
-    vis.textContent = b.visible === false ? '🚫 已隐藏' : '👁 显示中';
+    vis.textContent = b.visible === false ? '已隐藏' : '显示中';
+    vis.title = '隐藏后不出现在录入题型和题目区';
     vis.onclick = async () => {
       try {
         const r = await api('PUT', '/api/boards/' + b.id, { visible: b.visible === false });
         Object.assign(b, r.board);
-        vis.textContent = b.visible === false ? '🚫 已隐藏' : '👁 显示中'; vis.classList.toggle('on', b.visible !== false);
+        vis.textContent = b.visible === false ? '已隐藏' : '显示中'; vis.classList.toggle('on', b.visible !== false);
       }
       catch (e) { toast(e.message, 'err'); }
     };
-    const del = el('button', 'x', '🗑');
+    const del = el('button', 'x', '删除');
     del.title = '删除板块';
     del.onclick = async () => {
       if (!confirm(`删除板块「${b.name}」？（板块内须无题目）`)) return;
       try { await api('DELETE', '/api/boards/' + b.id); await fetchState(true); renderCurrent(); } catch (e) { toast(e.message, 'err'); }
     };
-    h.append(nm, sl, vis, del);
+    h.append(nm, vis, del);
     const orderRow = el('div', 'boardrow');
     for (const [offset, name, text] of [[-1, 'board-up', '↑ 上移'], [1, 'board-down', '↓ 下移']]) {
       const button = el('button', 'tbtn', text); button.name = name;
@@ -1996,7 +2078,7 @@ function renderBoardTab(body) {
       orderRow.append(button);
     }
     s.append(h, orderRow);
-    s.append(el('div', 'hint', '数字 = 首页快速录入框数量(0-8) · 隐藏后可在此恢复显示 · 自定义字段渲染为 {{key}} 占位符'));
+    s.append(el('div', 'hint', '隐藏后可在此恢复显示 · 自定义字段按顺序出现在录入台，并渲染为 {{key}} 占位符'));
     const fl = el('div'); fl.style.display = 'flex'; fl.style.flexDirection = 'column'; fl.style.gap = '5px';
     const fields = boardFieldDrafts.get(b.id)?.fields || b.fields || [];
     const commit = () => saveBoardFields(b.id, fields).then(() => fetchStateSoon()).catch(async e => {
@@ -2081,7 +2163,7 @@ async function renderDispTab(body) {
     const r = el('div', 'exrow');
     r._savedEngines = data.engines || ['zcode'];
     const mk = (name, label, val, attrs = '', wide = false) => `<div class="fld${wide ? ' ex-wide' : ''}"><label>${label}</label><input name="${name}" value="${esc(val ?? '')}" ${attrs}></div>`;
-    r.innerHTML = `<div class="ex-head"><span class="hint" name="hth" title="连接状态"></span><span>SSH 执行器</span><button class="iconbtn" name="del" title="删除该执行器" aria-label="删除执行器">🗑</button></div><div class="ex-fields">`
+    r.innerHTML = `<div class="ex-head"><span class="hint" name="hth" title="连接状态"></span><span>SSH 执行器</span><button class="iconbtn" name="del" title="删除该执行器" aria-label="删除执行器">删除</button></div><div class="ex-fields">`
       + mk('id', 'ID', data.id, 'placeholder="如 srv1"')
       + mk('user', '用户', data.user)
       + mk('host', '主机（IP / 域名）', data.host)
@@ -2163,8 +2245,8 @@ function renderSysTab(body) {
     <div class="row3"><button class="btn red" name="reset">重置令牌（所有已登录设备失效）</button></div>`;
   s1.querySelector('[name=copy]').onclick = async () => {
     // 从当前登录态复制
-    try { await navigator.clipboard.writeText(TOKEN); toast('当前令牌已复制', 'ok'); }
-    catch {
+    if (await copyText(TOKEN)) toast('当前令牌已复制', 'ok');
+    else {
       const input = s1.querySelector('[name=tk]');
       input.value = TOKEN; input.focus(); input.select();
       toast('已选中当前令牌，请按 Ctrl+C 复制', 'ok');
@@ -2209,9 +2291,7 @@ function renderSysTab(body) {
 
 /* ================= go ================= */
 (async function init() {
-  applyTheme();
-  $('#btn-sound').textContent = soundOn ? '🔊 提示音' : '🔈 静音';
-  $('#btn-sound').classList.toggle('on', soundOn);
+  applyTheme(); renderSoundButton();
   if (!TOKEN) { showBoot(); return; }
   const token = TOKEN;
   try {

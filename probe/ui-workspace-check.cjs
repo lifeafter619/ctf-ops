@@ -6,11 +6,11 @@ module.exports = async page => {
   const context = await page.context().browser().newContext();
   const html = fs.readFileSync(path.join(__dirname, '..', 'console.html'), 'utf8');
   const failures = [], errors = [], requests = [];
-  let checks = 0, failUpload = false, failDispatch = false, queue = false;
+  let checks = 0, failUpload = false, failDispatch = false, queue = false, precheckFail = false, uploadGate = null;
   const check = (value, message) => { checks++; if (!value) failures.push(message); };
   const state = {
-    boards: [{ id: 'web', name: 'Web', fields: [{ key: 'target', label: 'Target' }], slots: 1, order: 1 },
-      { id: 'crypto', name: 'Crypto', fields: [], slots: 0, order: 2 }],
+    boards: [{ id: 'web', name: 'Web', fields: [{ key: 'target', label: 'Target' }], order: 1 },
+      { id: 'crypto', name: 'Crypto', fields: [], order: 2 }],
     challenges: [], variants: { web: [{ id: 'default', name: 'Default' }, { id: 'offline', name: 'Offline' }], crypto: [] },
     config: { workspace: 'fixture', defaultModel: { providerId: 'fixture', modelId: 'model', reasoningLevel: 'high' },
       defaultMode: 'yolo', maxConcurrent: 4, flagRegex: '', executors: [] }, serverOk: true,
@@ -34,11 +34,14 @@ module.exports = async page => {
         result = { ok: true, delivered: false, challenge: c };
       } else if (url.pathname.endsWith('/attachments')) {
         requests.push('upload');
+        if (uploadGate) await uploadGate;
         if (failUpload) { status = 500; result = { error: 'fixture upload failed' }; }
         else { c.attachments.push({ origName: 'fixture.txt', diskPath: 'fixture.txt', size: 5 }); result.attachments = c.attachments; }
       } else if (url.pathname.endsWith('/dispatch')) {
-        requests.push('dispatch');
-        if (failDispatch) { status = 503; result = { error: 'fixture dispatch failed' }; }
+        const force = !!req.postDataJSON()?.force;
+        requests.push(force ? 'force-dispatch' : 'dispatch');
+        if (precheckFail && !force) { status = 400; result = { error: 'fixture precheck failed', precheck: true }; }
+        else if (failDispatch) { status = 503; result = { error: 'fixture dispatch failed' }; }
         else { c.status = queue ? 'queued' : 'running'; c.turnActive = !queue; c.sessionId = 'sess_fixture'; result.queued = queue; }
       } else if (req.method() === 'PUT') { Object.assign(c, req.postDataJSON()); result.challenge = c; }
     }
@@ -48,73 +51,125 @@ module.exports = async page => {
     const current = await context.newPage(); current.setDefaultTimeout(5000);
     current.on('pageerror', error => errors.push(error.message));
     await current.addInitScript(() => { localStorage.setItem('ops-token', 'fixture'); window.EventSource = class { close() {} }; });
+    await current.setViewportSize({ width: 1440, height: 900 });
     await current.goto('http://workspace.fixture/');
     await current.waitForFunction(() => !!ST);
     const entry = current.locator('#workspace-new'), work = current.locator('#workspace-work');
-    check(await entry.count() === 1 && await work.count() === 1, 'both workspace buttons must exist');
-    if (!await entry.count()) return { checks, failures };
-    check(await entry.getAttribute('aria-selected') === 'true', 'initial workspace must be fast entry');
-    check(!await current.locator('#task-tools').isVisible(), 'search must not displace new-entry forms');
-    const quick = current.locator('.col[data-bid="web"] .qcard');
-    await quick.locator('[name=title]').fill('first');
-    await quick.locator('[name=desc]').fill('kept description');
-    await current.evaluate(() => qAddFiles(document.querySelector('.qcard'), [new File(['hello'], 'fixture.txt')]));
-    await work.click();
-    check(!await quick.isVisible(), 'working workspace must hide entry forms');
-    await entry.click();
-    check(await quick.locator('[name=title]').inputValue() === 'first' && (await quick.locator('.attrow').innerText()).includes('fixture.txt'), 'switching must preserve text and files');
-    await quick.locator('[name=variant]').selectOption('offline');
+    const composer = current.locator('#composer'), idle = () => current.waitForFunction(() => !document.querySelector('#composer')._submitting);
+    check(await composer.isVisible() && await current.locator('#task-tools').isVisible() && !await entry.isVisible(),
+      'wide layout must show the composer and the task list together without switching tabs');
+    check(await composer.locator('[name=title]').evaluate(input => input.placeholder.includes('题名')), 'the composer must start with the title field');
+
+    // 复制顺序:粘贴进空栏后自动跳到下一个空栏,回车跳到紧邻下一栏
+    const advanced = await current.evaluate(async () => {
+      const form = document.querySelector('#composer'), paste = (target, text) => {
+        target.focus();
+        target.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: new DataTransfer() }));
+        target.value += text; // 合成事件不会执行浏览器默认插入,这里代替它并补发同一任务内的 input
+        target.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertFromPaste' }));
+      };
+      const at = name => document.activeElement === form.querySelector(`[name=${name}]`);
+      const enter = target => target.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+      paste(form.querySelector('[name=title]'), 'pasted title'); const toDesc = at('desc');
+      paste(form.querySelector('[name=desc]'), 'pasted description'); const toHint = at('hint');
+      const hintEnter = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true });
+      form.querySelector('[name=hint]').dispatchEvent(hintEnter);
+      const emptySkips = hintEnter.defaultPrevented && at('qf_target');
+      form.querySelector('[name=desc]').focus();
+      const descEnter = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true });
+      form.querySelector('[name=desc]').dispatchEvent(descEnter);
+      const newlineKept = !descEnter.defaultPrevented && at('desc');
+      paste(form.querySelector('[name=qf_target]'), 'nc 127.0.0.1 9999');
+      const toDrop = document.activeElement === form.querySelector('.dropzone');
+      paste(form.querySelector('[name=title]'), ' again');
+      const appendStays = at('title'); // 非空栏粘贴是追加,不跳走
+      enter(form.querySelector('[name=title]'));
+      const enterNext = at('desc');
+      form.querySelectorAll('[name=title],[name=desc],[name=hint],[name^=qf_]').forEach(input => input.value = '');
+      document.activeElement.blur();
+      const transfer = new DataTransfer(); transfer.setData('text/plain', '  routed title  ');
+      document.body.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: transfer }));
+      const routed = form.querySelector('[name=title]').value === 'routed title' && at('desc');
+      form.querySelector('[name=title]').value = '';
+      return { toDesc, toHint, emptySkips, newlineKept, toDrop, appendStays, enterNext, routed };
+    });
+    check(advanced.toDesc && advanced.toHint && advanced.toDrop, 'pasting into an empty field must advance title → description → hint → target → attachments');
+    check(advanced.emptySkips && advanced.newlineKept, 'Enter must skip an empty multi-line field but keep newlines in one with text');
+    check(advanced.appendStays, 'pasting into a field that already has text must not move focus');
+    check(advanced.enterNext, 'Enter in a single-line composer field must move to the next field instead of submitting');
+    check(advanced.routed, 'pasting while no field is focused must fill the first empty composer field');
+
+    await composer.locator('[name=title]').fill('first');
+    await composer.locator('[name=desc]').fill('kept description');
+    await composer.locator('[name=hint]').fill('look at robots.txt');
+    await current.evaluate(() => qAddFiles(document.querySelector('#composer'), [new File(['hello'], 'fixture.txt')]));
+    await composer.locator('[name=variant]').selectOption('offline');
     await current.waitForFunction(() => MODELS.length > 0);
-    await quick.locator('[name=qmodel]').selectOption({ label: 'Fixture provider · second' });
+    await composer.locator('[name=qmodel]').selectOption({ label: 'Fixture provider · second' });
     failUpload = true;
-    await quick.locator('[name=start]').click();
-    await current.waitForFunction(() => !document.querySelector('.qcard')._submitting);
+    await composer.locator('[name=start]').click();
+    await idle();
     check(state.challenges.length === 1 && !requests.includes('dispatch'), 'failed attachment upload must prevent dispatch');
-    check(await entry.getAttribute('aria-selected') === 'true' && await quick.locator('[name=title]').inputValue() === 'first', 'failed upload must retain the entry workspace and draft');
+    check(await composer.locator('[name=title]').inputValue() === 'first' && (await composer.locator('.attrow').innerText()).includes('fixture.txt'),
+      'failed upload must keep the composer draft and its files for retry');
+    check(state.challenges[0].desc === 'kept description\n\n提示：look at robots.txt', 'the hint must be merged into the saved description');
+    await composer.locator('[name=title]').focus();
+    await current.keyboard.press('Alt+2');
+    await composer.getByRole('radio', { name: /Crypto/ }).click();
+    check(await composer.evaluate(form => form.dataset.bid) === 'web' && (await current.locator('#toasts').innerText()).includes('切换题型'),
+      'a created task waiting for retry must keep its category against Alt+digit and chip clicks');
     failUpload = false; failDispatch = true;
-    await quick.locator('[name=start]').click();
-    await current.waitForFunction(() => !document.querySelector('.qcard')._submitting);
+    await composer.locator('[name=start]').click();
+    await current.waitForFunction(() => document.querySelector('#toasts').textContent.includes('fixture dispatch failed'));
     check(state.challenges.length === 1 && state.challenges[0].attachments.length === 1, 'retry must reuse the created task and upload once');
-    check(await quick.locator('[name=title]').inputValue() === 'first' && await entry.getAttribute('aria-selected') === 'true', 'failed dispatch must keep a retryable form');
+    check(await composer.locator('[name=title]').inputValue() === '' && await composer.locator('[name=start]').isEnabled(),
+      'the composer must be cleared and usable as soon as the task and files are saved, before dispatch completes');
+    check(state.challenges[0].model?.modelId === 'second' && state.challenges[0].variantId === 'offline', 'composer configuration must reach the created task before dispatch');
+    const firstCard = current.locator('.card').first();
+    check(await firstCard.isVisible() && await firstCard.locator('[name=go]').isEnabled(), 'a failed background dispatch must leave a retryable draft card');
     failDispatch = false; queue = true;
-    await quick.locator('[name=start]').click();
-    await current.waitForFunction(() => document.querySelector('#workspace-work').getAttribute('aria-selected') === 'true');
+    await firstCard.locator('[name=go]').click();
+    await current.waitForFunction(() => ST.challenges[0].status === 'queued');
     check(state.challenges.length === 1 && requests.filter(x => x === 'upload').length === 2, 'dispatch retry must not recreate tasks or upload completed files again');
-    check(state.challenges[0].model?.modelId === 'second' && state.challenges[0].variantId === 'offline', 'quick-entry configuration must reach the created task before dispatch');
-    check(await current.locator('.card').first().isVisible(), 'queued task must be visible after automatic switch');
-    await entry.click();
-    check(await quick.locator('[name=title]').inputValue() === '' && await quick.locator('[name=variant]').inputValue() === 'offline', 'successful entry clears content and preserves configuration');
-    check(await quick.locator('[name=qmodel]').inputValue() !== '', 'model selection must stay ready for the next challenge');
-    await quick.locator('[name=title]').fill('save-only');
-    await quick.locator('[name=go]').click();
-    await current.waitForFunction(() => !document.querySelector('.qcard')._submitting);
-    check(await entry.getAttribute('aria-selected') === 'true' && state.challenges[1].status === 'draft', 'save-only must keep fast entry selected');
-    await work.click();
+    check(await composer.locator('[name=variant]').inputValue() === 'offline' && await composer.locator('[name=qmodel]').inputValue() !== '',
+      'project, variant and model must stay ready for the next challenge');
+
+    const beforeSave = requests.length;
+    await composer.locator('[name=title]').fill('save-only');
+    await composer.locator('[name=title]').press('Control+s');
+    await idle();
+    await current.waitForFunction(() => ST.challenges.length === 2);
+    check(state.challenges[1].status === 'draft' && !requests.slice(beforeSave).includes('dispatch'), 'Ctrl+S must save a draft without starting it');
     await current.locator('#task-search').fill('no match');
-    await entry.click();
-    check(await quick.isVisible(), 'working filters must not hide entry forms');
-    await quick.locator('[name=title]').fill('start-now'); queue = false;
-    await quick.locator('[name=start]').click();
-    await current.waitForFunction(() => document.querySelector('#workspace-work').getAttribute('aria-selected') === 'true');
-    check(await current.locator('.card').last().isVisible(), 'automatic switch clears filters that would hide the newly started task');
-    await current.evaluate(() => { document.querySelector('#toasts').replaceChildren(); document.querySelector('#boards').scrollTop = 0; document.querySelectorAll('.col-b').forEach(col => col.scrollTop = 0); });
-    await current.setViewportSize({ width: 1440, height: 900 });
+    check(await composer.isVisible(), 'task filters must not hide the composer');
+    await current.locator('#filter-clear').click();
+    queue = false;
+    await composer.locator('[name=title]').fill('start-now');
+    await composer.locator('[name=title]').press('Control+Enter');
+    await current.waitForFunction(() => ST.challenges[2]?.status === 'running');
+    check(await composer.locator('[name=title]').evaluate(input => input === document.activeElement && !input.value), 'focus must return to an empty title for the next challenge');
+    check(await current.locator('.card').last().isVisible(), 'a started task must appear in the task list without leaving the composer');
+
+    await current.evaluate(() => { document.querySelector('#toasts').replaceChildren(); document.querySelector('#boards').scrollTop = 0; });
     fs.mkdirSync(path.join(__dirname, '..', 'output/playwright'), { recursive: true });
-    await current.screenshot({ path: path.join(__dirname, '..', 'output/playwright/workspace-work.png') });
-    await entry.click();
-    await current.screenshot({ path: path.join(__dirname, '..', 'output/playwright/workspace-new.png') });
+    await current.screenshot({ path: path.join(__dirname, '..', 'output/playwright/workspace-split.png') });
     for (const width of [320, 390, 768, 1440]) {
       await current.setViewportSize({ width, height: 900 });
-      for (const tab of [entry, work]) {
+      const narrow = width < 1000;
+      check(await entry.isVisible() === narrow, 'workspace tabs must appear only on narrow screens at ' + width);
+      for (const tab of narrow ? [entry, work] : []) {
         await tab.click();
-        check(await current.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), 'workspace must fit width ' + width);
+        check(await composer.isVisible() === (tab === entry) && await current.locator('#task-tools').isVisible() === (tab === work), 'tabs must switch panes at ' + width);
       }
+      check(await current.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), 'workspace must fit width ' + width);
     }
     await current.setViewportSize({ width: 390, height: 844 }); await entry.click();
     await current.screenshot({ path: path.join(__dirname, '..', 'output/playwright/workspace-mobile.png') });
+    await current.setViewportSize({ width: 1440, height: 900 });
+
     const task = state.challenges[2]; task.verdictRevision = 2;
     task.pendingAction = { status: 'uncertain', kind: 'writeup', sessionId: task.sessionId, revision: 2 };
-    await current.evaluate(() => fetchState(true)); await work.click();
+    await current.evaluate(() => fetchState(true));
     const action = current.locator('.card').last().locator('.action-status');
     await action.getByRole('button', { name: '核对送达', exact: true }).click();
     await current.waitForFunction(() => !els.get(ST.challenges[2].id)._verdictSaving);
@@ -168,7 +223,7 @@ module.exports = async page => {
             release(json({ ok: true, delivered: true, challenge: stale }));
             await pending;
             return { request, refreshed: observations.length > 0, preserved: observations.every(value => value === expected),
-              current: relevant() === expected, ready: !card._verdictSaving && !card.querySelector('.candidate-list button').disabled };
+              current: relevant() === expected, ready: !card._verdictSaving && !card.querySelector('.candidate-list [name=correct]').disabled };
           } finally { window.fetch = original; await fetchState(true); }
         }, { kind, update });
         check(delayed.request.sessionId === 'sess_before_response' && (kind !== 'action' || delayed.request.revision === 3), kind + ' request must remain bound to its submitted session and verdict revision');
@@ -176,19 +231,127 @@ module.exports = async page => {
         check(delayed.ready, kind + ' controls must recover after ignoring a stale ' + update + ' response');
       }
     }
-    await entry.click();
-    await current.evaluate(() => {
-      showNewForm('web');
-      renderBulkForm(document.querySelector('.col[data-bid="web"] .newform'), 'web', ST.boards.find(board => board.id === 'web'));
+    const copied = await current.evaluate(async () => {
+      const c = ST.challenges[2], card = els.get(c.id), saved = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+      let text = null;
+      Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async value => { text = value; } } });
+      try {
+        Object.assign(c, { status: 'review', candidates: [{ sessionId: c.sessionId, value: 'flag{copy_me}', verdict: 'pending', confidence: 0.8 }] });
+        refreshCardShell(c); updateStats();
+        await card.querySelector('.candidate-list [name=copy]').onclick();
+        return { text, title: document.title };
+      } finally { if (saved) Object.defineProperty(navigator, 'clipboard', saved); else delete navigator.clipboard; await fetchState(true); }
     });
-    const bulk = current.locator('.col[data-bid="web"] .newform');
-    await bulk.locator('[name=bulk]').fill('bulk target | legacy description | http://example.test:8000/\nbulk description | optional target\nbulk title');
-    await bulk.locator('[name=go]').click();
-    await bulk.waitFor({ state: 'detached' });
+    check(copied.text === 'flag{copy_me}', 'a flag candidate must copy to the clipboard with one click');
+    check(copied.title.startsWith('(1)'), 'pending reviews must be counted in the browser tab title');
+    const toastText = () => current.locator('#toasts').innerText();
+    const clearToasts = () => current.evaluate(() => document.querySelector('#toasts').replaceChildren());
+
+    // P2: a background start must never open confirm(); the operator is already typing the next task
+    await clearToasts(); precheckFail = true;
+    await current.evaluate(() => { window.__confirms = 0; window.confirm = () => { window.__confirms++; return true; }; });
+    await composer.locator('[name=title]').fill('precheck-bg');
+    await composer.locator('[name=title]').press('Control+Enter');
+    await current.waitForFunction(() => document.querySelector('#toasts').textContent.includes('fixture precheck failed'));
+    const precheck = state.challenges.find(c => c.title === 'precheck-bg');
+    check(await current.evaluate(() => window.__confirms) === 0 && !requests.includes('force-dispatch'),
+      'a failed precheck during a background start must not prompt or force-dispatch');
+    check(precheck?.status === 'draft' && (await toastText()).includes('派发'), 'a failed background precheck must leave a draft and say how to start it');
+    await current.locator(`.card[data-cid="${precheck.id}"] [name=go]`).click();
+    await current.waitForFunction(() => ST.challenges.find(c => c.title === 'precheck-bg')?.status === 'running');
+    check(await current.evaluate(() => window.__confirms) === 1 && requests.includes('force-dispatch'), 'the card button must still offer the explicit forced start');
+    precheckFail = false;
+
+    // P3: Ctrl+Enter on the focused dropzone only submits
+    await composer.locator('[name=title]').fill('dropzone-submit');
+    await composer.locator('.dropzone').focus();
+    const chooser = current.waitForEvent('filechooser', { timeout: 600 }).then(() => true, () => false);
+    await current.keyboard.press('Control+Enter');
+    check(!await chooser, 'Ctrl+Enter on the attachment dropzone must not open the file picker');
+    await current.waitForFunction(() => ST.challenges.find(c => c.title === 'dropzone-submit')?.status === 'running');
+
+    // P3: finishing a slow submission must not steal focus from where the operator is now typing
+    let releaseUpload; uploadGate = new Promise(resolve => releaseUpload = resolve);
+    await composer.locator('[name=title]').fill('focus-keep');
+    await current.evaluate(() => qAddFiles(document.querySelector('#composer'), [new File(['slow'], 'slow.bin')]));
+    await composer.locator('[name=start]').click();
+    await current.waitForFunction(() => document.querySelector('#composer')._submitting);
+    await current.locator('#task-search').click();
+    await current.keyboard.type('abc');
+    releaseUpload(); uploadGate = null;
+    await current.waitForFunction(() => ST.challenges.find(c => c.title === 'focus-keep')?.status === 'running');
+    check(await current.locator('#task-search').evaluate(input => input === document.activeElement && input.value === 'abc'),
+      'a finished submission must leave focus and keystrokes where the operator moved them');
+    await current.locator('#filter-clear').click();
+
+    // gap: a background start under an active filter reveals the new task
+    await current.locator('#task-search').fill('zzz-no-match');
+    await composer.locator('[name=title]').fill('filtered-start');
+    await composer.locator('[name=title]').press('Control+Enter');
+    await current.waitForFunction(() => ST.challenges.find(c => c.title === 'filtered-start')?.status === 'running');
+    const filteredId = state.challenges.find(c => c.title === 'filtered-start').id;
+    check(await current.locator('#task-search').inputValue() === '' && await current.locator(`.card[data-cid="${filteredId}"]`).isVisible(),
+      'starting a task must clear filters that would hide it');
+
+    // P4: a blocked background start reports instead of silently leaving a draft
+    await clearToasts();
+    const blocked = await current.evaluate(async () => {
+      const c = ST.challenges.find(task => task.title === 'save-only');
+      failedUploads.set(c.id, [new File(['x'], 'pending.zip')]);
+      try { await startInBackground(c.id, c.title); return c.status; }
+      finally { failedUploads.delete(c.id); refreshCardShell(c); }
+    });
+    check(blocked === 'draft' && (await toastText()).includes('save-only'), 'a background start blocked by pending attachments must tell the operator');
+
+    // P3: paste with a chip focused fills the first empty field
+    await composer.getByRole('radio', { name: /Web/ }).focus();
+    await current.evaluate(() => {
+      const data = new DataTransfer(); data.setData('text/plain', 'chip paste');
+      document.activeElement.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: data }));
+    });
+    check(await composer.locator('[name=title]').inputValue() === 'chip paste', 'pasting while a composer chip has focus must fill the first empty field');
+    await composer.locator('[name=title]').fill('');
+
+    // P4: drops on the login overlay never reach the hidden composer
+    const bootDrop = await current.evaluate(() => {
+      document.querySelector('#boot').classList.add('show');
+      const data = new DataTransfer(); data.items.add(new File(['x'], 'boot.zip'));
+      const drop = new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: data });
+      document.querySelector('#boot').dispatchEvent(drop);
+      document.querySelector('#boot').classList.remove('show');
+      return drop.defaultPrevented && !(qfiles.get(document.querySelector('#composer')) || []).length;
+    });
+    check(bootDrop, 'a file dropped on the login overlay must be ignored without navigating away');
+
+    // gaps: narrow tabs keep drafts and files; drops outside cards on the task tab explain where to drop
+    await current.setViewportSize({ width: 390, height: 844 });
+    await entry.click();
+    await composer.locator('[name=title]').fill('narrow draft');
+    await current.evaluate(() => qAddFiles(document.querySelector('#composer'), [new File(['n'], 'narrow.zip')]));
+    await work.click();
+    await clearToasts();
+    const narrowDrop = await current.evaluate(() => {
+      const data = new DataTransfer(); data.items.add(new File(['x'], 'stray.zip'));
+      document.querySelector('#boards').dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: data }));
+      return qfiles.get(document.querySelector('#composer')).map(file => file.name).join();
+    });
+    check(narrowDrop === 'narrow.zip' && (await toastText()).includes('对应题目卡片'), 'with the composer hidden, stray drops must explain where to drop instead of attaching silently');
+    await entry.click();
+    check(await composer.locator('[name=title]').inputValue() === 'narrow draft' && (await composer.locator('.attrow').innerText()).includes('narrow.zip'),
+      'switching narrow tabs must preserve composer text and files');
+    await current.evaluate(() => { const form = document.querySelector('#composer'); qfiles.set(form, []); renderQAtts(form); form.querySelector('[name=title]').value = ''; });
+    await current.setViewportSize({ width: 1440, height: 900 });
+
+    const beforeBulk = state.challenges.length;
+    await composer.locator('details.bulk summary').click();
+    await composer.locator('[name=bulk]').fill('bulk target | legacy description | http://example.test:8000/\nbulk description | optional target\nbulk title');
+    await composer.locator('[name=bulk-go]').click();
+    await current.waitForFunction(count => ST.challenges.length === count, beforeBulk + 3);
     const imported = state.challenges.slice(-3);
     check(imported[0].extra?.target === 'http://example.test:8000/' && !Object.hasOwn(imported[0], 'url'), 'legacy bulk third column must populate the existing target field instead of an invisible URL field');
     check(imported[0].title === 'bulk target' && imported[0].desc === 'legacy description', 'bulk import must retain existing three-column title and description parsing');
     check(imported[1].desc === 'optional target' && imported[2].title === 'bulk title' && imported[2].desc === '', 'bulk import must continue accepting one-column and two-column input');
+    check(await composer.locator('[name=bulk]').inputValue() === '', 'a fully imported batch must clear the bulk box');
     check(errors.length === 0, 'workspace fixture must have no page errors: ' + errors.join('; '));
   } finally { await context.close(); }
   return { checks, failures };

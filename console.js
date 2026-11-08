@@ -482,7 +482,9 @@ class ZcClient {
     else log('[zc] 反向请求(自动应答空对象):', j.method);
     try { this.proc.stdin.write(JSON.stringify({ id: j.id, result }) + '\n'); } catch {}
   }
-  req(method, params, timeoutMs = 20000) {
+  // async:原生项目解析失败(nativeWorkspace 抛 409)也只变成 rejection,
+  // 不会以同步异常打断 setStatus / PUT 这类先改内存、后落盘的调用方
+  async req(method, params, timeoutMs = 20000) {
     if (this.desktop && !this.down) {
       const c = params?.sessionId && challengeBySession(params.sessionId);
       const workspace = params?.workspace || this.desktop.workspaces.get(params?.sessionId)
@@ -2457,7 +2459,9 @@ const invalidateTokenHash = () => { tokenHash = null; };
 function checkToken(req, urlObj) {
   const h = req.headers.authorization || '';
   const bearer = h.startsWith('Bearer ') ? h.slice(7) : '';
-  const q = urlObj.searchParams.get('token') || '';
+  // ?token= 只给浏览器无法带请求头的 GET(EventSource、日志/附件下载链接)。
+  // 这些链接会留在下载记录和文件来源信息里,泄露后不应能写入或派发
+  const q = req.method === 'GET' || req.method === 'HEAD' ? urlObj.searchParams.get('token') || '' : '';
   const given = bearer || q;
   if (!given || !store.config.token) return false;
   // 双方先哈希成定长再 timingSafeEqual:常数时间比较,防逐字节定时推测 token
@@ -2483,9 +2487,11 @@ function newChallenge(boardId, title) {
     timeline: [{ t: now(), event: 'created', note: '' }],
   };
 }
-function validateExtra(board, extra) {
+// onlySubmitted:编辑时只校验本次提交的字段。板块新增多个必填字段后,旧卡片逐个补填不能互相卡住
+function validateExtra(board, extra, onlySubmitted = false) {
   const out = Object.create(null);
   for (const f of (board.fields || [])) {
+    if (onlySubmitted && !(extra && Object.hasOwn(extra, f.key))) continue;
     const v = extra && Object.hasOwn(extra, f.key) && extra[f.key] != null ? String(extra[f.key]).trim() : '';
     if (f.required && !v) throw httpError(400, `字段「${f.label}」必填`);
     out[f.key] = v;
@@ -2644,11 +2650,14 @@ route('PUT', /^\/api\/challenges\/(c_[0-9a-f]+)$/, async (req, res, m) => {
   if (moving && (turnActive(c) || c.status === 'queued' || uploads.has(c.id))) throw httpError(409, '回合、排队或上传进行中，请结束后转移');
   if (dispatches.has(c.id)) throw httpError(409, '派发初始化中，请稍后修改题目');
   const extra = moving ? { ...c.extra, ...validateExtra(board, { ...c.extra, ...(body.extra || {}) }) }
-    : body.extra !== undefined ? { ...c.extra, ...validateExtra(board, { ...c.extra, ...body.extra }) } : c.extra;
+    : body.extra !== undefined ? { ...c.extra, ...validateExtra(board, body.extra, true) } : c.extra;
   if (body.mode !== undefined && !['yolo', 'build', 'plan'].includes(body.mode)) throw httpError(400, 'mode 非法');
   if (body.model != null && (typeof body.model !== 'object' || typeof body.model.providerId !== 'string' || !body.model.providerId.trim() || typeof body.model.modelId !== 'string' || !body.model.modelId.trim()))
     throw httpError(400, 'model 需 providerId/modelId');
   const selection = validateExecutorSelection(c, body);
+  // 所有取值先完成转换,再做目录改名等副作用,避免改名后才抛错留下半更新状态
+  const desc = body.desc !== undefined ? String(body.desc) : undefined;
+  const url = body.url !== undefined ? String(body.url) : undefined;
   if (body.title !== undefined) {
     const title = String(body.title).trim();
     if (!title) throw httpError(400, '题名不能为空');
@@ -2668,8 +2677,8 @@ route('PUT', /^\/api\/challenges\/(c_[0-9a-f]+)$/, async (req, res, m) => {
     }
     c.title = title;
   }
-  if (body.desc !== undefined) c.desc = String(body.desc);
-  if (body.url !== undefined) c.url = String(body.url);
+  if (desc !== undefined) c.desc = desc;
+  if (url !== undefined) c.url = url;
   c.extra = extra;
   if (moving) { c.boardId = board.id; c.variantId = null; addTimeline(c, 'moved', board.name); }
   if (body.mode !== undefined) c.mode = body.mode;
@@ -3029,6 +3038,8 @@ function lanAddresses(port) {
   return out;
 }
 
+// 附件上限 4GB:Node 默认 300s 的整请求时限会在局域网慢速上传大镜像时中途断开;头部时限(60s)仍防慢速攻击
+server.requestTimeout = 0;
 store.load();
 startupRemoteExecutors(); // config.executors → RemoteCliExecutor 实例(含首次 ssh 探活)
 // 监听失败(端口占用等)不能裸抛 uncaughtException:给出可操作的提示并安全落盘退出
@@ -3054,16 +3065,9 @@ function stopExecutors() {
   for (const ex of remoteExecutors.values()) ex.stop();
   zc.stop();
 }
-process.on('SIGINT', () => {
-  log('退出中...');
-  stopExecutors();
-  flushAllLogs(true);
-  flushState();
-  process.exit(0);
-});
-// systemd/容器/进程管理器发的都是 SIGTERM;Windows 下部分工具链也用它,漏掉会走 uncaughtException 兜底误报
-process.on('SIGTERM', () => {
-  log('收到 SIGTERM，退出中...');
+// SIGTERM:systemd/容器/进程管理器;SIGHUP:Windows 上直接关闭「启动控制台」窗口。都要先落盘再退出
+for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, () => {
+  log(`收到 ${signal}，退出中...`);
   stopExecutors();
   flushAllLogs(true);
   flushState();
