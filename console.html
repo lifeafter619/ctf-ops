@@ -585,6 +585,7 @@ function syncBoards() {
     col.hidden = b.visible === false;
     col.querySelector('.nm').textContent = b.name;
     syncQuick(col, b);
+    for (const form of col.querySelectorAll('.newform')) syncSingleFields(form, b);
     if (col.previousElementSibling !== previous) box.insertBefore(col, previous ? previous.nextElementSibling : box.firstElementChild);
     previous = col;
   }
@@ -609,7 +610,9 @@ function syncQuick(col, b) {
   const want = Math.max(0, Math.min(8, Number(b.slots) || 0));
   const qcards = [...body.querySelectorAll('.qcard')];
   for (let i = qcards.length; i < want; i++) body.prepend(buildQuickCard(b));
-  if (qcards.length > want) qcards.slice(want).forEach(q => { if (!q._submitting && !qfiles.get(q)?.length) q.remove(); });
+  if (qcards.length > want) qcards.slice(want).forEach(q => {
+    if (!q._submitting && !qfiles.get(q)?.length && ![...q.querySelectorAll('input,textarea')].some(input => input.value)) q.remove();
+  });
   for (const f of body.querySelectorAll('.qcard')) renderQuickFields(f, b);
   body.querySelector('.col-empty').style.display = (ST.challenges.some(c => c.boardId === b.id) || want > 0) ? 'none' : '';
 }
@@ -790,13 +793,30 @@ function showNewForm(bid) {
   f.querySelector('[name=title]').focus();
 }
 
+function syncSingleFields(form, board) {
+  const box = form.querySelector('.single-fields');
+  if (!box || form._submitting) return;
+  const fields = board.fields || [], signature = JSON.stringify(fields);
+  if (box.dataset.fields === signature) return;
+  box.dataset.fields = signature;
+  for (const row of [...box.children]) if (!fields.some(field => row.dataset.key === field.key)) row.remove();
+  fields.forEach((field, index) => {
+    let row = [...box.children].find(item => item.dataset.key === field.key);
+    if (!row) { row = el('div', 'fld'); row.dataset.key = field.key; row.append(el('label'), el('input')); }
+    row.querySelector('label').textContent = field.label + (field.required ? ' *' : '');
+    const input = row.querySelector('input'); input.name = 'x_' + field.key; input.placeholder = field.placeholder || '';
+    if (box.children[index] !== row) box.insertBefore(row, box.children[index] || null);
+  });
+  labelFields(box);
+}
 function renderSingleForm(f, bid, b) {
   f.innerHTML = `<div class="fld"><label>题名 * <span class="hint">回车录入 · 录完不清空可连录 · Esc 收起</span></label><input name="title" placeholder="如 ezsql"></div>
     <div class="fld"><label>解题项目</label><select name="executor">${projectOptions()}</select></div>
     <div class="fld"><label>描述 <span class="hint">⚠ flag/关键信息务必直接贴文本——Agent 看不到截图内容</span></label><textarea name="desc" rows="2" placeholder="题目线索、提示…（截图仅作补充，会被 OCR 慢慢认）"></textarea></div>
     <div class="fld"><label>题目 URL</label><input name="url" placeholder="http://"></div>
-    ${b.fields.map(fd => `<div class="fld"><label>${esc(fd.label)}${fd.required ? ' *' : ''}</label><input name="x_${esc(fd.key)}" placeholder="${esc(fd.placeholder || '')}"></div>`).join('')}
+    <div class="single-fields" style="display:contents"></div>
     <div class="fbtns"><button class="linkish" name="bulk">批量粘贴导入</button><span style="flex:1"></span><button class="btn ghost" name="c">收起</button><button class="btn acc" name="ok">录入</button></div>`;
+  syncSingleFields(f, b);
   const readAndPost = async () => {
     const extra = Object.create(null);
     for (const input of f.querySelectorAll('input[name^="x_"]')) extra[input.name.slice(2)] = input.value;
@@ -831,14 +851,14 @@ function renderBulkForm(f, bid, b) {
   submit.onclick = () => runAction(submit, async () => {
     const rows = parseBulk(ta.value);
     if (!rows.length) { toast('没有可导入的行', 'err'); return; }
-    let ok = 0; const remain = [];
+    let ok = 0; const remain = [], reasons = new Set();
     setFormBusy(f, true);
     try {
       for (const row of rows) {
         try { await api('POST', '/api/challenges', { boardId: bid, title: row.title, desc: row.desc, url: row.url, extra: {}, executor: f.querySelector('[name=executor]').value }); ok++; }
-        catch (e) { remain.push(row.raw); }
+        catch (e) { remain.push(row.raw); reasons.add(e.message); }
       }
-      if (ok) toast(`已导入 ${ok} 题` + (remain.length ? `，${remain.length} 行失败(重名？)已保留` : ''), remain.length ? '' : 'ok');
+      toast(`已导入 ${ok} 题` + (remain.length ? `，${remain.length} 行失败已保留：${[...reasons].join('；')}` : ''), remain.length ? 'err' : 'ok');
       ta.value = remain.join('\n'); upd();
       if (!remain.length) f.remove();
     }
@@ -1037,10 +1057,10 @@ async function writeField(c, patch, submitted) {
     Object.assign(c, r.challenge, live);
     const edits = savedEdits.get(c.id) || new Map(), revision = ++liveRevision;
     const keys = new Set(Object.keys(patch));
-    if (keys.has('title')) { keys.add('dir'); keys.add('attachments'); }
+    if (keys.has('title')) { keys.add('dir'); keys.add('sessionDir'); keys.add('attachments'); keys.add('projectPath'); }
     if (keys.has('boardId')) keys.add('variantId');
     if (keys.has('executor') || keys.has('engine'))
-      for (const key of ['engine', 'status', 'sessionId', 'remoteSession', 'flag', 'wpFed']) keys.add(key);
+      for (const key of ['engine', 'status', 'sessionId', 'remoteSession', 'flag', 'wpFed', 'executionPaused', 'projectPath']) keys.add(key);
     for (const key of keys) edits.set(key, { revision, value: c[key] });
     savedEdits.set(c.id, edits);
     const drafts = unsavedEdits.get(c.id);
@@ -1106,7 +1126,8 @@ async function doDispatch(c) {
     if (go) { go.disabled = false; refreshCardShell(c); }
   }
 }
-const canFeed = c => !c.turnActive && !['draft', 'queued', 'running'].includes(c.status)
+const continuationBlocked = c => c.executionPaused || ((!c.executor || c.executor === 'local') && c.sessionDir && c.sessionDir !== c.dir ? '题目录已改名，请重新派发' : '');
+const canFeed = c => !continuationBlocked(c) && !c.turnActive && !['draft', 'queued', 'running'].includes(c.status)
   && (c.status !== 'interrupted' || !!(c.executor && c.executor !== 'local' && c.remoteSession?.id));
 async function doFeed(c) {
   if (els.get(c.id)?._feeding) return;
@@ -1172,31 +1193,35 @@ function refreshCardShell(c) {
   // 执行器/引擎选择(远程执行器配置变化时重建选项;回合/排队中禁用)
   const exSel = card.querySelector('[name=ex]'), engSel = card.querySelector('[name=eng]');
   const exCfgs = ST.config.executors || [];
-  const exOptions = JSON.stringify([['local', '本机 zcode'], ...exCfgs.map(e => [e.id, `${e.id}(${e.user}@${e.host})`])]);
+  const curEx = editedValue(c, 'executor', c.executor || 'local');
+  const unavailable = curEx !== 'local' && !exCfgs.some(e => e.id === curEx);
+  const exOptions = JSON.stringify([curEx, ...exCfgs.map(e => [e.id, e.engines])]);
   if (exSel.dataset.options !== exOptions) {
     exSel.dataset.options = exOptions;
-    exSel.innerHTML = projectOptions();
+    exSel.innerHTML = projectOptions() + (unavailable ? `<option value="${esc(curEx)}" disabled>${esc(curEx)}（已暂停或不可用）</option>` : '');
   }
-  const curEx = editedValue(c, 'executor', c.executor || 'local');
-  if (document.activeElement !== exSel) exSel.value = exCfgs.some(e => e.id === curEx) || curEx === 'local' ? curEx : 'local';
+  if (document.activeElement !== exSel) exSel.value = curEx;
   const exCfg = exCfgs.find(e => e.id === (exSel.value || 'local'));
-  const engOptions = JSON.stringify(exCfg ? exCfg.engines : []);
+  const curEngine = editedValue(c, 'engine', c.engine || c.remoteSession?.engine);
+  const unavailableEngine = curEngine && !exCfg?.engines.includes(curEngine);
+  const engOptions = JSON.stringify([exCfg?.engines || [], unavailableEngine ? curEngine : null]);
   if (engSel.dataset.options !== engOptions) {
     engSel.dataset.options = engOptions;
     engSel.innerHTML = exCfg ? exCfg.engines.map(x => `<option value="${esc(x)}">${esc(x)}</option>`).join('') : '';
+    if (unavailableEngine) engSel.innerHTML += `<option value="${esc(curEngine)}" disabled>${esc(curEngine)}（已暂停或不可用）</option>`;
   }
-  engSel.hidden = !exCfg || exCfg.engines.length < 2;
-  if (exCfg && document.activeElement !== engSel) engSel.value = exCfg.engines.includes(editedValue(c, 'engine', c.engine)) ? editedValue(c, 'engine', c.engine) : exCfg.engines[0];
+  engSel.hidden = !exCfg || (exCfg.engines.length < 2 && !unavailableEngine);
+  if (document.activeElement !== engSel) engSel.value = curEngine || exCfg?.engines[0] || '';
   const exLocked = !!(c.turnActive || c.status === 'running' || c.status === 'queued' || card._dispatching);
   exSel.disabled = exLocked; engSel.disabled = exLocked;
   const projectPath = card.querySelector('.project-path');
-  projectPath.textContent = c.projectPath ? '题目录：' + c.projectPath : '';
+  projectPath.textContent = [c.projectPath ? '题目录：' + c.projectPath : '', continuationBlocked(c)].filter(Boolean).join(' · ');
   // 远程执行徽标(非 local 时在派发行前显示执行器/引擎)
   const disp2 = card.querySelector('.dispatchrow');
-  const wantBadge = exCfg ? `@${exCfg.id}` : '@local-ctf';
+  const wantBadge = curEx !== 'local' ? `@${curEx}` : '@local-ctf';
   let badge = disp2.querySelector('.exbadge');
   if (wantBadge && !badge) { badge = el('span', 'exbadge'); disp2.insertBefore(badge, disp2.firstChild); }
-  if (badge) { badge.textContent = wantBadge || ''; badge.hidden = !wantBadge; badge.title = exCfg ? `远程执行器 ${exCfg.id} · 引擎 ${engSel.value || ''}` : '本机 local-ctf · zcode'; }
+  if (badge) { badge.textContent = wantBadge; badge.title = curEx !== 'local' ? `远程项目 ${curEx} · 引擎 ${engSel.value || ''}` : '本机 local-ctf · zcode'; }
   // 自定义字段
   const b = ST.boards.find(x => x.id === c.boardId);
   const xf = detail.querySelector('.xflds');
@@ -1305,14 +1330,14 @@ function refreshCardShell(c) {
   const running = c.turnActive || c.status === 'running', queued = c.status === 'queued';
   go.textContent = card._dispatching ? '派发中…' : c.status === 'draft' ? '▶ 派发' : '↻ 重新派发';
   go.style.display = (running || queued) ? 'none' : '';
-  go.disabled = !!card._dispatching || attachmentsPending(c);
+  go.disabled = !!c.executionPaused || !!card._dispatching || attachmentsPending(c);
   const stopBtn = ensureStopBtn(card);
   stopBtn.style.display = (running || queued) ? '' : 'none';
   stopBtn.textContent = queued ? '取消排队' : '■ 停止';
   const interrupted = c.status === 'interrupted' && !(c.executor && c.executor !== 'local' && c.remoteSession?.id);
   feedInp.disabled = !canFeed(c) || card._feeding || attachmentsPending(c);
-  feedInp.placeholder = running ? '回合进行中…' : queued ? '排队中…' : interrupted ? '会话已中断 · 请重新派发' :
-    c.status === 'draft' ? '派发后可在此续喂' : '续喂一句话: 靶机已开放 nc 1.2.3.4 9999 …';
+  feedInp.placeholder = continuationBlocked(c) || (running ? '回合进行中…' : queued ? '排队中…' : interrupted ? '会话已中断 · 请重新派发' :
+    c.status === 'draft' ? '派发后可在此续喂' : '续喂一句话: 靶机已开放 nc 1.2.3.4 9999 …');
   card.querySelector('[name=send]').disabled = feedInp.disabled;
 
   // 终端摘要行
@@ -1826,27 +1851,29 @@ async function renderDispTab(body) {
   s2.querySelector('[name=md]').value = cfg.defaultMode || 'yolo';
   s2.querySelector('[name=aw]').checked = cfg.autoWriteup !== false;
 
-  /* --- 远程执行器管理(SSH + claude/codex headless) --- */
+  /* --- zcode 远程项目；暂停的旧引擎配置原样保留 --- */
   const s3 = el('div', 'sec');
-  s3.innerHTML = `<div class="sec-t">远程执行器 <span class="hint" style="margin-left:auto">SSH · zcode / claude / codex · 重启生效</span></div>
+  const pausedExecutors = (cfg.executors || []).filter(e => !e.engines.includes('zcode'));
+  s3.innerHTML = `<div class="sec-t">zcode 远程项目 <span class="hint" style="margin-left:auto">zcode · 重启生效</span></div>
+    <div class="hint">本机 zcode 为默认项目。自建 SSH Claude/Codex 已暂停，旧配置与历史记录保留${pausedExecutors.length ? '（' + pausedExecutors.map(e => esc(e.id)).join('、') + '）' : ''}。</div>
     <div class="hint">远程 API 环境变量从 <code>~/.config/ctf-ops/env</code> 加载，修改后点击“重新检查”。</div>
     <div class="exrows"></div>
-    <div class="row3"><button class="btn ghost" name="addex">+ 添加服务器</button><span class="hint">静态题分流到 Linux 服务器并发解;部署清单见 docs/remote-executors.md</span></div>`;
+    <div class="row3"><button class="btn ghost" name="addex">+ 添加 zcode 项目</button><span class="hint">使用远端已登录的 zcode 项目。</span></div>`;
   const rows = s3.querySelector('.exrows');
   const addExRow = (data = {}) => {
     const r = el('div', 'exrow');
+    r._savedEngines = data.engines || ['zcode'];
     const mk = (name, label, val, attrs = '', wide = false) => `<div class="fld${wide ? ' ex-wide' : ''}"><label>${label}</label><input name="${name}" value="${esc(val ?? '')}" ${attrs}></div>`;
     r.innerHTML = `<div class="ex-head"><span class="hint" name="hth" title="连接状态"></span><span>SSH 执行器</span><button class="iconbtn" name="del" title="删除该执行器" aria-label="删除执行器">🗑</button></div><div class="ex-fields">`
       + mk('id', 'ID', data.id, 'placeholder="如 srv1"')
       + mk('user', '用户', data.user)
       + mk('host', '主机（IP / 域名）', data.host)
       + mk('port', 'SSH 端口', data.port ?? 22, 'type="number" min="1" max="65535" step="1" required')
-      + `<div class="fld"><label>引擎（可多选）</label><select name="engines" multiple size="3"><option value="zcode">zcode</option><option value="claude">claude</option><option value="codex">codex</option></select></div>`
+      + `<div class="fld"><label>引擎</label><select name="engines"><option value="zcode">zcode</option></select></div>`
       + mk('maxSlots', '槽位', data.maxSlots ?? 1, 'type="number" min="1" step="1"')
       + mk('keyPath', 'SSH 私钥路径（可选）', data.keyPath, 'class="mono" placeholder="留空使用 SSH 默认身份"', true)
-      + mk('remoteRoot', '远程根目录', data.remoteRoot || '~/ctf', 'class="mono"', true)
+      + mk('remoteRoot', '远程项目绝对目录', data.remoteRoot || '/opt/ctf', 'class="mono"', true)
       + `</div><div class="ex-status hint" name="status" role="status" aria-live="polite"></div><div class="ex-actions"><button class="btn ghost" name="probe">重新检查</button><span class="hint" name="probeHint"></span></div>`;
-    for (const eng of data.engines || ['claude']) for (const o of r.querySelectorAll('[name=engines] option')) if (o.value === eng) o.selected = true;
     r.querySelector('[name=del]').onclick = () => r.remove();
     const dot = r.querySelector('[name=hth]');
     const probe = r.querySelector('[name=probe]');
@@ -1854,7 +1881,7 @@ async function renderDispTab(body) {
       const h = (ST.executors || []).find(e => e.id === data.id);
       const live = (ST.config.executors || []).find(e => e.id === data.id);
       const saved = (ST.config.savedExecutors || ST.config.executors || []).find(e => e.id === data.id) || data;
-      const pending = data.id && (['host', 'user', 'keyPath', 'remoteRoot', 'maxSlots', 'engines'].some(k => JSON.stringify(live?.[k]) !== JSON.stringify(saved[k]))
+      const pending = data.id && (['host', 'user', 'keyPath', 'remoteRoot', 'maxSlots'].some(k => JSON.stringify(live?.[k]) !== JSON.stringify(saved[k]))
         || Number(live?.port ?? 22) !== Number(saved.port ?? 22));
       dot.textContent = pending || !h ? '·' : h.ok ? '●' : '○';
       dot.title = pending ? '已保存，重启后生效' : !h ? '未检查' : h.ok ? `SSH 可达 · ${h.slots} 槽` : 'SSH 不可达';
@@ -1862,7 +1889,7 @@ async function renderDispTab(body) {
       const status = r.querySelector('[name=status]');
       const labels = { ready: '认证已配置', unauthenticated: '未配置认证', missing: '未安装', unknown: '未确认' };
       status.replaceChildren(el('span', '', `SSH：${!h ? '未检查' : h.ok ? '可达' : '不可达'}`));
-      for (const engine of saved.engines || []) status.append(el('span', '', `${engine}：${labels[h?.engineStatus?.[engine]] || labels.unknown}`));
+      status.append(el('span', '', `zcode：${labels[h?.engineStatus?.zcode] || labels.unknown}`));
       if (pending) status.append(el('span', 'ex-note', '已保存的配置需重启生效；以下检查使用当前运行配置。'));
       if (h?.error) status.append(el('span', 'ex-note', esc(h.error)));
       probe.hidden = !live;
@@ -1878,20 +1905,20 @@ async function renderDispTab(body) {
     labelFields(r);
     return r;
   };
-  for (const e of (cfg.executors || [])) addExRow(e);
-  s3.querySelector('[name=addex]').onclick = () => addExRow({ engines: ['claude'] });
+  for (const e of (cfg.executors || []).filter(e => e.engines.includes('zcode'))) addExRow(e);
+  s3.querySelector('[name=addex]').onclick = () => addExRow();
 
-  const collectExecutors = () => [...rows.querySelectorAll('.exrow')].map(r => ({
+  const collectExecutors = () => [...pausedExecutors, ...[...rows.querySelectorAll('.exrow')].map(r => ({
     type: 'ssh',
     id: r.querySelector('[name=id]').value.trim(),
     user: r.querySelector('[name=user]').value.trim(),
     host: r.querySelector('[name=host]').value.trim(),
     port: Number(r.querySelector('[name=port]').value),
     keyPath: r.querySelector('[name=keyPath]').value.trim(),
-    engines: [...r.querySelectorAll('[name=engines] option')].filter(o => o.selected).map(o => o.value),
+    engines: r._savedEngines,
     maxSlots: Number(r.querySelector('[name=maxSlots]').value) || 1,
-    remoteRoot: r.querySelector('[name=remoteRoot]').value.trim() || '~/ctf',
-  }));
+    remoteRoot: r.querySelector('[name=remoteRoot]').value.trim() || '/opt/ctf',
+  }))];
 
   const save = el('button', 'btn acc', '保存派发设置');
   save.onclick = () => runAction(save, async () => {

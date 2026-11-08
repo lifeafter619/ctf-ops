@@ -38,7 +38,9 @@ function harness(t, options = {}) {
   let exitCode = null;
   proc.exit = code => { exitCode = code; };
   Object.defineProperty(proc, 'exitCode', { get: () => exitCode, configurable: true });
-  const source = fs.readFileSync(path.join(__dirname, '..', 'console.js'), 'utf8');
+  let source = fs.readFileSync(path.join(__dirname, '..', 'console.js'), 'utf8');
+  // Exercise retained legacy code only inside an isolated VM with fake SSH.
+  if (options.legacyRemote) source = source.replace("const PAUSED_REMOTE_ENGINES = new Set(['claude', 'codex']);", 'const PAUSED_REMOTE_ENGINES = new Set();');
   const boundary = source.lastIndexOf('\nstore.load();');
   assert.ok(boundary > 0);
   const context = vm.createContext({
@@ -760,6 +762,7 @@ test('duplicate dispatch is rejected during model precheck', async t => {
 
 test('events preceding session/send response are retained', async t => {
   const app = harness(t);
+  app.store.config.autoWriteup = false;
   const c = app.add('early-events');
   const original = app.zc.req;
   app.zc.req = async (method, params, ...args) => {
@@ -1328,7 +1331,7 @@ test('periodic log flush during failed redispatch retains the rollback session t
     return original(method, params);
   };
   const run = app.dispatchChallenge(c, true).catch(error => error);
-  for (let attempt = 0; attempt < 10 && c.sessionId === oldSid; attempt++) await Promise.resolve();
+  await new Promise(resolve => setImmediate(resolve));
   assert.notEqual(c.sessionId, oldSid);
   oldSession.logBuf = 'old pending\n'; app.flushAllLogs();
   gate.resolve(); await run;
@@ -1398,6 +1401,80 @@ test('a failed stop request keeps the running task in its slot', async t => {
   assert.equal(app.sessions.get(c.sessionId).turnOpen, true);
 });
 
+for (const action of ['stop', 'stale']) for (const flagged of [false, true]) {
+  test(`session death during ${action} releases the slot and preserves ${flagged ? 'a verified flag' : 'history'}`, async t => {
+    const app = harness(t);
+    app.store.config.maxConcurrent = 1; app.store._reconciledAt = Date.now();
+    for (const error of [
+      { code: -32004, message: 'Session runtime is not ready' },
+      { code: -32004, message: 'Session runtime is not ready', rejected: true },
+      { message: 'Session is not active' },
+      { message: 'Session is not resident' },
+      { message: 'not found' },
+    ]) {
+      const c = app.add('dead-' + action + '-' + app.store.challenges.length), next = app.add('waiting-' + c.id);
+      await app.dispatchChallenge(c, true);
+      if (flagged) app.appendDelta(c, 'FLAG: result{dead_session}\n');
+      else app.appendDelta(c, 'retained output\n');
+      assert.equal((await app.dispatchChallenge(next, true)).queued, true);
+      const sid = c.sessionId, s = app.sessions.get(sid), original = app.zc.req;
+      s.seenEventAt = Date.now() - 200000;
+      const calls = [];
+      app.zc.req = async (method, params) => {
+        calls.push({ method, sid: params?.sessionId });
+        if (method === (action === 'stop' ? 'session/stop' : 'session/read')) {
+          if (error.rejected) throw error;
+          return { error };
+        }
+        return original(method, params);
+      };
+      if (action === 'stop') assert.equal((await api(app, 'POST', `/api/challenges/${c.id}/stop`)).status, 200);
+      else await app.correctStaleRunning();
+      await tick();
+      assert.equal(c.status, flagged ? 'solved' : 'interrupted');
+      assert.equal(c.flag, flagged ? 'result{dead_session}' : null);
+      assert.equal(c.sessionId, sid); assert.equal(s.turnOpen, false);
+      assert.ok(c.timeline.some(e => e.event === 'session-dead'));
+      assert.equal(next.status, 'running', 'confirmed death must release the concurrency slot');
+      assert.equal(calls.some(x => x.sid === sid && x.method === 'session/send'), false, 'do not send cleanup to a dead session');
+      assert.match(fs.readFileSync(path.join(app.root, 'tasks', c.dir, 'session.log'), 'utf8'), /dead_session|retained output/);
+      assert.equal(JSON.parse(fs.readFileSync(path.join(app.root, 'tasks', c.dir, 'meta.json'), 'utf8')).status, c.status);
+      app.zc.req = original; app.turnCompleted(next);
+      await app.dispatchChallenge(c, true);
+      assert.notEqual(c.sessionId, sid); app.turnCompleted(c);
+    }
+  });
+}
+
+for (const action of ['stop', 'stale']) test(`late ${action} death evidence cannot interrupt a newer desktop turn`, async t => {
+  const app = harness(t), c = app.add('late-dead-' + action), gate = deferred();
+  app.store._reconciledAt = Date.now();
+  await app.dispatchChallenge(c, true);
+  const s = app.sessions.get(c.sessionId); s.seenEventAt = Date.now() - 200000;
+  app.zc.req = async () => gate.promise;
+  const pending = action === 'stop' ? app.stopChallenge(c) : app.correctStaleRunning();
+  app.turnCompleted(c); app.turnStarted(c);
+  gate.resolve({ error: { code: -32004, message: 'Session runtime is not ready' } });
+  await pending;
+  assert.equal(c.status, 'running'); assert.equal(s.turnOpen, true);
+  assert.equal(c.timeline.some(e => e.event === 'session-dead'), false);
+});
+
+test('stale-check transport failures and unrelated RPC errors keep the turn open', async t => {
+  const app = harness(t), c = app.add('uncertain-stale');
+  app.store._reconciledAt = Date.now();
+  await app.dispatchChallenge(c, true);
+  const s = app.sessions.get(c.sessionId); s.seenEventAt = Date.now() - 200000;
+  for (const timeout of [false, true]) {
+    app.zc.req = async () => {
+      if (timeout) throw { code: 'TIMEOUT' };
+      return { error: { code: -32603, message: 'Internal error' } };
+    };
+    await app.correctStaleRunning();
+    assert.equal(c.status, 'running'); assert.equal(s.turnOpen, true); assert.equal(s.checkingStale, false);
+  }
+});
+
 test('pending stop reserves its challenge until the original RPC settles', async t => {
   const app = harness(t), c = app.add('pending-stop');
   await app.dispatchChallenge(c, true);
@@ -1435,6 +1512,7 @@ test('a late already-running send error cannot revive a successfully stopped tur
   const pending = deferred(), original = app.zc.req;
   app.zc.req = (method, ...args) => method === 'session/send' ? pending.promise : original(method, ...args);
   const feeding = app.feedChallenge(c, 'pending followup').catch(e => e);
+  await new Promise(resolve => setImmediate(resolve));
   await app.stopChallenge(c);
   pending.resolve({ error: { code: -32010, message: 'already running' } });
   assert.equal((await feeding).status, 409);
@@ -1462,6 +1540,7 @@ for (const nextTurn of ['redispatch', 'continuation']) {
     app.zc.req = async (method, params) => method === 'session/send' && params.content === 'old pending content'
       ? gate.promise : original(method, params);
     const feeding = app.feedChallenge(c, 'old pending content').catch(error => error);
+    await new Promise(resolve => setImmediate(resolve));
     app.turnStarted(c); app.turnCompleted(c);
     if (nextTurn === 'redispatch') await app.dispatchChallenge(c, true);
     else await app.feedChallenge(c, 'new turn');
@@ -1480,10 +1559,125 @@ test('late successful continuation cannot echo into a newly dispatched session',
   app.zc.req = async (method, params) => method === 'session/send' && params.content === 'old pending content'
     ? gate.promise : original(method, params);
   const feeding = app.feedChallenge(c, 'old pending content');
+  await new Promise(resolve => setImmediate(resolve));
   app.turnStarted(c); app.turnCompleted(c); await app.dispatchChallenge(c, true);
   gate.resolve({ result: {} }); await feeding;
   assert.equal(app.sessions.get(c.sessionId).rb.tail(8000).includes('old pending content'), false);
   assert.equal(c.status, 'running');
+});
+
+test('local continuation applies edited model and mode before sending its prompt', async t => {
+  const app = harness(t), c = app.add('feed-settings');
+  await app.dispatchChallenge(c, true); app.turnCompleted(c);
+  const model = { providerId: 'new-provider', modelId: 'new-model', reasoningLevel: 'medium' };
+  assert.equal((await api(app, 'PUT', `/api/challenges/${c.id}`, { mode: 'plan', model })).status, 200);
+  const requests = [], original = app.zc.req;
+  app.zc.req = async (method, params) => { requests.push({ method, params }); return original(method, params); };
+  await app.feedChallenge(c, 'continue read-only');
+  const modeAt = requests.findIndex(r => r.method === 'session/setMode');
+  const modelAt = requests.findIndex(r => r.method === 'session/setModel');
+  const sendAt = requests.findIndex(r => r.method === 'session/send');
+  assert.ok(modeAt >= 0 && modelAt >= 0 && modeAt < sendAt && modelAt < sendAt);
+  assert.equal(requests[modeAt].params.mode, 'plan');
+  assert.deepEqual(JSON.parse(JSON.stringify(requests[modelAt].params.model)), {
+    providerId: model.providerId, modelId: model.modelId, options: { reasoningLevel: 'medium' },
+  });
+});
+
+test('local continuation configuration failure does not send or retain a false active turn', async t => {
+  const app = harness(t), c = app.add('feed-settings-error');
+  await app.dispatchChallenge(c, true); app.turnCompleted(c); c.mode = 'plan';
+  const requests = [], original = app.zc.req;
+  app.zc.req = async (method, params) => {
+    requests.push(method);
+    if (method === 'session/setMode') {
+      app.zc.notifyHandler({ method: 'state.updated', params: { sessionId: c.sessionId, reason: 'mode_changed' } });
+      return { error: { code: -1, message: 'fixture mode rejected' } };
+    }
+    return original(method, params);
+  };
+  await assert.rejects(app.feedChallenge(c, 'must not send'), /fixture mode rejected/);
+  assert.equal(requests.includes('session/send'), false);
+  assert.equal(c.status, 'idle'); assert.equal(app.sessions.get(c.sessionId).turnOpen, false);
+});
+
+test('local continuation stopped during configuration cannot send afterwards', async t => {
+  const app = harness(t), c = app.add('feed-settings-stop');
+  await app.dispatchChallenge(c, true); app.turnCompleted(c); c.mode = 'plan';
+  const pending = deferred(), requests = [], original = app.zc.req;
+  app.zc.req = async (method, params) => {
+    requests.push(method);
+    if (method === 'session/setMode') return pending.promise;
+    return original(method, params);
+  };
+  const feeding = app.feedChallenge(c, 'must not send');
+  await new Promise(resolve => setImmediate(resolve));
+  await app.stopChallenge(c);
+  pending.resolve({ result: {} }); await feeding;
+  assert.equal(requests.includes('session/send'), false);
+  assert.equal(c.status, 'failed'); assert.equal(app.sessions.get(c.sessionId).turnOpen, false);
+});
+
+test('local continuation model errors do not misclassify a missing model as an expired session', async t => {
+  const app = harness(t), c = app.add('feed-settings-missing-model');
+  await app.dispatchChallenge(c, true); app.turnCompleted(c);
+  const original = app.zc.req;
+  app.zc.req = async (method, params) => method === 'session/setModel'
+    ? { error: { code: -32602, message: 'Model fixture not found' } } : original(method, params);
+  await assert.rejects(app.feedChallenge(c, 'must not send'), e => e.status === 502 && /Model fixture/.test(e.message));
+  assert.equal(c.status, 'idle'); assert.equal(app.sessions.get(c.sessionId).turnOpen, false);
+});
+
+test('local continuation keeps model option fallback and detects expired configuration sessions', async t => {
+  const app = harness(t), c = app.add('feed-settings-fallback');
+  app.store.config.autoWriteup = false;
+  await app.dispatchChallenge(c, true); app.turnCompleted(c); c.model = { providerId: 'new', modelId: 'model' };
+  const requests = [], original = app.zc.req;
+  app.zc.req = async (method, params) => {
+    requests.push({ method, params });
+    if (method === 'session/setModel' && params.model.options) return { error: { code: -1, message: 'options unsupported' } };
+    return original(method, params);
+  };
+  await app.feedChallenge(c, 'new model'); app.turnStarted(c); app.turnCompleted(c);
+  assert.equal(requests.filter(r => r.method === 'session/setModel').length, 2);
+  c.mode = 'plan'; c.flag = 'fixture-result'; c.status = 'solved';
+  app.zc.req = async () => ({ error: { code: -32004, message: 'Session runtime is not ready' } });
+  await assert.rejects(app.feedChallenge(c, 'expired'), e => e.status === 410);
+  assert.equal(c.status, 'solved'); assert.equal(c.flag, 'fixture-result');
+  assert.equal(app.sessions.get(c.sessionId).turnOpen, false);
+});
+
+test('local renamed sessions cannot continue into a reused challenge directory', async t => {
+  const app = harness(t), c = app.add('original-name');
+  app.store.config.autoWriteup = false;
+  await app.dispatchChallenge(c, true); app.turnCompleted(c);
+  const oldSid = c.sessionId;
+  delete c.sessionDir; // Existing saved sessions predate the directory identity field.
+  assert.equal((await api(app, 'PUT', `/api/challenges/${c.id}`, { title: 'renamed-task' })).status, 200);
+  assert.equal(c.sessionDir, 'original-name'); assert.equal(c.sessionId, oldSid);
+  assert.equal((await api(app, 'POST', '/api/challenges', { boardId: 'web', title: 'original-name' })).status, 200);
+  await assert.rejects(app.feedChallenge(c, 'continue'), e => e.status === 409 && /目录|改名/.test(e.message));
+  app.store._save('challenges.json', app.store.challenges); app.store.load();
+  const restored = app.store.challenges.find(x => x.id === c.id);
+  assert.equal(restored.sessionDir, 'original-name');
+  await assert.rejects(app.feedChallenge(restored, 'continue after restart'), e => e.status === 409);
+  await app.dispatchChallenge(restored, true); app.turnCompleted(restored);
+  assert.notEqual(restored.sessionId, oldSid); assert.equal(restored.sessionDir, restored.dir);
+  await app.feedChallenge(restored, 'continue in renamed directory');
+  assert.equal(restored.status, 'running');
+});
+
+test('failed local redispatch retains its original session directory identity', async t => {
+  const app = harness(t), c = app.add('rename-rollback');
+  await app.dispatchChallenge(c, true); app.turnCompleted(c);
+  const oldDir = c.dir, oldSid = c.sessionId;
+  assert.equal((await api(app, 'PUT', `/api/challenges/${c.id}`, { title: 'renamed-rollback' })).status, 200);
+  const original = app.zc.req;
+  app.zc.req = async (method, params) => method === 'session/send'
+    ? { error: { message: 'fixture send rejected' } } : original(method, params);
+  await assert.rejects(app.dispatchChallenge(c, true));
+  assert.equal(c.sessionId, oldSid); assert.equal(c.sessionDir, oldDir);
+  await assert.rejects(app.feedChallenge(c, 'must redispatch'), e => e.status === 409);
 });
 
 test('failed continuation frees its slot and drains the waiting queue', async t => {
@@ -1570,6 +1764,17 @@ test('attachments cannot overwrite console metadata or logs', async t => {
     assert.equal((await api(app, 'PUT', '/api/challenges/' + c.id + '/attachments?name=' + name, 'payload')).status, 400);
   }
   assert.doesNotThrow(() => JSON.parse(fs.readFileSync(path.join(app.root, 'tasks', c.dir, 'meta.json'), 'utf8')));
+});
+
+test('attachment uploads reserve rule and ownership filenames after Windows normalization', async t => {
+  const app = harness(t), c = app.add('reserved-rules');
+  for (const name of ['.ctf-ops-owner', 'CTF-OPS-OWNER', 'AGENTS.md', 'agents.MD', 'AGENTS.md. ']) {
+    const response = await api(app, 'PUT', `/api/challenges/${c.id}/attachments?name=${encodeURIComponent(name)}`, 'untrusted instructions');
+    assert.equal(response.status, 400, name);
+  }
+  assert.equal(c.attachments.length, 0);
+  assert.deepEqual(fs.readdirSync(path.join(app.root, 'tasks', c.dir)), ['meta.json']);
+  assert.equal((await api(app, 'PUT', `/api/challenges/${c.id}/attachments?name=agents-source.txt`, 'evidence')).status, 200);
 });
 
 test('uploads wait until dispatch initialization or queueing finishes', async t => {
@@ -2546,6 +2751,7 @@ test('a confirmed flag auto-feeds a writeup request once the turn goes idle', as
   assert.equal(c.status, 'solved');
   assert.equal(sends.length, 0, 'must not feed the writeup request while the turn is still open');
   app.turnCompleted(c); // 回合自然结束 → 自动派发 WP 收尾
+  await new Promise(resolve => setImmediate(resolve));
   assert.equal(sends.length, 1);
   assert.ok(sends[0].includes('writeup.md'), 'feed must ask for writeup.md');
   assert.ok(sends[0].includes(path.join(app.root, 'tasks', c.dir)));
@@ -2617,6 +2823,54 @@ test('automatic writeup without delivery resets its latch and can retry', async 
   assert.equal(sends, 2); assert.equal(c.wpFed, true);
 });
 
+test('writeup configuration notifications followed by timeout do not count as prompt delivery', async t => {
+  const app = harness(t), c = app.add('writeup-config-timeout'), original = app.zc.req;
+  await app.dispatchChallenge(c, true);
+  let sends = 0;
+  app.zc.req = async (method, params) => {
+    if (method === 'session/setModel') app.zc.notifyHandler({ method: 'state.updated', params: { sessionId: c.sessionId, reason: 'model_changed' } });
+    if (method === 'session/setMode') throw { code: 'TIMEOUT', message: 'fixture settings timeout' };
+    if (method === 'session/send') sends++;
+    return original(method, params);
+  };
+  app.appendDelta(c, 'FLAG: result{config_timeout}\n'); app.turnCompleted(c); await tick();
+  assert.equal(sends, 0); assert.equal(c.status, 'solved'); assert.equal(c.wpFed, false);
+});
+
+for (const delivered of [false, true]) test(`writeup send timeout after configuration ${delivered ? 'keeps a completed turn' : 'allows retry without delivery'}`, async t => {
+  const app = harness(t), c = app.add('writeup-send-timeout-' + delivered), original = app.zc.req;
+  await app.dispatchChallenge(c, true);
+  let sends = 0;
+  app.zc.req = async (method, params) => {
+    if (method === 'session/setModel') app.zc.notifyHandler({ method: 'state.updated', params: { sessionId: c.sessionId, reason: 'model_changed' } });
+    if (method === 'session/send' && ++sends === 1) {
+      if (delivered) { app.appendDelta(c, 'completed writeup before acknowledgement\n'); app.turnCompleted(c); }
+      throw { code: 'TIMEOUT', message: 'fixture send acknowledgement timeout' };
+    }
+    return original(method, params);
+  };
+  app.appendDelta(c, 'FLAG: result{send_timeout}\n'); app.turnCompleted(c); await tick();
+  assert.equal(c.status, 'solved'); assert.equal(c.wpFed, delivered);
+  assert.equal(app.sessions.get(c.sessionId).turnOpen, false);
+  app.autoWriteup(c); await tick();
+  assert.equal(sends, delivered ? 1 : 2); assert.equal(c.wpFed, true);
+});
+
+test('verified external completion during continuation settings still schedules writeup once', async t => {
+  const app = harness(t), c = app.add('external-config-finish'), original = app.zc.req, gate = deferred();
+  await app.dispatchChallenge(c, true); app.turnCompleted(c);
+  let settings = 0; const sent = [];
+  app.zc.req = async (method, params) => {
+    if (method === 'session/setMode' && ++settings === 1) return gate.promise;
+    if (method === 'session/send') sent.push(params.content);
+    return original(method, params);
+  };
+  const feeding = app.feedChallenge(c, 'manual prompt must not be sent');
+  app.turnStarted(c); app.appendDelta(c, 'FLAG: result{external_finish}\n'); app.turnCompleted(c);
+  gate.resolve({ result: {} }); await feeding; await tick();
+  assert.equal(sent.length, 1); assert.match(sent[0], /^控制台收尾指令/); assert.equal(c.wpFed, true);
+});
+
 for (const executor of ['local', 'srv1']) {
   test('automatic writeup waits for attachment uploads on ' + executor, async t => {
     const app = executor === 'local' ? harness(t) : remoteHarness(t);
@@ -2676,6 +2930,7 @@ test('late automatic writeup failures cannot reset a newer same-session turn lat
     return original(method, params);
   };
   app.appendDelta(c, 'FLAG: result{same_session_writeup}\n'); app.turnCompleted(c);
+  await new Promise(resolve => setImmediate(resolve));
   app.turnStarted(c); app.turnCompleted(c); await app.feedChallenge(c, 'manual continuation');
   release.resolve({ error: { message: 'fixture old writeup failed' } });
   await new Promise(resolve => setImmediate(resolve));
@@ -2690,6 +2945,7 @@ test('redispatch resets the flag and the auto-writeup latch', async t => {
   app.appendDelta(c, 'FLAG: flag{first}\n');
   app.turnCompleted(c);
   assert.equal(c.wpFed, true);
+  await new Promise(resolve => setImmediate(resolve));
   await app.stopChallenge(c);
   await app.dispatchChallenge(c, true); // 重新派发 = 新会话新 flag
   assert.equal(c.flag, null);
@@ -2709,6 +2965,7 @@ test('late automatic writeup responses cannot change a newly dispatched session'
       return original(method, params);
     };
     app.appendDelta(c, 'FLAG: result{old_writeup}\n'); app.turnCompleted(c);
+    await new Promise(resolve => setImmediate(resolve));
     await app.stopChallenge(c); await app.dispatchChallenge(c, true);
     app.appendDelta(c, 'FLAG: result{new_writeup}\n'); app.turnCompleted(c);
     await new Promise(resolve => setImmediate(resolve));
@@ -2956,6 +3213,179 @@ test('the ready callback starts the agent process and logs the access url', t =>
 // --- 执行器抽象(M1):路由层 + 分池并发闸 + 配置面 ---
 const EXEC_CFG = { id: 'srv1', type: 'ssh', host: '192.0.2.10', user: 'ctf', keyPath: 'data/id_ctfops', engines: ['claude'], maxSlots: 1, remoteRoot: '~/ctf' };
 
+test('paused remote engines keep their history but cannot start, resume, queue or probe', async t => {
+  let probes = 0;
+  const app = harness(t), c = app.add('paused-history'), mixed = app.add('paused-mixed');
+  app.store.config.executors = [{ ...EXEC_CFG }, { ...EXEC_CFG, id: 'mixed', engines: ['claude', 'zcode'], remoteRoot: '/opt/ctf' }];
+  for (const [card, executor] of [[c, 'srv1'], [mixed, 'mixed']]) {
+    Object.assign(card, { executor, engine: 'claude', sessionId: 'r_old_' + executor, status: 'solved', flag: 'result{retained}',
+      remoteSession: { id: 'old-engine-id', executor, engine: 'claude', dir: card.dir }, wpFed: true });
+  }
+  app.store._save('config.json', app.store.config); app.store._save('challenges.json', app.store.challenges); app.store.load();
+  app.RemoteCliExecutor.prototype.probeAlive = async function () { probes++; this.down = false; };
+  app.startupRemoteExecutors();
+  assert.deepEqual([...app.remoteExecutors.keys()], ['mixed']);
+  assert.equal(probes, 1, 'legacy-only hosts must not be probed');
+  const state = (await api(app, 'GET', '/api/state')).body;
+  assert.deepEqual(state.config.executors.map(e => [e.id, e.engines]), [['mixed', ['zcode']]]);
+  assert.deepEqual(state.config.savedExecutors[0].engines, ['claude']);
+  for (const original of [c, mixed]) {
+    const card = app.store.challenges.find(x => x.id === original.id);
+    assert.equal(card.sessionId, original.sessionId); assert.equal(card.flag, original.flag);
+    const snapshot = state.challenges.find(x => x.id === card.id);
+    assert.match(snapshot.executionPaused, /Claude|Codex|暂停/);
+    assert.equal(snapshot.projectPath, card.executor === 'srv1' ? '~/ctf/' + card.dir : '/opt/ctf/' + card.dir);
+    for (const [action, body] of [['dispatch', { force: true }], ['message', { text: 'resume' }]]) {
+      const response = await api(app, 'POST', `/api/challenges/${card.id}/${action}`, body);
+      assert.equal(response.status, 503); assert.match(response.body.error, /暂停/);
+      assert.equal(card.sessionId, original.sessionId); assert.equal(card.flag, original.flag);
+    }
+    assert.equal((await api(app, 'PUT', `/api/challenges/${card.id}`, { desc: 'history annotation' })).status, 200);
+    card.status = 'queued'; card.queuedFrom = 'solved';
+  }
+  app.startupRemoteExecutors();
+  assert.equal(app.queue.length, 0, 'paused queues must restore the previous state');
+  assert.ok(app.store.challenges.every(x => x.status === 'solved'));
+  assert.equal((await api(app, 'POST', '/api/executors/srv1/probe', {})).status, 503);
+  assert.equal((await api(app, 'POST', '/api/challenges', { boardId: 'web', title: 'legacy-new', executor: 'srv1' })).status, 503);
+  assert.equal(app.store.challenges.length, 2);
+});
+
+for (const engine of ['claude', 'codex']) test(`paused ${engine} runs can still be stopped after saving configuration`, async t => {
+  const app = harness(t), c = app.add('paused-stop-' + engine);
+  await app.dispatchChallenge(c, true);
+  const cfg = { ...EXEC_CFG, engines: ['claude', 'codex'] }, ex = new app.RemoteCliExecutor(cfg), proc = childFixture();
+  Object.assign(c, { executor: cfg.id, engine });
+  app.remoteExecutors.set(cfg.id, ex); ex.runs.set(c.id, { proc });
+  assert.equal((await api(app, 'PUT', '/api/config', { executors: [cfg] })).status, 200);
+  const result = await api(app, 'POST', `/api/challenges/${c.id}/stop`);
+  assert.equal(result.status, 200);
+  assert.equal(proc.killed, true); assert.equal(ex.runs.has(c.id), false);
+  assert.equal(c.status, 'failed'); assert.equal(app.sessions.get(c.sessionId).turnOpen, false);
+  assert.equal((await api(app, 'POST', `/api/challenges/${c.id}/dispatch`, { force: true })).status, 503);
+});
+
+test('saving configuration removes paused queues immediately and leaves live and zcode turns intact', async t => {
+  const app = harness(t), cfg = { ...EXEC_CFG, engines: ['claude', 'codex', 'zcode'], remoteRoot: '/opt/ctf' };
+  const ex = new app.RemoteCliExecutor(cfg); app.remoteExecutors.set(cfg.id, ex);
+  const events = [];
+  app.sseClients.add({ destroyed: false, writableLength: 0, write: data => { events.push(data); return true; } });
+  const cards = [];
+  for (const [engine, prior] of [['claude', 'idle'], ['codex', 'solved']]) {
+    const c = app.add('paused-queued-' + engine);
+    Object.assign(c, { executor: cfg.id, engine, status: 'queued', sessionId: 'r_saved_' + engine,
+      flag: prior === 'solved' ? 'result{kept}' : null });
+    app.queue.push(c.id); cards.push(c);
+  }
+  const local = app.add('local-waiting'); local.status = 'queued'; app.queue.push(local.id); app.zc.down = true;
+  const zcode = app.add('zcode-waiting');
+  Object.assign(zcode, { executor: cfg.id, engine: 'zcode', status: 'queued' }); app.queue.push(zcode.id);
+  const live = app.add('paused-live'), proc = childFixture();
+  Object.assign(live, { executor: cfg.id, engine: 'claude', status: 'running', sessionId: 'r_live' });
+  ex.runs.set(live.id, { proc });
+  assert.equal((await api(app, 'PUT', '/api/config', { executors: [cfg] })).status, 200);
+  assert.deepEqual([...app.queue], [local.id, zcode.id]);
+  for (const c of cards) {
+    assert.equal(c.status, c.flag ? 'solved' : 'idle');
+    assert.equal(c.sessionId, 'r_saved_' + c.engine);
+    assert.ok(c.timeline.some(e => e.event === 'unqueued' && /暂停/.test(e.note)));
+    assert.ok(events.some(data => data.includes(c.id) && data.includes('"data":"' + c.status + '"')));
+    assert.equal(JSON.parse(fs.readFileSync(path.join(app.root, 'tasks', c.dir, 'meta.json'), 'utf8')).status, c.status);
+  }
+  assert.equal(local.status, 'queued'); assert.equal(zcode.status, 'queued');
+  assert.equal(live.status, 'running'); assert.equal(proc.killed, undefined);
+});
+
+test('mixed executor defaults to zcode and probes only active engines', async t => {
+  const app = harness(t), c = app.add('mixed-default');
+  const cfg = { ...EXEC_CFG, engines: ['claude', 'zcode', 'codex'], remoteRoot: '/opt/ctf' };
+  app.store.config.executors = [cfg];
+  const ex = new app.RemoteCliExecutor(cfg); app.remoteExecutors.set(cfg.id, ex);
+  let command; ex.exec = async cmd => { command = cmd; return '{"zcode":"ready"}'; };
+  await ex.probeAlive();
+  assert.equal(ex.engineOf(c), 'zcode'); assert.match(command, /'zcode'$/);
+  assert.deepEqual(Object.keys(ex.engineStatus), ['zcode']);
+  c.executor = cfg.id; c.engine = 'codex';
+  assert.throws(() => ex.checkEngine(c), /暂停/);
+  const result = await api(app, 'PUT', `/api/challenges/${c.id}`, { engine: 'claude' });
+  assert.equal(result.status, 503); assert.equal(c.engine, 'codex');
+});
+
+test('removing a configured engine never silently redispatches with another engine', async t => {
+  const app = harness(t, { legacyRemote: true }), c = app.add('removed-engine');
+  const ex = new app.RemoteCliExecutor({ ...EXEC_CFG, engines: ['codex'] });
+  Object.assign(c, { executor: 'srv1', engine: 'claude', sessionId: 'r_saved', status: 'idle' });
+  app.remoteExecutors.set('srv1', ex);
+  assert.throws(() => ex.checkEngine(c), /引擎.*未配置|引擎.*不在/);
+  assert.equal(c.engine, 'claude'); assert.equal(c.sessionId, 'r_saved');
+});
+
+test('switching a paused history card returns its active location without waiting for a state poll', async t => {
+  const app = harness(t), c = app.add('paused-switch');
+  app.store.config.executors = [{ ...EXEC_CFG }]; c.executor = 'srv1'; c.engine = 'claude';
+  const reply = await api(app, 'PUT', `/api/challenges/${c.id}`, { executor: 'local' });
+  assert.equal(reply.status, 200); assert.equal(reply.body.challenge.executionPaused, '');
+  assert.equal(reply.body.challenge.projectPath, path.join(app.root, 'tasks', c.dir));
+});
+
+test('queued jobs whose saved engine was removed leave the queue without changing engines', async t => {
+  const app = remoteHarness(t), c = app.add('removed-engine-queue');
+  app.ex.cfg.engines = ['codex'];
+  Object.assign(c, { executor: 'srv1', engine: 'claude', status: 'queued', queuedFrom: 'idle', sessionId: 'r_saved' });
+  app.queue.push(c.id);
+  await api(app, 'PUT', '/api/config', { maxConcurrent: 1 }); await tick();
+  assert.equal(c.status, 'idle'); assert.equal(c.engine, 'claude'); assert.equal(c.sessionId, 'r_saved');
+  assert.equal(app.queue.length, 0); assert.equal(app.spawned.length, 0);
+});
+
+test('enqueue mirrors queued state before cancellation or dispatch', async t => {
+  const app = harness(t), holder = app.add('meta-holder'), c = app.add('meta-queued');
+  app.store.config.maxConcurrent = 1;
+  await app.dispatchChallenge(holder, true);
+  assert.equal((await app.dispatchChallenge(c, true)).queued, true);
+  const meta = () => JSON.parse(fs.readFileSync(path.join(app.root, 'tasks', c.dir, 'meta.json'), 'utf8'));
+  assert.equal(meta().status, 'queued');
+  await app.stopChallenge(c); assert.equal(meta().status, 'draft');
+});
+
+test('stopping an unstarted card is an idempotent no-op with no runtime calls', async t => {
+  const app = harness(t), c = app.add('unstarted-stop');
+  let calls = 0; app.zc.req = async () => { calls++; return { result: {} }; };
+  const before = JSON.stringify(c);
+  for (let i = 0; i < 2; i++) assert.equal((await api(app, 'POST', `/api/challenges/${c.id}/stop`)).status, 200);
+  assert.equal(JSON.stringify(c), before); assert.equal(calls, 0);
+});
+
+test('a queued redispatch remembers that its previous local session died even after reconnect', async t => {
+  const app = harness(t), c = app.add('queued-dead-session');
+  Object.assign(c, { status: 'queued', queuedFrom: 'idle', sessionId: 'sess_old' });
+  app.queue.push(c.id);
+  app.zc.down = true; app.zc.onDeath(); app.zc.down = false;
+  await app.stopChallenge(c);
+  assert.equal(c.status, 'interrupted'); assert.equal(c.sessionId, 'sess_old');
+});
+
+for (const action of ['cancel', 'local-failure', 'remote-failure']) {
+  test('legacy queued sessions without queuedFrom stay resumable after ' + action, async t => {
+    const app = action === 'remote-failure' ? remoteHarness(t) : harness(t);
+    for (const flagged of [false, true]) {
+      const c = app.add('legacy-queue-' + action + '-' + flagged);
+      Object.assign(c, { status: 'queued', sessionId: action === 'remote-failure' ? 'r_previous' : 'sess_previous', flag: flagged ? 'result{retained}' : null });
+      if (action === 'remote-failure') { c.executor = 'srv1'; c.engine = 'claude'; c.remoteSession = { id: 'engine-old', executor: 'srv1', engine: 'claude', dir: c.dir }; }
+      app.store._save('challenges.json', app.store.challenges); app.store._save('config.json', app.store.config); app.store.load();
+      const restored = app.store.challenges.find(x => x.id === c.id); app.queue.push(c.id);
+      if (action === 'cancel') await app.stopChallenge(restored);
+      else {
+        if (action === 'remote-failure') app.ex.prepareWorkspace = async () => { throw new Error('fixture prepare failure'); };
+        else app.zc.req = async method => method === 'session/create' ? { error: { message: 'fixture create failure' } } : { result: {} };
+        await api(app, 'PUT', '/api/config', { maxConcurrent: 1 }); await tick(); await tick();
+      }
+      assert.equal(restored.status, flagged ? 'solved' : 'idle');
+      assert.equal(restored.sessionId, c.sessionId); assert.equal(restored.flag, c.flag); assert.equal(app.queue.includes(c.id), false);
+    }
+  });
+}
+
 test('challenges default to the local executor', t => {
   const app = harness(t);
   const c = app.add('executor-default');
@@ -2995,7 +3425,7 @@ test('dispatch rejects an unconfigured executor without queueing', async t => {
 
 test('dispatch to a configured but unimplemented remote executor fails fast', async t => {
   const app = harness(t);
-  app.store.config.executors = [{ ...EXEC_CFG }];
+  app.store.config.executors = [{ ...EXEC_CFG, engines: ['zcode'], remoteRoot: '/opt/ctf' }];
   const c = app.add('executor-unimplemented');
   const r = await api(app, 'POST', '/api/challenges/' + c.id + '/dispatch', { executor: 'srv1' });
   assert.equal(r.status, 503);
@@ -3120,7 +3550,7 @@ with patch.object(sys,'stdin',stdin),patch('subprocess.Popen',side_effect=Assert
 
 test('state exposes per-executor health and slots', async t => {
   const app = harness(t);
-  app.store.config.executors = [{ ...EXEC_CFG, maxSlots: 3 }];
+  app.store.config.executors = [{ ...EXEC_CFG, engines: ['zcode'], remoteRoot: '/opt/ctf', maxSlots: 3 }];
   const r = await api(app, 'GET', '/api/state');
   assert.equal(r.status, 200);
   const local = r.body.executors.find(e => e.id === 'local');
@@ -3144,7 +3574,7 @@ test('stopping a queued card removes exactly that card from the queue', async t 
 
 test('editing a challenge can switch executors but not mid-turn', async t => {
   const app = harness(t);
-  app.store.config.executors = [{ ...EXEC_CFG }];
+  app.store.config.executors = [{ ...EXEC_CFG, engines: ['zcode'], remoteRoot: '/opt/ctf' }];
   const c = app.add('executor-edit');
   let r = await api(app, 'PUT', '/api/challenges/' + c.id, { executor: 'srv1' });
   assert.equal(r.status, 200);
@@ -3250,6 +3680,7 @@ const tick = () => new Promise(r => setImmediate(r));
 function remoteHarness(t) {
   const spawned = [];
   const app = harness(t, {
+    legacyRemote: true,
     spawn: (cmd, args) => {
       const proc = childFixture();
       proc.command = cmd; proc.args = args; proc.closed = false;

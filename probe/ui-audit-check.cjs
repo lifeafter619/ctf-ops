@@ -390,7 +390,7 @@ module.exports = async page => {
     await current.evaluate(() => fetchState(true));
     const remoteControls = await current.evaluate(async () => {
       const c = ST.challenges[0], previous = { ...c }, previousExecutors = ST.config.executors, previousSaved = ST.config.savedExecutors, original = window.fetch;
-      const executor = { id: 'srv1', type: 'ssh', host: '192.0.2.10', user: 'ctf', keyPath: 'fixture-key', engines: ['claude', 'codex'], maxSlots: 1, remoteRoot: '~/ctf' };
+      const executor = { id: 'srv1', type: 'ssh', host: '192.0.2.10', user: 'ctf', keyPath: 'fixture-key', engines: ['zcode'], maxSlots: 1, remoteRoot: '/opt/ctf' };
       let payload;
       window.fetch = (url, options) => {
         if (url === '/api/config' && options.method === 'PUT') { payload = JSON.parse(options.body); return Promise.resolve(new Response('{"ok":true}')); }
@@ -403,8 +403,8 @@ module.exports = async page => {
         await body.querySelector('.btn.acc').onclick();
         const savedHost = payload?.executors?.[0]?.host;
         const pendingRestart = body.querySelector('[name=hth]').title.includes('重启');
-        Object.assign(c, { status: 'interrupted', executor: executor.id, engine: 'claude', sessionId: 'r_fixture', turnActive: false,
-          remoteSession: { id: 'engine-fixture', executor: executor.id, engine: 'claude', dir: c.dir } });
+        Object.assign(c, { status: 'interrupted', executor: executor.id, engine: 'zcode', sessionId: 'r_fixture', turnActive: false,
+          remoteSession: { id: 'sess_fixture', executor: executor.id, engine: 'zcode', dir: c.dir } });
         refreshCardShell(c);
         const card = els.get(c.id), input = card.querySelector('.feedrow input'), send = card.querySelector('[name=send]');
         const canResume = !input.disabled && !send.disabled;
@@ -427,8 +427,8 @@ module.exports = async page => {
     await current.evaluate(() => fetchState(true));
     const sshSettings = await current.evaluate(async () => {
       const original = window.fetch, previousConfig = ST.config, previousHealth = ST.executors;
-      const executor = { id: 'probe-fixture', type: 'ssh', host: '192.0.2.10', user: 'fixture', port: 22, keyPath: '', engines: ['claude', 'codex'], maxSlots: 1, remoteRoot: '~/ctf' };
-      let health = { id: executor.id, ok: true, slots: 1, engineStatus: { claude: 'ready', codex: 'unauthenticated' } };
+      const executor = { id: 'probe-fixture', type: 'ssh', host: '192.0.2.10', user: 'fixture', port: 22, keyPath: '', engines: ['zcode'], maxSlots: 1, remoteRoot: '/opt/ctf' };
+      let health = { id: executor.id, ok: true, slots: 1, engineStatus: { zcode: 'unauthenticated' } };
       let saved, releaseProbe, probes = 0, probePath;
       const body = document.createElement('div'); body.style.width = '340px'; document.body.append(body);
       window.fetch = (url, options) => {
@@ -446,7 +446,7 @@ module.exports = async page => {
         const defaultPort = port?.value === '22' && port.type === 'number' && port.min === '1' && port.max === '65535';
         const legacyPort = !row.querySelector('[name=hth]').title.includes('重启');
         const text = row.textContent;
-        const independentStatus = /SSH.*可达/.test(text) && /Claude.*认证已配置/i.test(text) && /Codex.*未配置认证/i.test(text)
+        const independentStatus = /SSH.*可达/.test(text) && /zcode.*未配置认证/i.test(text)
           && body.textContent.includes('~/.config/ctf-ops/env') && /修改后.*重新检查/.test(body.textContent)
           && row.querySelector('[name=probeHint]').textContent.includes('未验证 API 调用');
         const fits = row.scrollWidth <= row.clientWidth + 1;
@@ -470,18 +470,18 @@ module.exports = async page => {
         if (probe) {
           const pending = probe.onclick(); probe.onclick();
           const busy = probe.disabled && probes === 1;
-          health = { ...health, engineStatus: { claude: 'ready', codex: 'ready' } };
+          health = { ...health, engineStatus: { zcode: 'ready' } };
           releaseProbe(new Response(JSON.stringify({ ok: true, engineStatus: health.engineStatus }))); await pending;
           rechecked = busy && probePath === '/api/executors/probe-fixture/probe' && !probe.disabled
             && row.querySelector('[name=host]').value === 'unsaved-host.example' && row.querySelector('[name=id]').value === 'unsaved-id'
-            && /Codex.*认证已配置/i.test(row.textContent);
+            && /zcode.*认证已配置/i.test(row.textContent);
         }
         ST.config.savedExecutors = [{ ...executor, port: 2200 }];
         body.replaceChildren(); await renderDispTab(body);
         const changedPort = body.querySelector('[name=hth]').title.includes('重启');
-        health = { ...health, ok: false, error: 'Fixture SSH failure', engineStatus: { claude: 'missing', codex: 'unknown' } }; ST.executors = [health];
+        health = { ...health, ok: false, error: 'Fixture SSH failure', engineStatus: { zcode: 'missing' } }; ST.executors = [health];
         body.replaceChildren(); await renderDispTab(body);
-        const failedStatus = /Claude.*未安装/i.test(body.textContent) && /Codex.*未确认/i.test(body.textContent) && body.textContent.includes('Fixture SSH failure');
+        const failedStatus = /zcode.*未安装/i.test(body.textContent) && body.textContent.includes('Fixture SSH failure');
         health.error = '<img src="/invalid-image" onerror="window.healthErrorExecuted = true">';
         body.replaceChildren(); await renderDispTab(body);
         await new Promise(resolve => setTimeout(resolve, 0));
@@ -492,7 +492,7 @@ module.exports = async page => {
     });
     check(sshSettings.defaultPort && sshSettings.numericPort && sshSettings.invalidPorts, 'SSH settings must default to numeric port 22, constrain its range, and save a custom port with an optional key');
     check(sshSettings.legacyPort && sshSettings.changedPort, 'pending restart comparison must normalize omitted port to 22 and detect custom port changes');
-    check(sshSettings.independentStatus && sshSettings.failedStatus, 'SSH reachability and both engine authentication states must be readable independently, with remote environment guidance and no claim of API validity');
+    check(sshSettings.independentStatus && sshSettings.failedStatus, 'SSH reachability and zcode authentication state must be readable independently, with remote environment guidance and no claim of API validity');
     check(sshSettings.rechecked, 'executor recheck must run once, await refreshed health, and preserve unsaved settings');
     check(sshSettings.fits, 'executor settings must fit a narrow settings panel without horizontal overflow');
     check(sshSettings.escapedError, 'remote health errors must render as literal text without creating executable HTML');

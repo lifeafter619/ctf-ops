@@ -10,10 +10,12 @@ console.js（Node ≥ 24，零 npm 依赖，监听 0.0.0.0:7891）
  ├─ zcclient：常驻子进程 node zcode.cjs app-server（stdio 行 JSON）
  ├─ indexer：node:sqlite 直写桌面端任务索引（tasks-index.sqlite）
  ├─ upload：附件流式落盘 tasks/<题名>/
- └─ RemoteCliExecutor ×N：SSH 到 Linux 服务器跑 claude/codex headless（一回合一进程）
+ └─ RemoteCliExecutor ×N：SSH 桥接远端 zcode 原生会话（一回合一进程）
 ```
 
 ### 1.1 执行器路由（多执行器）
+
+2026-11-08 后续审计起，自建 Claude/Codex 暂停：`PAUSED_REMOTE_ENGINES` 是代码内暂停边界，不提供配置开关。实例启动、探活、项目选项只启用 zcode；派发/续喂拒绝暂停引擎，历史队列出队回退。`savedExecutors` 保留完整配置，运行视图过滤暂停引擎；混合配置不能把旧 Claude/Codex 会话静默改成 zcode。以下旧引擎解析说明仅供维护保留代码。
 
 - `executorIdOf(c)`（challenge.executor，缺省 local）→ `resolveExecutor(c)` 返回全局 `zc` 或 `remoteExecutors` 里的 `RemoteCliExecutor`。
 - 并发闸分池：`runningCount(executorId)` + `slotsOf(c)`（local 用 `maxConcurrent`，远程用各自 `maxSlots`）；`pump()` 只跳过引擎 down 的池。
@@ -34,9 +36,13 @@ console.js（Node ≥ 24，零 npm 依赖，监听 0.0.0.0:7891）
 - **单题单会话**：每道题同一时刻只有一个活跃会话。
 - 停止请求未返回时保留题目操作槽位，阻止续喂、重新派发、改名或删除。
 - 停止与续喂响应只更新自己所属的会话及回合；桌面端或本地已开始新回合时，旧响应不会误标中断、关闭新回合或向新会话追加旧指令。
-- 本地开放回合超过两分钟无事件时先查询 CLI 快照；只有明确 idle、无活动回合/工具/权限请求才补记结束。查询失败或期间有新事件、回合切换时保留运行状态。
+- 本地开放回合超过两分钟无事件时先查询 CLI 快照；只有明确 idle、无活动回合/工具/权限请求才补记结束。`session/read`、`session/stop`、续喂共用会话失效判断：`-32004` 或明确不存在/不驻留错误关闭原回合，落 `interrupted`（有 flag 则 `solved`），同步日志/索引/元数据并释放槽位。超时、其他错误或查询期间有新事件、回合切换时保留运行状态。
 - 已验旗但回合仍开放的卡片也参与上述检查；修正关闭状态后立即推动等待队列。手动续喂重新计时，并在新回合开始、输出或工具证据到达前忽略上一回合迟到的结束通知。
 - 排队派发在建会话、订阅或模型/模式初始化阶段遇到进程退出时保留队列，恢复后重试；一旦尝试发送提示词，不自动重发以免重复执行。已有会话的题重新派发进入排队后，取消排队或派发失败都恢复排队前的状态与原会话。
+- `queuedReturnStatus` 统一取消和派发失败回退。兼容缺少 `queuedFrom` 的旧记录：flag → solved、sessionId → idle、否则 draft；观察到本机进程退出时更新旧会话的回退状态为 interrupted。无会话停止请求幂等返回，不写 failed 或停止事件。
+- 入队同时更新 `meta.json`。`pump()` 遇到暂停引擎立即取消排队并写时间线/SSE，配置保存后也生效；停止已有远程回合直接找运行实例，绕过新工作的暂停检查。
+- 本机派发和续喂共用 `configureSession`；两个配置 RPC 都结束后才释放初始化锁。续喂配置失败不发送提示词，配置通知不算已交付证据；停止或新回合抢先发生时不发送旧续喂。
+- 本机会话记录 `sessionDir`；改名时补齐旧记录原目录，目录不匹配禁止续喂，需重新派发。远端继续使用 `remoteSession.dir` 校验。
 - 自动写 WP 或续喂期间本地进程退出、重启对账发现会话消失、续喂收到会话失效（含 `-32004` 未加载）时都会记录错误，但保留已确认的 flag 和 solved 状态；会话失效后不再自动重试收尾。
 
 ## 3. 状态持久化

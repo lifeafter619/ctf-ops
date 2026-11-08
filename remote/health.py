@@ -3,6 +3,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 
@@ -36,4 +37,7 @@ def check(engine):
 
 
 if __name__ == "__main__":
-    print(json.dumps({engine: check(engine) for engine in ("claude", "codex", "zcode")}))
+    engines = sys.argv[1:] or ["zcode"]
+    if any(engine not in ("claude", "codex", "zcode") for engine in engines):
+        raise ValueError("unsupported engine")
+    print(json.dumps({engine: check(engine) for engine in engines}))

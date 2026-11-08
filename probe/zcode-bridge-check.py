@@ -144,6 +144,32 @@ class IndexTests(unittest.TestCase):
         updates = self.run_resumed_turn(text='FLAG: fixture_result\n' + 'following explanation ' * 200)
         self.assertEqual(updates[-1], ('completed', True))
 
+    def test_resumed_turn_ignores_old_completion_before_current_activity(self):
+        for method, fields in [('session/event', dict(type='turn.completed')),
+                               ('state.updated', dict(reason='prompt_completed')),
+                               ('computer-use/operation-event', dict(kind='turn-completed'))]:
+            with self.subTest(method=method):
+                self.run_resumed_turn(text='current answer', late_end=dict(method=method, params=dict(sessionId='sess_owned', **fields)))
+
+    def test_started_turn_can_finish_without_text_output(self):
+        for method, fields in [('session/event', dict(type='turn.started')),
+                               ('state.updated', dict(reason='prompt_started')),
+                               ('computer-use/operation-event', dict(kind='turn-started'))]:
+            with self.subTest(method=method):
+                updates = self.run_resumed_turn(start_event=dict(method=method, params=dict(sessionId='sess_owned', **fields)))
+                self.assertEqual(updates[-1], ('completed', False))
+
+    def test_resumed_turn_can_use_stream_or_tool_activity_as_start_evidence(self):
+        for event in [dict(method='session/event', params=dict(sessionId='sess_owned', type='tool.started')),
+                      dict(method='session/event', params=dict(sessionId='sess_owned', type='model.streaming', payload=dict(kind='thought_delta', delta='thinking'))),
+                      dict(method='computer-use/operation-event', params=dict(sessionId='sess_owned', kind='tool-started'))]:
+            with self.subTest(event=event):
+                self.assertEqual(self.run_resumed_turn(start_event=event)[-1], ('completed', False))
+        self.assertEqual(self.run_resumed_turn(start_event=False, text='current answer')[-1], ('completed', False))
+
+    def test_new_session_still_accepts_a_completion_without_start_or_text(self):
+        self.assertEqual(self.run_resumed_turn(resume=False, start_event=False)[-1], ('completed', False))
+
     def test_custom_data_directory_owns_runtime_credentials_and_index(self):
         profile = self.root / 'profile'
         with patch.dict(bridge.os.environ, {'ZCODE_DATA_BASE_DIR': str(profile)}, clear=True), patch.object(bridge.pathlib.Path, 'home', return_value=self.root):
@@ -177,8 +203,8 @@ class IndexTests(unittest.TestCase):
         with patch.object(bridge.pathlib.Path, 'home', return_value=self.root), patch.object(bridge.shutil, 'which', side_effect=lambda name: str(install / name)):
             return bridge.runtime()
 
-    def run_resumed_turn(self, solved=False, text='', expected_index_file=None, expected_workspace_identity=None, resume=True):
-        updates = []
+    def run_resumed_turn(self, solved=False, text='', expected_index_file=None, expected_workspace_identity=None, resume=True, late_end=None, start_event=None):
+        updates, received = [], []
 
         class FakeIndex:
             workspace_key = expected_workspace_identity or '/opt/remote-ctf'
@@ -197,16 +223,23 @@ class IndexTests(unittest.TestCase):
                     assert params['workspace'].get('workspaceIdentity') == expected_workspace_identity, params['workspace']
                 if method == 'session/create':
                     return dict(session=dict(sessionId='sess_owned', traceId='trace'))
-                if method == 'session/send':
-                    if text:
-                        self.event(dict(method='session/event', params=dict(sessionId='sess_owned', type='model.streaming', payload=dict(kind='text_delta', delta=text))))
-                    self.event(dict(method='session/event', params=dict(sessionId='sess_owned', type='turn.completed')))
+                if method == 'session/send' and late_end:
+                    self.event(late_end)
                 return {}
+            def receive(self):
+                assert not received, 'bridge did not finish the current turn'
+                received.append(True)
+                if start_event is not False:
+                    self.event(start_event or dict(method='session/event', params=dict(sessionId='sess_owned', type='turn.started')))
+                if text:
+                    self.event(dict(method='session/event', params=dict(sessionId='sess_owned', type='model.streaming', payload=dict(kind='text_delta', delta=text))))
+                self.event(dict(method='session/event', params=dict(sessionId='sess_owned', type='turn.completed')))
             def close(self): pass
 
         options = dict(root=str(self.root), resume='sess_owned' if resume else None, title='task', model=dict(providerId='fixture', modelId='model'), mode='yolo', solved=solved)
         with patch.object(bridge, 'TaskIndex', FakeIndex), patch.object(bridge, 'Client', FakeClient), patch.object(bridge, 'runtime', return_value=([], {})), patch.object(bridge.sys, 'argv', ['bridge', json.dumps(options)]), patch.object(bridge.sys, 'stdin', io.StringIO('write notes')), patch.object(bridge.sys, 'stdout', io.StringIO()):
             self.assertEqual(bridge.main(), 0)
+        self.assertTrue(received, 'bridge must process the current turn before closing')
         return updates
 
 

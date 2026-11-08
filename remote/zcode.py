@@ -220,15 +220,29 @@ def main():
         index.verify_session(sid)
     prompt = sys.stdin.read()
     active = False
+    awaiting_start = bool(sid)
     done = False
     solved = bool(options.get("solved"))
     tail = "\n"
 
     def event(message):
-        nonlocal done, solved, tail
+        nonlocal done, solved, tail, awaiting_start
         p = message.get("params", {})
         if p.get("sessionId") != sid or not active:
             return
+        method = message["method"]
+        ending = ((method == "session/event" and p.get("type") == "turn.completed")
+                  or (method == "state.updated" and p.get("reason") == "prompt_completed")
+                  or (method == "computer-use/operation-event" and p.get("kind") == "turn-completed"))
+        if ending:
+            if not awaiting_start:
+                done = True
+            return
+        if ((method == "session/event" and (p.get("type") == "turn.started" or "tool" in (p.get("type") or "").lower()
+                                            or (p.get("type") == "model.streaming" and isinstance(p.get("payload", {}).get("delta"), str))))
+                or (method == "state.updated" and p.get("reason") == "prompt_started")
+                or (method == "computer-use/operation-event" and p.get("kind"))):
+            awaiting_start = False
         if message["method"] == "session/event" and p.get("type") == "model.streaming":
             payload = p.get("payload", {})
             if payload.get("kind") == "text_delta" and isinstance(payload.get("delta"), str):
@@ -237,10 +251,6 @@ def main():
                 tail += text
                 solved = solved or confirmed_flag(tail)
                 tail = tail[-2048:]
-        if ((message["method"] == "session/event" and p.get("type") == "turn.completed")
-                or (message["method"] == "state.updated" and p.get("reason") == "prompt_completed")
-                or (message["method"] == "computer-use/operation-event" and p.get("kind") == "turn-completed")):
-            done = True
 
     command, env = runtime()
     client = Client(command, env, event)

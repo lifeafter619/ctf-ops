@@ -82,6 +82,50 @@ module.exports = async page => {
     check(await first.locator('[name=ex]').isDisabled(), 'running task cannot switch project');
     await current.setViewportSize({ width: 390, height: 844 });
     check(await current.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), 'project controls fit mobile width');
+    const paused = await current.evaluate(async () => {
+      const old = { ...ST.challenges[0] }, config = ST.config, original = window.fetch;
+      const legacy = { id: 'legacy', type: 'ssh', host: 'fixture', user: 'ctf', engines: ['claude', 'codex'], maxSlots: 1, remoteRoot: '~/ctf' };
+      const mixed = { ...config.executors[0], engines: ['claude', 'zcode'], port: 22, maxSlots: 1 };
+      let saved;
+      window.fetch = (url, options) => {
+        if (url === '/api/config' && options?.method === 'PUT') { saved = JSON.parse(options.body); return Promise.resolve(new Response('{"ok":true}')); }
+        if (url === '/api/challenges/' + ST.challenges[0].id && options?.method === 'PUT') return Promise.resolve(new Response(JSON.stringify({
+          challenge: { ...ST.challenges[0], executor: 'local', engine: null, executionPaused: '', projectPath: 'C:\\local-ctf\\tasks\\history', status: 'draft', sessionId: null, remoteSession: null },
+        })));
+        return original(url, options);
+      };
+      const body = document.createElement('div');
+      try {
+        ST.config = { ...config, executors: [{ ...mixed, engines: ['zcode'] }], savedExecutors: [legacy, mixed] };
+        const c = ST.challenges[0];
+        Object.assign(c, { executor: 'legacy', engine: 'claude', executionPaused: '自建 SSH Claude/Codex 已暂停', status: 'idle', sessionId: 'r_history', turnActive: false });
+        refreshCardShell(c);
+        const card = els.get(c.id), select = card.querySelector('[name=ex]');
+        const history = select.value === 'legacy' && select.selectedOptions[0].disabled && card.querySelector('.exbadge').textContent.includes('legacy');
+        const blocked = card.querySelector('[name=go]').disabled && card.querySelector('.feedrow input').disabled;
+        await renderDispTab(body);
+        const zcodeOnly = [...body.querySelectorAll('[name=engines] option')].every(o => o.value === 'zcode') && body.querySelectorAll('.exrow').length === 1;
+        const noLegacyChoice = !projectOptions().includes('value="legacy"');
+        await body.querySelector('.btn.acc').onclick();
+        const preserved = JSON.stringify(saved.executors.find(e => e.id === legacy.id)) === JSON.stringify(legacy)
+          && JSON.stringify(saved.executors.find(e => e.id === mixed.id).engines) === JSON.stringify(mixed.engines);
+        await saveField(c, { executor: 'local' });
+        const switched = !card.querySelector('[name=go]').disabled && card.querySelector('.exbadge').textContent === '@local-ctf'
+          && card.querySelector('.project-path').textContent.includes('C:\\local-ctf');
+        Object.assign(c, { status: 'idle', sessionId: 'sess_renamed', sessionDir: 'previous-dir' }); refreshCardShell(c);
+        const renamed = card.querySelector('.feedrow input').disabled && card.querySelector('.project-path').textContent.includes('重新派发');
+        return { history, blocked, zcodeOnly, noLegacyChoice, preserved, switched, renamed };
+      } finally {
+        window.fetch = original; ST.config = config;
+        const c = ST.challenges[0]; for (const key of Object.keys(c)) if (!(key in old)) delete c[key];
+        Object.assign(c, old); refreshCardShell(c);
+      }
+    });
+    check(paused.history && paused.blocked, 'paused history keeps its executor label and disables dispatch and continuation');
+    check(paused.zcodeOnly && paused.noLegacyChoice, 'entry and settings expose only active zcode projects');
+    check(paused.preserved, 'saving active settings preserves dormant hosts and mixed engine configuration');
+    check(paused.switched, 'switching paused history to local immediately unlocks dispatch and refreshes its directory');
+    check(paused.renamed, 'a renamed local session requires redispatch before continuation');
     check(errors.length === 0, 'project flow has no page errors: ' + errors.join('; '));
   } finally { await context.close(); }
   return { checks, failures };

@@ -10,7 +10,7 @@ console.js（Node ≥ 24，零 npm 依赖，监听 0.0.0.0:7891）
    ├─ zcclient：常驻子进程 node zcode.cjs app-server（stdio 行 JSON）
    ├─ indexer：node:sqlite 直写桌面端任务索引（tasks-index.sqlite）
    ├─ upload：附件流式落盘 tasks/<题名>/
-   └─ 远程执行器 ×N：SSH 到 Linux 服务器跑 claude/codex headless（静态题分流）
+   └─ zcode 远程项目：SSH 桥接远端 zcode 原生会话与项目身份
 ```
 
 ## 快速开始
@@ -22,6 +22,8 @@ node console.js        # 或双击仓库根的「启动控制台.cmd」
 1. **启动**：无需 `npm install`（零依赖）。启动日志会打印带 token 的访问地址（本机 + 局域网），浏览器打开即用。
 2. **前置**：`D:/Zcode/resources/glm/zcode.cjs` 存在且 zcode 桌面版已登录（路径可在设置页改）。
 3. **用起来**：首页录入题目（题名/描述/URL/靶机 + 附件拖拽）→ 点派发 → 卡片终端实时看输出 → Agent 验旗后输出 `FLAG: <内容>`，卡片自动标 solved。
+
+当前以本机 zcode 为默认，保留 zcode 原生 remote 项目。自建 SSH Claude/Codex 的选择入口、派发、续喂、后台调度和探活已暂停；代码、旧配置和历史记录保留，保存设置不会删除它们。更新代码后重启控制台生效。
 
 完整操作说明（配置项、批量录入、靶机受限工作流、故障排查）见 **[操作手册](docs/usage.md)**。
 
@@ -42,7 +44,7 @@ node console.js        # 或双击仓库根的「启动控制台.cmd」
 - **靶机受限工作流**：「仅本地分析」变体先离线解题，靶机上线后续喂地址，同会话接着打。
 - **查找与整理**：`Ctrl+K` 全字段搜索 + 状态筛选；题目转移板块保留目录/附件/会话/字段；改名、删除（默认保留解题现场目录）。
 - **自愈**：重启对账（活会话恢复跟踪，死会话标 interrupted）；app-server 崩溃自动重启，队列自动续派。
-- **远程执行器**：多台 Linux 服务器（Claude Code / Codex headless）接入同一控制台，静态题分流并发解；每台独立并发池与 60s 探活，附件自动推送、产物自动拉回 `artifacts/remote-<执行器>/`，续喂走 `--resume` 同引擎会话延续。见 **[远程执行器](docs/remote-executors.md)**。
+- **zcode 远程项目**：附件自动推送、产物回收至 `artifacts/remote-<执行器>/`，通过 `session/resume` 延续远端原生会话。独立并发池与探活只服务启用的 zcode 项目。见 **[远程项目与保留的旧实现](docs/remote-executors.md)**。
 - **Agent 大脑**：仓库根 `AGENTS.md`（路由大脑，派发会话自动加载）+ `brain/`（决策协议/分类深水区/技术类比记忆/工具脚本），见 `docs/agent-brain.md`。
 
 状态机速查：`draft → queued → running ⇄ idle → solved`，任意时刻可 `failed` / `interrupted`。
@@ -74,6 +76,7 @@ probe/            已验证探针（事件捕获/SQLite 写库/API 冒烟/E2E/�
 | [docs/tool-inventory.md](docs/tool-inventory.md) | 本机 CTF 工具环境盘点与补装建议 |
 | [docs/audit-2026-11-02.md](docs/audit-2026-11-02.md) · [11-03](docs/audit-2026-11-03.md) · [11-05](docs/audit-2026-11-05.md) · [内存专项](docs/audit-memory-2026-11-05.md) | 历轮审计与修复记录 |
 | [docs/audit-2026-11-08.md](docs/audit-2026-11-08.md) | 本轮审计：远程会话恢复、标题同步、状态误判、界面竞态与实机验收 |
+| [docs/audit-2026-11-08-zcode-focus.md](docs/audit-2026-11-08-zcode-focus.md) | 后续完整审计：停止/旧队列兼容、续喂配置、目录隔离、表单草稿，以及暂停自建 Claude/Codex |
 
 ## 回归验证（probe）
 
