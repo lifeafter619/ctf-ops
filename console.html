@@ -166,6 +166,15 @@ details.bulk[open] summary{margin-bottom:8px}
 .card[data-status="solved"]{--st:var(--c-solved)} .card[data-status="failed"],.card[data-status="interrupted"]{--st:var(--c-failed)}
 .card.drag,.card.flash{border-color:var(--focus);box-shadow:0 0 0 3px var(--ring)}
 .card:focus{outline:none}
+/* 折叠:只留标题行与需要处理的 flag/提醒/候选;拖动手柄调整板块内顺序 */
+.card.folded{contain-intrinsic-size:auto 64px}
+.card.folded .card-b,.card.folded .action-status,.card.folded .det{display:none}
+.card.folded .card-h{padding-bottom:10px}
+.grip{cursor:grab;color:var(--faint);font-size:13px;letter-spacing:-2px;padding:2px 4px;border-radius:4px;user-select:none;flex:none}
+.grip:hover,.grip:focus-visible{color:var(--tx);background:var(--bg3)}
+.card.dragging{opacity:.45}
+.card.drop-before{box-shadow:-3px -3px 0 var(--focus)}
+.card.drop-after{box-shadow:3px 3px 0 var(--focus)}
 .card-h{display:flex;flex-wrap:wrap;align-items:center;gap:2px 6px;padding:10px 12px 0 14px}
 .card-h .solve-timer{margin-right:auto}
 .card-h .ttl{flex:1 1 100%;min-width:0}
@@ -217,8 +226,14 @@ details.adv summary:hover,details.tline summary:hover{color:var(--tx)}
 .att a:hover{color:var(--tx)}
 .att small{color:var(--faint);flex:none}
 .upload-state{font-size:12px;color:var(--dim);align-items:center}
-.dispatchrow{display:flex;gap:8px;align-items:center}
-.vsel{flex:1;min-width:0;font-size:12.5px;min-height:34px}
+.dispatchrow{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr) auto;gap:8px;align-items:center}
+.dispatchrow select{font-size:12.5px;min-height:34px}
+.alertbar{margin:10px 12px 0 14px;display:flex;gap:8px;align-items:center;padding:6px 6px 6px 10px;border-radius:6px;font-size:12.5px;color:var(--c-failed);background:color-mix(in srgb,var(--c-failed) 8%,var(--bg1));border:1px solid color-mix(in srgb,var(--c-failed) 35%,transparent)}
+.alertbar.stall{color:var(--tx);background:color-mix(in srgb,var(--c-queued) 12%,var(--bg1));border-color:color-mix(in srgb,var(--c-queued) 50%,transparent)}
+.alertbar span{flex:1;min-width:0;overflow-wrap:anywhere}
+.alertbar time{font:11.5px var(--mono);opacity:.8;flex:none}
+.alertbar .x{color:inherit;flex:none}
+.card[data-alert]{--st:var(--c-failed)}
 
 /* ---------- 终端 ---------- */
 .term{--dim:#a1a1aa;--faint:#8e8e98;background:#09090b;border:1px solid #27272a;border-radius:8px;overflow:hidden;display:flex;flex-direction:column;color:#d4d4d8;color-scheme:dark}
@@ -286,6 +301,7 @@ details.adv summary:hover,details.tline summary:hover{color:var(--tx)}
 .toast{pointer-events:auto;background:var(--tx);color:var(--bg1);border-radius:8px;padding:9px 14px;font-size:13px;max-width:min(380px,calc(100vw - 32px));box-shadow:0 6px 20px rgba(0,0,0,.18);animation:tin .18s ease-out;overflow-wrap:anywhere}
 .toast.ok{box-shadow:inset 3px 0 var(--c-solved),0 6px 20px rgba(0,0,0,.18)}
 .toast.err{background:#dc2626;color:#fff}
+.toast.warn{background:#b45309;color:#fff}
 @keyframes tin{from{transform:translateY(8px);opacity:0}to{transform:none;opacity:1}}
 
 @media (max-width:999px){
@@ -372,8 +388,8 @@ details.adv summary:hover,details.tline summary:hover{color:var(--tx)}
       <input id="task-search" type="search" aria-label="搜索题目" placeholder="搜索题名、描述、地址、附件或 flag · Ctrl+K">
       <select id="task-status" aria-label="筛选题目状态">
         <option value="">全部状态</option><option value="draft">草稿</option><option value="queued">排队中</option>
-        <option value="running">运行中</option><option value="idle">待续喂</option><option value="review">待确认</option><option value="solved">已解出</option>
-        <option value="failed">已停止</option><option value="interrupted">已中断</option>
+        <option value="attention">待处理</option><option value="running">运行中</option><option value="idle">已停下</option><option value="review">待确认</option><option value="solved">已解出</option>
+        <option value="failed">已中断</option><option value="interrupted">会话丢失</option>
       </select>
       <button class="tbtn" id="filter-clear">清除筛选</button>
       <span id="filter-count" aria-live="polite"></span>
@@ -459,8 +475,9 @@ let liveRevision = 0, stateRequest = null, refreshAgain = false, refreshTimer = 
 const terms = new Map();       // cid → 终端状态 {items, rendered, follow, open, inited, seedDone}
 const els = new Map();         // cid → 卡片 DOM
 let MODELS = [];
+let modelsVersion = 0;
 function loadModels() {
-  return api('GET', '/api/models').then(result => { MODELS = result.providers || []; if (ST) { syncBoards(); syncCards(); } }).catch(() => {});
+  return api('GET', '/api/models').then(result => { MODELS = result.providers || []; modelsVersion++; if (ST) { syncBoards(); syncCards(); } }).catch(() => {});
 }
 let soundOn = localStorage.getItem('ops-sound') === '1';
 
@@ -471,9 +488,9 @@ function toast(msg, kind) {
   setTimeout(() => { t.style.opacity = '0'; t.style.transition = 'opacity .3s'; setTimeout(() => t.remove(), 320); }, kind === 'err' ? 5200 : 3200);
 }
 
-async function api(method, path, body, raw) {
+async function api(method, path, body, raw, headers) {
   const token = TOKEN;
-  const opt = { method, headers: { 'Authorization': 'Bearer ' + token } };
+  const opt = { method, headers: { 'Authorization': 'Bearer ' + token, ...headers } };
   if (body !== undefined && !raw) { opt.headers['Content-Type'] = 'application/json'; opt.body = JSON.stringify(body); }
   else if (raw) {
     opt.body = raw;
@@ -543,17 +560,31 @@ function connectSSE() {
 }
 function handleSSE(m) {
   const c = challengesById.get(m.challengeId);
-  if (c && (m.type === 'status' || m.type === 'flag')) {
+  if (c && (m.type === 'status' || m.type === 'flag' || m.type === 'stall')) {
     liveRevisions.set(c.id, ++liveRevision);
     if (m.sessionId && m.sessionId !== c.sessionId) { c.sessionId = m.sessionId; c.flag = null; }
   }
   if (m.type === 'delta' && c) receiveDelta(c, m);
-  else if (m.type === 'status' && c) { c.status = m.data; c.turnActive = m.active ?? m.data === 'running'; if (m.data !== 'queued') delete c.queuePos; refreshCardShell(c); updateStats(); applyTaskFilters(); fetchStateSoon(); }
+  else if (m.type === 'status' && c) {
+    const fresh = m.alert && m.alert.t !== c.alert?.t;
+    c.status = m.data; c.turnActive = m.active ?? m.data === 'running'; if (m.data !== 'queued') delete c.queuePos;
+    if ('alert' in m) c.alert = m.alert;
+    if (m.data === 'running' || (!c.turnActive && c.status !== 'running')) c.stall = null; // 服务端进入 running 即清除卡住
+    refreshCardShell(c); updateStats(); applyTaskFilters(); fetchStateSoon();
+    if (fresh) notify(c, alertText(m.alert));
+  }
+  else if (m.type === 'stall' && c) {
+    // 同一回合内同类卡住只提醒一次:事件间隔长于检测窗口时卡住会反复清除/重设
+    const fresh = m.data && m.data.kind !== c.stall?.kind && !(c._stallNotified?.kind === m.data.kind && c._stallNotified.sid === c.sessionId && c._stallNotified.status === c.status);
+    if (fresh) c._stallNotified = { kind: m.data.kind, sid: c.sessionId, status: c.status };
+    c.stall = m.data; refreshCardShell(c); updateStats();
+    if (fresh) notify(c, stallText(m.data), 'warn');
+  }
   else if (m.type === 'flag' && c) {
     c.flag = m.data; c.status = 'solved'; c.turnActive = m.active ?? c.turnActive;
     refreshCardShell(c); updateStats(); applyTaskFilters(); fetchStateSoon();
   }
-  else if (m.type === 'candidate' && c) { fetchStateSoon(); if (soundOn) beep(); toast('待确认 flag：' + c.title); }
+  else if (m.type === 'candidate' && c) { fetchStateSoon(); notify(c, '有待确认的 flag', 'ok'); }
   else if (m.type === 'suspect' && c) { termMark(c, 'sus', m.data); toast('疑似 flag [' + c.title + ']: ' + m.data); }
   else if (m.type === 'error' && c) toast(m.data, 'err');
   else if (m.type === 'refresh') fetchStateSoon();
@@ -574,8 +605,18 @@ function fetchState(fresh = false) {
   });
   return stateRequest;
 }
+// 已同步的终端只报偏移,服务端省掉重复的日志尾(大题量时刷新体积降一个数量级)
+function haveHeader() {
+  const parts = [];
+  for (const [id, t] of terms) {
+    if (!t.items.length || !challengesById.has(id)) continue;
+    parts.push(id + '~' + (t.streamId || '') + '~' + (t.offset || 0));
+    if (parts.length >= 200) break; // 约 6KB,远低于 Node 16KB 请求头上限
+  }
+  return parts.length ? { 'X-Have': parts.join(',') } : undefined;
+}
 async function loadState(revision) {
-  const next = await api('GET', '/api/state');
+  const next = await api('GET', '/api/state', undefined, undefined, haveHeader());
   const oldBoards = new Map((ST?.boards || []).map(b => [b.id, b]));
   const oldChallenges = new Map((ST?.challenges || []).map(c => [c.id, c]));
   let rolledBackBoardFields = false;
@@ -589,7 +630,7 @@ async function loadState(revision) {
   next.challenges = next.challenges.map(c => {
     const old = oldChallenges.get(c.id);
     const newer = old && (liveRevisions.get(c.id) || 0) > revision
-      ? { status: old.status, flag: old.flag, turnActive: old.turnActive, sessionId: old.sessionId, queuePos: old.queuePos } : null;
+      ? { status: old.status, flag: old.flag, turnActive: old.turnActive, sessionId: old.sessionId, queuePos: old.queuePos, alert: old.alert, stall: old.stall } : null;
     const terminal = terms.get(c.id);
     if (terminal && terminal.revision > revision && terminal.streamId !== c.streamId) {
       c.streamId = terminal.streamId; c.logOffset = terminal.offset; c.logTail = '';
@@ -605,6 +646,11 @@ async function loadState(revision) {
     }
     return Object.assign(old || {}, c, newer);
   });
+  // 本地拖动排序尚未落到服务端时,沿用本地顺序,避免在途的旧快照把卡片弹回去
+  if (reorderPending || reorderRevision > revision) {
+    const position = new Map((ST?.challenges || []).map((c, i) => [c.id, i]));
+    next.challenges.sort((a, b) => (position.get(a.id) ?? 1e9) - (position.get(b.id) ?? 1e9));
+  }
   ST = next;
   startupError = '';
   challengesById.clear();
@@ -617,6 +663,7 @@ async function loadState(revision) {
   for (const c of ST.challenges) {
     pruneEdits(c);
     syncTermSnapshot(c);
+    if (c.logTail && !terms.has(c.id)) ensureTerm(c); // 收进终端缓冲,下次刷新即可报"已同步"
   }
   syncCards();
   if (rolledBackBoardFields && drawerTab === 'board' && $('#drawer').classList.contains('open')) renderDrawer('board');
@@ -627,9 +674,9 @@ function updateStats() {
   $('#st-run').textContent = ST.challenges.filter(c => c.turnActive || c.status === 'running' || c.status === 'queued').length;
   $('#st-solved').textContent = ST.challenges.filter(c => c.status === 'solved').length;
   $('#workspace-count').textContent = ST.challenges.length;
-  // 操作者多在 CTF 平台标签页:待确认数挂到标签标题,切走也能看到
-  const review = ST.challenges.filter(c => c.status === 'review').length;
-  document.title = (review ? `(${review}) 待确认 · ` : '') + 'CTF OPS · 调度台';
+  // 操作者多在 CTF 平台标签页:待确认、意外中断、等待权限的题数挂到标签标题,切走也能看到
+  const attention = ST.challenges.filter(needsAttention).length;
+  document.title = (attention ? `(${attention}) 待处理 · ` : '') + 'CTF OPS · 调度台';
 }
 
 // 宽屏录入台与题目并排常驻;窄屏才用两个标签切换
@@ -687,7 +734,7 @@ function applyTaskFilters() {
     let matches = visibleBoards.has(c.boardId);
     if (filtering && matches) {
       const content = [c.title, c.desc, c.url, c.flag, ...Object.values(c.extra || {}), ...(c.attachments || []).map(a => a.origName)].join('\n').toLowerCase();
-      matches = content.includes(query) && (!status || (status === 'running' ? c.turnActive || c.status === 'running' : c.status === status));
+      matches = content.includes(query) && (!status || (status === 'running' ? isRunning(c) : status === 'attention' ? needsAttention(c) : c.status === status));
     }
     card.hidden = !matches;
     if (matches) { shown++; shownByBoard.set(c.boardId, (shownByBoard.get(c.boardId) || 0) + 1); }
@@ -1087,6 +1134,7 @@ function syncCards() {
   const ids = new Set(ST.challenges.map(c => c.id));
   for (const cid of failedUploads.keys()) if (!ids.has(cid)) failedUploads.delete(cid);
   for (const [cid, card] of els) if (!ids.has(cid)) { card.remove(); els.delete(cid); terms.delete(cid); }
+  if (ST.challenges.length && [...folded].some(cid => !ids.has(cid))) { for (const cid of folded) if (!ids.has(cid)) folded.delete(cid); localStorage.setItem('ops-folded', JSON.stringify([...folded])); }
   for (const c of ST.challenges) {
     const card = els.get(c.id);
     if (card && !$(`.col[data-bid="${c.boardId}"]`)) card.remove();
@@ -1119,16 +1167,20 @@ function buildCard(c) {
   const chip = el('span', 'chip', '<span class="dot"></span><span class="txt"></span>');
   const ttl = el('div', 'ttl'); const tinp = el('input'); tinp.placeholder = '题名'; tinp.setAttribute('aria-label', '题名');
   ttl.append(tinp);
-  const edit = el('button', 'iconbtn', '详情'); edit.title = '展开/收起详情';
+  const grip = el('span', 'grip', '⋮⋮'); grip.draggable = true; grip.tabIndex = 0; grip.setAttribute('role', 'button');
+  grip.title = '拖动调整顺序（聚焦后可用方向键）'; grip.setAttribute('aria-label', '调整题目顺序');
+  const fold = el('button', 'iconbtn', ''); fold.name = 'fold';
+  const edit = el('button', 'iconbtn det', '详情'); edit.title = '展开/收起详情';
   edit.setAttribute('aria-label', '展开或收起题目详情');
   const del = el('button', 'iconbtn danger', '删除'); del.title = '删除题目';
   del.setAttribute('aria-label', '删除题目');
   const timer = el('span', 'solve-timer'); timer.setAttribute('aria-label', '累计解题时间');
-  h.append(chip, timer, edit, del, ttl);
+  h.append(grip, chip, timer, fold, edit, del, ttl);
   card.append(h);
 
   const flagbar = el('div', 'flagbar', ''); flagbar.style.display = 'none';
-  card.append(flagbar);
+  const alertbar = el('div', 'alertbar'); alertbar.hidden = true; alertbar.setAttribute('role', 'status');
+  card.append(flagbar, alertbar);
   const candidates = el('div', 'candidate-list'); card.append(candidates);
   const actionStatus = el('div', 'action-status'); actionStatus.setAttribute('role', 'status'); card.append(actionStatus);
 
@@ -1142,13 +1194,11 @@ function buildCard(c) {
     <div class="xflds"></div>
     <div class="fld"><label>附件 <span class="hint">图片关键信息请写入描述</span></label>
       <div class="dropzone">拖入文件 / ZIP 保存到本题目录 · Ctrl+V 粘贴截图</div><div class="attrow"></div></div>
-    <details class="adv"><summary>本题模型与模式</summary>
-      <div class="row3"><select name="mode" aria-label="Agent 模式"><option value="yolo">yolo 无人值守</option><option value="build">build 确认</option><option value="plan">plan 只读</option></select></div>
-      <div class="row3"><select name="mp" aria-label="模型渠道"></select><input name="mm" aria-label="模型名称" list="mlist-${c.id}" placeholder="模型"><select name="mr" aria-label="推理等级"><option value="low">low</option><option value="high">high</option><option value="max">max</option></select></div>
-      <datalist id="mlist-${c.id}"></datalist>
+    <details class="adv"><summary>本题模式与推理强度</summary>
+      <div class="row3"><select name="mode" aria-label="Agent 模式"><option value="yolo">yolo 无人值守</option><option value="build">build 确认</option><option value="plan">plan 只读</option></select><select name="mr" aria-label="推理等级" title="选择具体模型后可调"><option value="low">low</option><option value="high">high</option><option value="max">max</option></select></div>
     </details>`;
   const disp = el('div', 'dispatchrow');
-  disp.innerHTML = `<select class="vsel" aria-label="提示词变体"></select><button class="btn acc" name="go">派发</button>`;
+  disp.innerHTML = `<select class="vsel" aria-label="提示词变体"></select><select name="cmodel" aria-label="本题模型"></select><button class="btn acc" name="go">派发</button>`;
   const term = el('div', 'term');
   term.innerHTML = `<div class="term-h"><button class="tg" aria-expanded="false" aria-controls="term-${c.id}">▸ 实时输出</button><span class="live"></span><a name="download-log" download>下载日志</a></div><div class="term-body" id="term-${c.id}" tabindex="0" aria-label="本题实时输出"></div>`;
   const logWarning = el('div', 'log-warning'); logWarning.hidden = true; logWarning.setAttribute('role', 'status');
@@ -1161,13 +1211,35 @@ function buildCard(c) {
   const feed = el('div', 'feedrow');
   feed.innerHTML = `<input aria-label="续喂指令" placeholder="续喂一句话，如：靶机已开放 nc 1.2.3.4 9999"><button class="btn ghost" name="send">发送</button>`;
   const uploadState = el('div', 'upload-state attrow'); uploadState.setAttribute('role', 'status');
-  body.append(project, detail, uploadState, disp, term, logWarning, tline, feed);
+  body.append(project, detail, uploadState, disp, feed, term, logWarning, tline); // 操作集中在上方,输出在下
   card.append(body);
 
   /* --- 事件 --- */
-  card.addEventListener('dragover', e => { if (isFileDrag(e)) { e.preventDefault(); card.classList.add('drag'); } });
-  card.addEventListener('dragleave', () => card.classList.remove('drag'));
-  card.addEventListener('drop', e => { card.classList.remove('drag'); if (isFileDrag(e)) { e.preventDefault(); uploadFiles(c, droppedFiles(e.dataTransfer)); } });
+  card.addEventListener('dragover', e => {
+    if (isFileDrag(e)) { e.preventDefault(); card.classList.add('drag'); return; }
+    const side = cardDropSide(c, card, e); if (!side) return;
+    e.preventDefault(); e.dataTransfer.dropEffect = 'move';
+    card.classList.toggle('drop-before', side === 'before'); card.classList.toggle('drop-after', side === 'after');
+  });
+  card.addEventListener('dragleave', () => card.classList.remove('drag', 'drop-before', 'drop-after'));
+  card.addEventListener('drop', e => {
+    card.classList.remove('drag', 'drop-before', 'drop-after');
+    if (isFileDrag(e)) { e.preventDefault(); uploadFiles(c, droppedFiles(e.dataTransfer)); return; }
+    const side = cardDropSide(c, card, e);
+    if (side) { e.preventDefault(); moveCard(draggingCard, c.id, side === 'after'); }
+  });
+  grip.ondragstart = e => {
+    draggingCard = c.id; e.dataTransfer.effectAllowed = 'move'; e.dataTransfer.setData('text/x-ctf-card', c.id);
+    e.dataTransfer.setDragImage(card, 16, 16); card.classList.add('dragging');
+  };
+  grip.ondragend = () => { draggingCard = null; card.classList.remove('dragging'); };
+  grip.onkeydown = e => {
+    const step = { ArrowUp: -1, ArrowLeft: -1, ArrowDown: 1, ArrowRight: 1 }[e.key]; if (!step) return;
+    e.preventDefault();
+    const same = ST.challenges.filter(x => x.boardId === c.boardId && (x === c || !els.get(x.id)?.hidden)), target = same[same.indexOf(c) + step];
+    if (target) { moveCard(c.id, target.id, step > 0); grip.focus(); }
+  };
+  fold.onclick = () => setFolded(c.id, !folded.has(c.id));
   card.addEventListener('paste', e => {
     const files = clipboardFiles(e);
     if (files.length) { uploadFiles(c, files); e.preventDefault(); }
@@ -1186,14 +1258,12 @@ function buildCard(c) {
   detail.querySelector('[name=mode]').onchange = e => saveField(c, { mode: e.target.value });
   project.querySelector('[name=ex]').onchange = e => saveField(c, { executor: e.target.value });
   project.querySelector('[name=eng]').onchange = e => saveField(c, { engine: e.target.value });
-  for (const [k, name] of [['mp', 'mp'], ['mm', 'mm'], ['mr', 'mr']]) {
-    detail.querySelector(`[name=${name}]`).onchange = () => {
-      const provider = MODELS.find(p => p.providerId === card.querySelector('[name=mp]').value);
-      const model = card.querySelector('[name=mm]');
-      if (name === 'mp' && provider && !provider.models.includes(model.value)) model.value = provider.models[0] || '';
-      saveModelOverride(c, card);
-    };
-  }
+  // 模型下拉懒加载:点开/聚焦时才填完整列表,平时只有当前项
+  const cmodel = disp.querySelector('[name=cmodel]');
+  const fillOnUse = () => fillModelSelect(cmodel, editedValue(c, 'model', c.model));
+  cmodel.addEventListener('focus', fillOnUse); cmodel.addEventListener('mousedown', fillOnUse);
+  cmodel.onchange = () => saveModelOverride(c, card);
+  detail.querySelector('[name=mr]').onchange = () => saveModelOverride(c, card);
   detail.querySelector('.dropzone').onclick = () => {
     const inp = el('input'); inp.type = 'file'; inp.multiple = true;
     inp.onchange = () => uploadFiles(c, inp.files); inp.click();
@@ -1211,10 +1281,40 @@ function buildCard(c) {
   disp.querySelector('[name=go]').onclick = () => doDispatch(c);
   term.querySelector('.term-h').onclick = () => toggleTerm(c);
   feed.querySelector('[name=send]').onclick = () => doFeed(c);
-  feed.querySelector('input').onkeydown = e => { if (e.key === 'Enter') doFeed(c); };
+  feed.querySelector('input').onkeydown = e => { if (e.key === 'Enter' && !e.isComposing) doFeed(c); }; // 输入法确认候选词的回车不发送
 
   labelFields(card);
   return card;
+}
+
+// 折叠状态只是本浏览器的视图偏好,存 localStorage
+const folded = new Set((() => { try { return JSON.parse(localStorage.getItem('ops-folded')) || []; } catch { return []; } })());
+function setFolded(cid, on) {
+  if (on) folded.add(cid); else folded.delete(cid);
+  localStorage.setItem('ops-folded', JSON.stringify([...folded]));
+  const c = challengesById.get(cid); if (c) refreshCardShell(c);
+}
+let draggingCard = null, reorderPending = 0, reorderRevision = 0, reorderChain = Promise.resolve();
+function cardDropSide(c, card, e) {
+  const src = draggingCard && challengesById.get(draggingCard);
+  if (!src || src === c || src.boardId !== c.boardId) return null;
+  const r = card.getBoundingClientRect(), oneColumn = card.parentElement.clientWidth < r.width * 2;
+  return (oneColumn ? e.clientY < r.top + r.height / 2 : e.clientX < r.left + r.width / 2) ? 'before' : 'after';
+}
+async function moveCard(srcId, targetId, after) {
+  const list = ST.challenges, src = challengesById.get(srcId), target = challengesById.get(targetId);
+  if (!src || !target || src === target) return;
+  list.splice(list.indexOf(src), 1);
+  list.splice(list.indexOf(target) + (after ? 1 : 0), 0, src);
+  syncCards();
+  // 串行发送:并行连接可能让旧顺序后到服务端;每次都带整板顺序,最后一次即最终结果
+  const ids = list.filter(x => x.boardId === src.boardId).map(x => x.id);
+  reorderPending++; reorderRevision = ++liveRevision;
+  const request = reorderChain.then(() => api('POST', '/api/challenges/reorder', { ids }));
+  reorderChain = request.catch(() => {});
+  try { await request; }
+  catch (e) { toast(e.message, 'err'); }
+  finally { if (!--reorderPending) { reorderRevision = ++liveRevision; fetchState(true).catch(() => {}); } }
 }
 
 function saveField(c, patch) {
@@ -1283,12 +1383,9 @@ async function writeField(c, patch, submitted) {
   }
   catch (e) { toast(e.message, 'err'); fetchStateSoon(); return false; }
 }
-function saveModelOverride(c, detail) {
-  const mp = detail.querySelector('[name=mp]').value;
-  const mm = detail.querySelector('[name=mm]').value.trim();
-  const mr = detail.querySelector('[name=mr]').value;
-  const model = (mp && mm) ? { providerId: mp, modelId: mm, reasoningLevel: mr } : null;
-  saveField(c, { model });
+function saveModelOverride(c, card) {
+  const value = card.querySelector('[name=cmodel]').value, reasoningLevel = card.querySelector('[name=mr]').value;
+  saveField(c, { model: value ? { ...JSON.parse(value), reasoningLevel } : null });
 }
 async function uploadFiles(c, files) {
   const batch = Array.from(files).filter(Boolean); if (!batch.length) return;
@@ -1347,26 +1444,79 @@ async function doDispatch(c, reveal = true) {
 const continuationBlocked = c => c.executionPaused || ((!c.executor || c.executor === 'local') && c.sessionDir && c.sessionDir !== c.dir ? '题目录已改名，请重新派发' : '');
 const canFeed = c => !continuationBlocked(c) && !c.turnActive && !['draft', 'queued', 'running'].includes(c.status)
   && (c.status !== 'interrupted' || !!(c.executor && c.executor !== 'local' && c.remoteSession?.id));
+// 运行中也能输入:发送 = 先中断当前回合,再在同一会话发新指令
+const canRedirect = c => !continuationBlocked(c) && isRunning(c) && !!c.sessionId;
 async function doFeed(c) {
   if (els.get(c.id)?._feeding) return;
   const inp = els.get(c.id)?.querySelector('.feedrow input');
   const text = inp?.value.trim(); if (!text || inp.disabled) return;
   const card = els.get(c.id); card._feeding = true; refreshCardShell(c);
+  const redirect = isRunning(c);
   try {
     await waitForEdits(c);
-    if (!canFeed(c)) throw new Error('会话状态已变化，请等待回合结束或重新派发');
+    if (redirect) {
+      if (!canRedirect(c)) throw new Error('会话状态已变化，请稍后重试');
+      await api('POST', `/api/challenges/${c.id}/stop`);
+    } else if (!canFeed(c)) throw new Error('会话状态已变化，请等待回合结束或重新派发');
     await api('POST', `/api/challenges/${c.id}/message`, { text }); inp.value = '';
+    if (redirect) toast('已中断并发送新指令：' + c.title, 'ok');
   }
   catch (e) { toast(e.message, 'err'); }
   finally { card._feeding = false; refreshCardShell(c); await fetchState(true).catch(e => toast(e.message, 'err')); }
 }
 
+/* ---- 中断提醒 ---- */
+const isRunning = c => !!c.turnActive || c.status === 'running';
+const ALERT_TXT = { 'turn-completed': '回合结束，未拿到 flag，等你续喂', 'turn-failed': '回合出错', 'session-dead': '会话已丢失，需重新派发',
+  'reconcile-dead': '会话已丢失，需重新派发', 'reconcile-restart': '控制台重启时中断', 'proc-dead': 'zcode 进程退出', 'remote-exit-error': '远程执行出错',
+  'remote-proc-error': '远程连接出错', 'dispatch-failed': '派发失败' };
+const alertText = a => (ALERT_TXT[a.event] || '已停止') + (a.note ? '：' + String(a.note).slice(0, 160) : '');
+const stallText = st => st.kind === 'permission' ? '等待权限确认 · 请到 zcode 桌面处理'
+  : `已 ${Math.max(1, Math.round((Date.now() - st.since) / 60000))} 分钟没有新事件 · 可能卡住，可在下方输入指令中断并重定向`;
+const hhmm = t => { const d = new Date(t); return String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0'); };
+function notify(c, text, kind = 'err') {
+  toast(`「${c.title}」${text}`, kind);
+  if (!soundOn) return;
+  beep();
+  if (document.hidden && window.Notification?.permission === 'granted') {
+    const n = new Notification('CTF OPS · ' + c.title, { body: text, tag: c.id });
+    n.onclick = () => { window.focus(); setWorkspace('work', c.id); n.close(); };
+  }
+}
+function renderAlert(c, card) {
+  const bar = card.querySelector('.alertbar'), running = isRunning(c);
+  const alert = !running && c.alert, stall = running && c.stall;
+  if (alert) card.dataset.alert = ''; else delete card.dataset.alert;
+  bar.hidden = !alert && !stall;
+  if (bar.hidden) { bar.dataset.text = ''; return; }
+  const text = alert ? alertText(alert) : stallText(stall);
+  if (bar.dataset.text === text) return;
+  bar.dataset.text = text; bar.classList.toggle('stall', !alert);
+  const time = el('time'); time.textContent = hhmm(alert ? alert.t : stall.since);
+  const span = el('span'); span.textContent = text;
+  bar.replaceChildren(time, span);
+  if (alert) {
+    const dismiss = el('button', 'x', '知道了'); dismiss.name = 'dismiss-alert'; dismiss.onclick = () => dismissAlert(c);
+    bar.append(dismiss);
+  }
+}
+async function dismissAlert(c) {
+  const alert = c.alert; c.alert = null; refreshCardShell(c); updateStats();
+  try { await api('PUT', '/api/challenges/' + c.id, { alert: null }); }
+  catch (e) { if (!c.alert) c.alert = alert; refreshCardShell(c); updateStats(); toast(e.message, 'err'); }
+}
+
 /* ---- 卡片状态刷新(仅就地更新,不重建 DOM) ---- */
-const CHIP_TXT = { draft: '草稿', queued: '排队中', running: '运行中', idle: '待续喂', review: '待确认', solved: '已解出', failed: '已停止', interrupted: '已中断' };
+const CHIP_TXT = { draft: '草稿', queued: '排队中', running: '运行中', idle: '已停下', review: '待确认', solved: '已解出', failed: '已中断', interrupted: '会话丢失' };
+const needsAttention = c => c.status === 'review' || (!!c.alert && !isRunning(c)) || (isRunning(c) && c.stall?.kind === 'permission');
 function refreshCardShell(c) {
   const card = els.get(c.id); if (!card) return;
   const chip = card.querySelector('.chip');
   chip.className = 'chip ' + c.status; card.dataset.status = c.status;
+  const isFolded = folded.has(c.id), foldButton = card.querySelector('[name=fold]');
+  card.classList.toggle('folded', isFolded);
+  foldButton.textContent = isFolded ? '展开' : '折叠'; foldButton.title = isFolded ? '展开题目卡片' : '折叠成标题卡片';
+  foldButton.setAttribute('aria-expanded', String(!isFolded));
   chip.querySelector('.txt').textContent = (CHIP_TXT[c.status] || c.status) + (c.queuePos ? ' #' + c.queuePos : '');
 
   // 详情默认折叠(录入在左侧完成,题目区保持紧凑);用户手动展开后保持
@@ -1401,6 +1551,7 @@ function refreshCardShell(c) {
   } else fb.style.display = 'none';
 
   renderCandidates(c, card);
+  renderAlert(c, card);
   updateSolveTimer(c, card);
   const desc = detail.querySelector('[name=desc]');
   if (document.activeElement !== desc) desc.value = editedValue(c, 'desc', c.desc || '');
@@ -1542,12 +1693,14 @@ function refreshCardShell(c) {
   go.disabled = !!c.executionPaused || !!card._dispatching || attachmentsPending(c);
   const stopBtn = ensureStopBtn(card);
   stopBtn.style.display = (running || queued) ? '' : 'none';
-  stopBtn.textContent = queued ? '取消排队' : '停止';
+  stopBtn.textContent = queued ? '取消排队' : '中断';
+  stopBtn.title = queued ? '移出队列，恢复排队前状态' : '中断当前回合；会话保留，可继续续喂';
   const interrupted = c.status === 'interrupted' && !(c.executor && c.executor !== 'local' && c.remoteSession?.id);
-  feedInp.disabled = !canFeed(c) || card._feeding || attachmentsPending(c);
-  feedInp.placeholder = continuationBlocked(c) || (running ? '回合进行中…' : queued ? '排队中…' : interrupted ? '会话已中断 · 请重新派发' :
+  feedInp.disabled = !(canFeed(c) || canRedirect(c)) || card._feeding || attachmentsPending(c);
+  feedInp.placeholder = continuationBlocked(c) || (running ? '输入新指令，回车 = 中断当前回合并发送' : queued ? '排队中…' : interrupted ? '会话已丢失 · 请重新派发' :
     c.status === 'draft' ? '派发后可在此续喂' : '续喂一句话，如：靶机已开放 nc 1.2.3.4 9999');
-  card.querySelector('[name=send]').disabled = feedInp.disabled;
+  const send = card.querySelector('[name=send]');
+  send.disabled = feedInp.disabled; send.textContent = running ? '中断并发送' : '发送';
 
   // 终端摘要行
   const t = terms.get(c.id);
@@ -1562,10 +1715,10 @@ function refreshCardShell(c) {
 function ensureStopBtn(card) {
   let b = card.querySelector('[name=stop]');
   if (!b) {
-    b = el('button', 'btn red', '停止'); b.name = 'stop';
+    b = el('button', 'btn red', '中断'); b.name = 'stop';
+    // 中断不删会话,随时可续喂,所以不弹确认
     b.onclick = () => runAction(b, async () => {
       const c = ST.challenges.find(x => x.id === b.closest('.card').dataset.cid);
-      if (!confirm(c.status === 'queued' ? '取消排队？' : '停止该会话回合？（状态记为已停止）')) return;
       await api('POST', `/api/challenges/${c.id}/stop`); await fetchState(true);
     });
     card.querySelector('.dispatchrow').append(b);
@@ -1580,7 +1733,11 @@ function updateSolveTimer(c, card) {
 }
 setInterval(() => {
   if (document.hidden) return;
-  for (const c of ST?.challenges || []) { const card = els.get(c.id); if (card && c.solveStartedAt) updateSolveTimer(c, card); }
+  for (const c of ST?.challenges || []) {
+    const card = els.get(c.id); if (!card) continue;
+    if (c.solveStartedAt) updateSolveTimer(c, card);
+    if (c.stall) renderAlert(c, card); // 卡住的分钟数随时间更新
+  }
 }, 1000);
 
 async function submitVerdict(c, item, correct, card) {
@@ -1658,30 +1815,34 @@ async function submitFollowupAction(c, action, card) {
   finally { card._verdictSaving = false; card.querySelector('.candidate-list').dataset.signature = ''; refreshCardShell(c); }
 }
 
-function fillModelControls(c, detail) {
-  const mp = detail.querySelector('[name=mp]'), mm = detail.querySelector('[name=mm]'), mr = detail.querySelector('[name=mr]');
-  const model = editedValue(c, 'model', c.model);
-  const modelSignature = JSON.stringify([MODELS.map(p => [p.providerId, p.providerName]), model?.providerId]);
-  if (mp.dataset.built !== modelSignature) {
-    const selected = mp.value;
-    mp.dataset.built = modelSignature;
-    const providers = new Set(MODELS.map(p => p.providerId));
-    if (model?.providerId) providers.add(model.providerId);
-    const opts = ['<option value="">(跟随默认模型)</option>'].concat(
-      [...providers].map(provider => `<option value="${esc(provider)}">${esc(MODELS.find(p => p.providerId === provider)?.providerName || provider)}</option>`));
-    mp.innerHTML = opts.join('');
-    mp.value = selected;
-    mm.setAttribute('list', 'mlist-' + c.id);
-    const dl = detail.querySelector('datalist'); dl.id = 'mlist-' + c.id;
+const modelKey = m => m ? JSON.stringify({ providerId: m.providerId, modelId: m.modelId }) : '';
+function modelName(m) {
+  if (!m) return '默认 · ' + (ST.config.defaultModel?.modelId || '未配置');
+  return MODELS.find(p => p.providerId === m.providerId)?.modelNames?.[m.modelId] || m.modelId;
+}
+// 卡片平时只放当前模型一项:题数 × 模型数的 option 节点常驻 DOM 很浪费,点开时由 fillModelSelect 补全
+function fillModelControls(c, card) {
+  const select = card.querySelector('[name=cmodel]'), mr = card.querySelector('[name=mr]');
+  const model = editedValue(c, 'model', c.model), value = modelKey(model);
+  if (document.activeElement !== select) {
+    if (select.dataset.full !== String(modelsVersion)) {
+      if (select.dataset.value !== value || select.dataset.full || !select.options.length) {
+        select.replaceChildren(new Option(modelName(model), value)); delete select.dataset.full;
+      }
+    } else if (![...select.options].some(option => option.value === value)) select.add(new Option(modelName(model), value));
+    select.dataset.value = value; select.value = value;
+    select.title = '派发和续喂使用的模型：' + modelName(model);
   }
-  if (document.activeElement !== mp && document.activeElement !== mm) {
-    if (model) { mp.value = model.providerId; mm.value = model.modelId; mr.value = model.reasoningLevel || 'high'; }
-    else { mp.value = ''; mm.value = ''; }
-  }
-  const prov = MODELS.find(p => p.providerId === mp.value);
-  const dl = detail.querySelector('datalist');
-  if (dl) dl.innerHTML = prov ? prov.models.map(m => `<option value="${esc(m)}" label="${esc(prov.modelNames?.[m] || m)}">`).join('') : '';
-  mm.placeholder = prov?.models.length ? prov.models[0] : ST.config.defaultModel?.modelId || '模型名';
+  if (document.activeElement !== mr) mr.value = model?.reasoningLevel || ST.config.defaultModel?.reasoningLevel || 'high';
+  mr.disabled = !model;
+}
+function fillModelSelect(select, model) {
+  if (select.dataset.full === String(modelsVersion)) return;
+  const value = modelKey(model), options = [new Option(modelName(null), '')];
+  for (const p of MODELS) for (const m of p.models)
+    options.push(new Option(`${p.providerName || p.providerId} · ${p.modelNames?.[m] || m}`, modelKey({ providerId: p.providerId, modelId: m })));
+  if (value && !options.some(option => option.value === value)) options.push(new Option(modelName(model), value));
+  select.replaceChildren(...options); select.value = value; select.dataset.full = String(modelsVersion);
 }
 
 /* ---- 终端 ---- */
@@ -1737,18 +1898,20 @@ function scheduleTermRender(c) {
   });
 }
 const termItemSize = it => it.k === 'text' ? it.s.length : 16 + (it.value?.length || 0);
+const CLOSED_TERM_CAP = TERM_CAP_CHARS / 8; // 未展开的终端只留最近 32K 字符,内存随展开的终端数增长而不是题数
 function trimTerm(t) {
+  const cap = t.open ? TERM_CAP_CHARS : CLOSED_TERM_CAP;
   let total = 0; for (const it of t.items) total += termItemSize(it);
-  if (total <= TERM_CAP_CHARS) return;
+  if (total <= cap) return;
   let cut = 0;
-  while (cut < t.items.length - 1 && total - termItemSize(t.items[cut]) >= TERM_CAP_CHARS / 2) { total -= termItemSize(t.items[cut]); cut++; }
+  while (cut < t.items.length - 1 && total - termItemSize(t.items[cut]) >= cap / 2) { total -= termItemSize(t.items[cut]); cut++; }
   if (cut) t.items.splice(0, cut);
   const first = t.items[0];
-  const chopped = total > TERM_CAP_CHARS;
+  const chopped = total > cap;
   if (chopped) {
     const key = first.k === 'text' ? 's' : 'value';
     // JSON round-trip detaches the short tail from its large backing string and preserves surrogates.
-    first[key] = JSON.parse(JSON.stringify(first[key].slice(-(Math.floor(TERM_CAP_CHARS / 2) - (first.k === 'text' ? 0 : 16)))));
+    first[key] = JSON.parse(JSON.stringify(first[key].slice(-(Math.floor(cap / 2) - (first.k === 'text' ? 0 : 16)))));
   }
   t.r = { i: 0, c: 0, atStart: true }; t.inited = false; // Rebuild DOM too, so discarded items release their rendered text.
 }
@@ -1866,7 +2029,7 @@ const BELL = '<path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.
 function renderSoundButton() {
   const b = $('#btn-sound');
   b.innerHTML = svg(BELL + (soundOn ? '' : '<path d="M3 3l18 18"/>'));
-  b.title = soundOn ? 'flag 提示音：开（点击关闭）' : 'flag 提示音：关（点击开启）';
+  b.title = soundOn ? '提醒：开（声音 + 系统通知；flag、中断、卡住时提醒）' : '提醒：关（点击开启声音与系统通知）';
   b.classList.toggle('on', soundOn);
 }
 function applyTheme() {
@@ -1897,7 +2060,7 @@ function beep() {
 $('#btn-sound').onclick = () => {
   soundOn = !soundOn; localStorage.setItem('ops-sound', soundOn ? '1' : '0');
   renderSoundButton();
-  if (soundOn) beep();
+  if (soundOn) { beep(); if (window.Notification?.permission === 'default') Notification.requestPermission(); }
 };
 
 /* ================= 设置抽屉 ================= */

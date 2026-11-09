@@ -1372,12 +1372,17 @@ function markReleasable(c) {
     && (c.status === 'solved' || c.status === 'failed' || c.status === 'interrupted');
 }
 
+// 不是操作者触发的停止:留一条提醒,直到继续/重新派发/解出或操作者手动关闭
+const ALERT_EVENTS = new Set(['turn-failed', 'session-dead', 'reconcile-dead', 'reconcile-restart', 'proc-dead', 'remote-exit-error', 'remote-proc-error', 'dispatch-failed']);
 function setStatus(c, status, event, note) {
   if (status !== 'running') pauseSolve(c);
+  else { const s = sessions.get(c.sessionId); if (s) s.stall = null; } // 新回合重新计算卡住
   c.status = status;
   if (event) addTimeline(c, event, note);
+  if (status !== 'solved' && status !== 'running' && (ALERT_EVENTS.has(event) || (event === 'turn-completed' && status === 'idle'))) c.alert = { event, note: note || '', t: now() };
+  else if (['running', 'queued', 'solved'].includes(status) || event === 'stopped') c.alert = null;
   indexer.updateTask(c);
-  sseSend({ type: 'status', challengeId: c.id, sessionId: c.sessionId, data: status, active: c.status === 'running' || !!sessions.get(c.sessionId)?.turnOpen });
+  sseSend({ type: 'status', challengeId: c.id, sessionId: c.sessionId, data: status, active: c.status === 'running' || !!sessions.get(c.sessionId)?.turnOpen, alert: c.alert || null });
   markReleasable(c);
   mirrorMeta(c);
   saveChallenges();
@@ -1421,8 +1426,18 @@ function turnCompleted(c, payload) {
 
 const touchSession = sid => {
   const s = sessions.get(sid);
-  if (s) { s.seenEventAt = now(); s.eventCount = (s.eventCount || 0) + 1; const c = challengeBySession(sid); if (c) startSolve(c, s); }
+  if (!s) return;
+  s.seenEventAt = now(); s.eventCount = (s.eventCount || 0) + 1;
+  const c = challengeBySession(sid); if (!c) return;
+  startSolve(c, s);
+  if (s.stall) { s.stall = null; sseSend({ type: 'stall', challengeId: c.id, data: null }); }
 };
+const STALL_SILENT_MS = 5 * 60000;
+function setStall(c, s, kind) {
+  if (s.stall?.kind === kind) return;
+  s.stall = { kind, since: s.seenEventAt };
+  sseSend({ type: 'stall', challengeId: c.id, data: s.stall });
+}
 
 function turnFailed(c, payload) {
   const s = sessions.get(c.sessionId);
@@ -2345,8 +2360,11 @@ async function correctStaleRunning() {
       checks.push(zc.req('session/read', { sessionId: sid, contentProfile: 'index', messageLimit: 1 }, 10000).then(r => {
         if (r.error) throw r.error;
         if (!stillCurrent()) return;
-        if (r.result?.session?.status !== 'idle' || r.result.runtime?.activeTurnId
-          || r.result.projection?.activeToolCalls?.length || r.result.projection?.pendingPermissions?.length) return;
+        if (r.result.projection?.pendingPermissions?.length) { setStall(c, s, 'permission'); return; }
+        if (r.result?.session?.status !== 'idle' || r.result.runtime?.activeTurnId || r.result.projection?.activeToolCalls?.length) {
+          if (now() - s.seenEventAt > STALL_SILENT_MS) setStall(c, s, 'silent');
+          return;
+        }
         c._reconciledAt = 0;
         delete s.awaitingTurnStart;
         turnCompleted(c, null);
@@ -2521,7 +2539,17 @@ route('GET', /^\/api\/stream$/, async (req, res, m, urlObj) => {
   req.on('close', () => sseClients.delete(res));
 });
 
-route('GET', /^\/api\/state$/, async (req, res) => {
+// X-Have: <id>~<streamId>~<offset>,... :浏览器已同步到该偏移的终端不再重复下发 8KB 日志尾
+function parseHave(value) {
+  const have = new Map();
+  for (const item of String(value || '').split(',').slice(0, 1000)) {
+    const [id, streamId = '', offset] = item.split('~');
+    if (id) have.set(id, { streamId, offset: Number(offset) });
+  }
+  return have;
+}
+route('GET', /^\/api\/state$/, async (req, res, m, urlObj) => {
+  const have = parseHave(req.headers['x-have']);
   const logIssues = new Map();
   for (const s of sessions.values()) {
     if (!s.logWriteError && !s.logDropped) continue;
@@ -2540,8 +2568,15 @@ route('GET', /^\/api\/state$/, async (req, res) => {
       try { const recovered = diskLogTail(c); if (!s.rb.tail(1)) s.rb.push(recovered); s.logError = null; }
       catch (e) { s.logError = '日志读取失败: ' + e.message; }
     }
-    try { o.logTail = s ? s.rb.tail(8000) : diskLogTailCached(c); }
-    catch (e) { o.logTail = ''; o.logError = '日志读取失败: ' + e.message; }
+    const known = have.get(c.id);
+    // 无会话时磁盘日志可能在 SSE 断开期间增长,浏览器的偏移无法比对,照常下发(尾部有缓存)
+    const synced = known && s && !s.logError && known.streamId === s.streamId && known.offset >= s.rb.total;
+    if (synced) o.logTail = '';
+    else {
+      try { o.logTail = s ? s.rb.tail(8000) : diskLogTailCached(c); }
+      catch (e) { o.logTail = ''; o.logError = '日志读取失败: ' + e.message; }
+    }
+    o.stall = (s?.turnOpen && s.stall) || null; // 显式 null:错过 SSE 清除事件的浏览器也能在刷新时清掉
     if (s?.logError) o.logError = s.logError;
     if (s) { o.streamId = s.streamId; o.logOffset = s.rb.total; }
     const issue = logIssues.get(c.id);
@@ -2610,6 +2645,19 @@ route('POST', /^\/api\/challenges$/, async (req, res) => {
   mirrorMeta(c); saveChallenges();
   sseSend({ type: 'refresh' });
   json(res, 200, { ok: true, challenge: c });
+});
+
+// 拖动排序:ids 是某板块内的新顺序,只在这些题原本占的位置之间重排,其他题位置不动
+route('POST', /^\/api\/challenges\/reorder$/, async (req, res) => {
+  const ids = (await readJsonBody(req)).ids;
+  const picked = Array.isArray(ids) ? ids.map(challengeById) : [];
+  if (!picked.length || picked.some(c => !c) || new Set(ids).size !== ids.length) throw httpError(400, 'ids 非法');
+  const wanted = new Set(picked);
+  let next = 0;
+  store.challenges.forEach((c, i) => { if (wanted.has(c)) store.challenges[i] = picked[next++]; });
+  saveChallenges();
+  sseSend({ type: 'refresh' });
+  json(res, 200, { ok: true });
 });
 
 route('POST', /^\/api\/challenges\/(c_[0-9a-f]+)\/verdict$/, async (req, res, m) => {
@@ -2685,6 +2733,7 @@ route('PUT', /^\/api\/challenges\/(c_[0-9a-f]+)$/, async (req, res, m) => {
   if (body.model !== undefined) c.model = body.model || null;
   applyExecutorSelection(c, selection);
   if (body.variantId !== undefined && !moving) c.variantId = body.variantId || null;
+  if (body.alert === null) c.alert = null;
   indexer.updateTask(c);
   mirrorMeta(c); saveChallenges();
   sseSend({ type: 'refresh' });

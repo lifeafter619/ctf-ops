@@ -26,6 +26,8 @@ async (page) => {
   await page.unrouteAll({ behavior: 'wait' });
   let releaseModels;
   let failInitialState = true;
+  const reorderRequests = [];
+  let reorderGate = null;
   const modelGate = new Promise(resolve => releaseModels = resolve);
   await page.route('**/api/**', async route => {
     const request = route.request();
@@ -34,7 +36,13 @@ async (page) => {
       return route.fulfill({ contentType: 'application/octet-stream', headers: { 'Content-Disposition': 'attachment; filename="fixture.log"' }, body: 'file content' });
     }
     let result = { ok: true };
-    if (url.pathname === '/api/state') {
+    if (url.pathname === '/api/challenges/reorder') {
+      const ids = request.postDataJSON().ids; reorderRequests.push(ids);
+      await reorderGate;
+      const picked = ids.map(id => state.challenges.find(c => c.id === id)); let next = 0;
+      state.challenges = state.challenges.map(c => ids.includes(c.id) ? picked[next++] : c);
+    }
+    else if (url.pathname === '/api/state') {
       if (failInitialState) { failInitialState = false; return route.abort('failed'); }
       result = state;
     }
@@ -75,17 +83,19 @@ async (page) => {
       await new Promise(resolve => setTimeout(resolve, 50));
       return c.model;
     });
-    check(preserved?.providerId === 'saved-provider' && preserved?.modelId === 'saved-model', 'slow model discovery must preserve an existing override when changing reasoning');
-    await page.evaluate(() => {
-      const card = els.get(ST.challenges[0].id); card.querySelector('[aria-label="展开或收起题目详情"]').click();
-      card.querySelector('.adv').open = true; card.querySelector('[name=mp]').focus();
-    });
+    check(preserved?.providerId === 'saved-provider' && preserved?.modelId === 'saved-model' && preserved?.reasoningLevel === 'low', 'slow model discovery must preserve an existing override when changing reasoning');
+    await page.evaluate(() => els.get(ST.challenges[0].id).querySelector('[name=cmodel]').focus());
   }
   releaseModels();
   if (paintedBeforeModels) {
     await page.waitForFunction(() => MODELS.length > 0);
-    check(await page.locator('.card[data-cid="c_000000"] [name=mp]').inputValue() === 'saved-provider', 'loading model options must preserve a focused provider selection');
-    await page.evaluate(() => { document.activeElement.blur(); const card = els.get(ST.challenges[0].id); card.querySelector('.adv').open = false; card.querySelector('[aria-label="展开或收起题目详情"]').click(); });
+    check(JSON.parse(await page.locator('.card[data-cid="c_000000"] [name=cmodel]').inputValue() || 'null')?.modelId === 'saved-model', 'loading model options must preserve a focused card model selection');
+    const modelDom = await page.evaluate(() => {
+      document.activeElement.blur(); syncCards();
+      const selects = [...document.querySelectorAll('.card [name=cmodel]')];
+      return { idle: selects.every(select => select.options.length === 1), first: selects[0].value };
+    });
+    check(modelDom.idle && JSON.parse(modelDom.first).modelId === 'saved-model', 'idle card model selects must hold only the current option to keep the DOM small');
   }
   await page.waitForSelector('.card');
   const identity = await page.evaluate(async () => { const c = ST.challenges[0]; await fetchState(); return ST.challenges[0] === c; });
@@ -818,6 +828,35 @@ async (page) => {
   });
   check(acceptedBootToken === 'fixture-token', 'a successful boot token must be persisted to localStorage');
   await page.unroute('**/api/state');
+  // 折叠成标题卡片(本浏览器记住);手柄方向键与拖放只在板块内排序,并把板块新顺序回传
+  await page.setViewportSize({ width: 1440, height: 900 }); await page.evaluate(() => setWorkspace('work'));
+  state.challenges.push({ ...state.challenges[1], id: 'c_00000a', title: 'MISC second', logTail: '', attachments: [], status: 'draft', timeline: [] });
+  await page.evaluate(() => fetchState(true));
+  const miscOrder = () => page.evaluate(() => [...document.querySelectorAll('.col[data-bid="misc"] .card')].map(x => x.dataset.cid).join());
+  await page.locator('.card[data-cid="c_000001"] [name=fold]').click();
+  await page.evaluate(() => fetchState(true));
+  check(await page.evaluate(() => { const card = els.get('c_000001');
+    return card.classList.contains('folded') && !card.querySelector('.card-b').checkVisibility() && JSON.parse(localStorage.getItem('ops-folded')).includes('c_000001'); }),
+    'fold must collapse a card to its title row and survive a refresh');
+  await page.locator('.card[data-cid="c_00000a"] .grip').focus(); await page.keyboard.press('ArrowUp');
+  await page.waitForFunction(() => document.querySelector('.col[data-bid="misc"] .card').dataset.cid === 'c_00000a');
+  check(reorderRequests.at(-1)?.join() === 'c_00000a,c_000001' && await page.evaluate(() => document.activeElement === els.get('c_00000a').querySelector('.grip')),
+    'arrow keys on the grip must move the card within its board and keep focus');
+  await page.locator('.card[data-cid="c_000001"] .grip').dragTo(page.locator('.card[data-cid="c_00000a"]'), { targetPosition: { x: 4, y: 4 } });
+  await page.waitForTimeout(50);
+  check(await miscOrder() === 'c_000001,c_00000a' && reorderRequests.at(-1)?.join() === 'c_000001,c_00000a', 'dragging the grip onto another card must reorder: ' + await miscOrder());
+  await page.locator('.card[data-cid="c_000001"] .grip').dragTo(page.locator('.card[data-cid="c_000002"]'));
+  check(reorderRequests.length === 2, 'dropping a card on another board must not reorder');
+  let releaseReorder; reorderGate = new Promise(resolve => releaseReorder = resolve);
+  await page.locator('.card[data-cid="c_00000a"] .grip').focus(); await page.keyboard.press('ArrowUp');
+  await page.waitForFunction(() => document.querySelector('.col[data-bid="misc"] .card').dataset.cid === 'c_00000a');
+  await page.evaluate(() => fetchState(true));
+  check(await miscOrder() === 'c_00000a,c_000001', 'a state snapshot taken before the reorder lands must not snap the card back');
+  releaseReorder(); reorderGate = null;
+  await page.waitForFunction(() => !reorderPending); await page.evaluate(() => fetchState(true));
+  check(await miscOrder() === 'c_00000a,c_000001', 'the saved order must hold after the reorder lands');
+  await page.locator('.card[data-cid="c_000001"] [name=fold]').click();
+  state.challenges = state.challenges.filter(c => c.id !== 'c_00000a'); await page.evaluate(() => fetchState(true));
   // 删除题目的第二个确认决定是否携带 purgeDir=1，且必须指向正确的题目
   const deleteUrls = [];
   await page.route('**/api/challenges/**', async route => {

@@ -54,7 +54,7 @@ function harness(t, options = {}) {
     setTimeout: (fn, ms) => { const timer = setTimeout(fn, ms); timers.add(timer); return timer; },
     clearTimeout, setInterval: (fn, ms) => { intervals.set(ms, fn); return 0; }, clearInterval,
   });
-  const app = vm.runInContext(source.slice(0, boundary) + '\n({store, zc, ZcClient, RingBuf, sessions, queue, indexer, server, INDEX_REQUIRED_COLS, T_GLOBAL, SEARCH_POLICY, DEFAULT_TEMPLATES, renderPrompt, precheckModel, makeFlagWindow, newChallenge, mirrorMeta, dispatchChallenge, stopChallenge, feedChallenge, turnStarted, turnCompleted, appendDelta, flushAllLogs, reconcile, correctStaleRunning, sseClients, sseSend, autoWriteup, nativeWorkspace, pauseNativeSessions, killOrphanAppServer, sidIndex, challengeBySession, RemoteCliExecutor, remoteExecutors, executorIdOf, startupRemoteExecutors})', context);
+  const app = vm.runInContext(source.slice(0, boundary) + '\n({store, zc, ZcClient, RingBuf, sessions, queue, indexer, server, INDEX_REQUIRED_COLS, T_GLOBAL, SEARCH_POLICY, DEFAULT_TEMPLATES, renderPrompt, precheckModel, makeFlagWindow, newChallenge, mirrorMeta, dispatchChallenge, stopChallenge, feedChallenge, turnStarted, turnCompleted, appendDelta, flushAllLogs, setStatus, reconcile, correctStaleRunning, sseClients, sseSend, autoWriteup, nativeWorkspace, pauseNativeSessions, killOrphanAppServer, sidIndex, challengeBySession, RemoteCliExecutor, remoteExecutors, executorIdOf, startupRemoteExecutors})', context);
   app.store.load();
   app.indexer.ok = false;
   app.zc.down = false;
@@ -2998,6 +2998,91 @@ for (const state of ['running', 'tool-active', 'permission-pending', 'unavailabl
   await checking;
   assert.equal(c.status, state === 'solved-active' ? 'solved' : 'running', 'silence or a stale response is not a turn-completion event');
   assert.equal(s.turnOpen, true);
+});
+
+test('unexpected stops raise a persistent alert that resuming, solving or dismissing clears', async t => {
+  const app = harness(t), c = app.add('alert-lifecycle');
+  const messages = [];
+  app.sseClients.add({ write(data) { messages.push(JSON.parse(data.slice(6))); }, socket: { writableLength: 0 } });
+  await app.dispatchChallenge(c, true);
+  app.zc.notifyHandler({ method: 'session/event', params: { sessionId: c.sessionId, type: 'turn.failed', payload: { error: { message: 'fixture rate limit' } } } });
+  assert.equal(c.status, 'failed');
+  assert.deepEqual([c.alert.event, c.alert.note], ['turn-failed', 'fixture rate limit']);
+  assert.equal(messages.filter(m => m.type === 'status').at(-1).alert.event, 'turn-failed', 'the status event carries the alert');
+  await app.feedChallenge(c, 'continue');
+  assert.equal(c.alert, null, 'a new turn clears the alert');
+  app.turnStarted(c); app.turnCompleted(c);
+  assert.equal(c.status, 'idle'); assert.equal(c.alert.event, 'turn-completed', 'an idle stop without a flag is surfaced');
+  assert.equal((await api(app, 'PUT', '/api/challenges/' + c.id, { alert: null })).status, 200);
+  assert.equal(c.alert, null, 'the operator can dismiss an alert');
+  await app.feedChallenge(c, 'again');
+  await app.stopChallenge(c);
+  assert.equal(c.status, 'failed'); assert.equal(c.alert, null, 'an operator interrupt is not an alert');
+  app.setStatus(c, 'running', 'dispatch-failed', 'external turn kept');
+  assert.equal(c.alert, null, 'a failure that leaves the turn running is not a stop');
+  app.store._save('challenges.json', app.store.challenges); app.store.load();
+  assert.equal(app.store.challenges[0].alert, null);
+});
+
+test('reorder moves only the listed challenges within the slots they already hold', async t => {
+  const app = harness(t), [a, b, c, d] = ['ra', 'rb', 'rc', 'rd'].map(app.add);
+  assert.equal((await api(app, 'POST', '/api/challenges/reorder', { ids: [d.id, a.id, c.id] })).status, 200);
+  assert.deepEqual(app.store.challenges.map(x => x.title).join(), 'rd,rb,ra,rc', 'rb keeps its slot');
+  for (const ids of [[a.id, a.id], ['c_ffffff'], [], 'x']) assert.equal((await api(app, 'POST', '/api/challenges/reorder', { ids })).status, 400);
+  assert.deepEqual(app.store.challenges.map(x => x.title).join(), 'rd,rb,ra,rc', 'bad input changes nothing');
+});
+
+for (const kind of ['permission', 'silent']) test('the stale check flags a ' + kind + ' stall and the next event clears it', async t => {
+  const app = harness(t), c = app.add('stall-' + kind);
+  app.store._reconciledAt = Date.now();
+  await app.dispatchChallenge(c, true);
+  const messages = [];
+  app.sseClients.add({ write(data) { messages.push(JSON.parse(data.slice(6))); }, socket: { writableLength: 0 } });
+  const s = app.sessions.get(c.sessionId);
+  s.seenEventAt = Date.now() - (kind === 'silent' ? 6 * 60000 : 200000);
+  app.zc.req = async () => ({ result: { session: { status: 'running' }, runtime: { activeTurnId: 'busy' },
+    projection: kind === 'permission' ? { pendingPermissions: [{ id: 'p' }] } : {} } });
+  await app.correctStaleRunning();
+  assert.equal(c.status, 'running');
+  assert.equal(s.stall?.kind, kind);
+  assert.equal(messages.find(m => m.type === 'stall')?.data.kind, kind);
+  assert.equal((await api(app, 'GET', '/api/state')).body.challenges[0].stall.kind, kind);
+  app.zc.notifyHandler({ method: 'session/event', params: { sessionId: c.sessionId, type: 'tool.started', payload: {} } });
+  assert.equal(s.stall, null);
+  assert.equal(messages.at(-1).type, 'stall'); assert.equal(messages.at(-1).data, null);
+  assert.equal((await api(app, 'GET', '/api/state')).body.challenges[0].stall, null, 'state clears a stall a browser missed the SSE for');
+});
+
+test('a shorter silence while the CLI reports work is not a stall', async t => {
+  const app = harness(t), c = app.add('stall-short');
+  app.store._reconciledAt = Date.now();
+  await app.dispatchChallenge(c, true);
+  const s = app.sessions.get(c.sessionId);
+  s.seenEventAt = Date.now() - 200000;
+  app.zc.req = async () => ({ result: { session: { status: 'running' }, runtime: { activeTurnId: 'busy' }, projection: {} } });
+  await app.correctStaleRunning();
+  assert.ok(!s.stall);
+});
+
+test('state omits log tails only for terminals the browser already holds in sync', async t => {
+  const app = harness(t), c = app.add('have-tails');
+  await app.dispatchChallenge(c, true);
+  app.appendDelta(c, 'synced output\n');
+  const full = (await api(app, 'GET', '/api/state')).body.challenges[0];
+  assert.ok(full.logTail.includes('synced output'));
+  const stateWith = have => new Promise((resolve, reject) => {
+    const request = http.get({ host: '127.0.0.1', port: app.server.address().port, path: '/api/state',
+      headers: { Authorization: 'Bearer ' + app.store.config.token, 'X-Have': have } }, res => {
+      let body = ''; res.on('data', d => body += d); res.on('end', () => resolve(JSON.parse(body).challenges[0]));
+    });
+    request.on('error', reject);
+  });
+  assert.equal((await stateWith(`${c.id}~${full.streamId}~${full.logOffset}`)).logTail, '', 'a synced terminal gets no tail');
+  assert.ok((await stateWith(`${c.id}~${full.streamId}~${full.logOffset - 3}`)).logTail.includes('synced output'), 'a terminal behind the stream gets the tail');
+  assert.ok((await stateWith(`${c.id}~other-stream~${full.logOffset}`)).logTail.includes('synced output'), 'a different stream gets the tail');
+  assert.ok((await stateWith('garbage~~~,,~')).logTail.includes('synced output'), 'malformed entries are ignored');
+  app.flushAllLogs(); app.sessions.delete(c.sessionId);
+  assert.ok((await stateWith(`${c.id}~~${full.logOffset}`)).logTail.includes('synced output'), 'without a session the disk tail is always sent');
 });
 
 test('restarted state cannot trigger stale correction before reconcile finishes', t => {
