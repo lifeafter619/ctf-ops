@@ -37,9 +37,9 @@ powershell -NoProfile -File start-console.ps1  # 或双击「启动控制台.cmd
 - **板块** = 题型（Web/Misc/Pwn/Crypto/Reverse/Forensics，可增删改、隐藏、排序 + 自定义表单字段）。
 - **录入台 + 题目列表并排**：宽屏（≥1000px）左侧常驻单一录入台、右侧按方向分组显示已建题目，无需切换；窄屏用两个标签切换且保留草稿、附件和终端。
 - **为复制粘贴优化的录入**：字段顺序 = 复制顺序（题名 → 描述 → 提示 → 靶机/自定义字段 → 附件）；空栏粘贴后自动跳下一栏，`Enter` 下一栏（空栏跳过），`Ctrl+Enter` 创建并开跑，`Ctrl+S` 仅保存，`Alt+数字` 切换题型。焦点不在输入框时粘贴会填入第一个空栏；附件拖到页面任意空白处、或粘贴截图即加入。保存与上传完成即清空放行下一题，派发在后台进行；失败保留草稿，重试复用已建题目。项目、解题方式和模型保留给下一题。
-- **派发**：一键建 zcode 会话，模型连通性预检；并发闸（默认 4）FIFO 排队；板块列头「▶▶」批量派发草稿；**单题单会话**，桌面端同权可见可接手。
+- **派发**：一键建 zcode 会话，由原生模型配置和发送校验可用性，不额外生成预检回复；并发闸（默认 4）FIFO 排队；板块列头「▶▶」批量派发草稿；**单题单会话**，桌面端同权可见可接手。
 - **逐题选项目**：录入台和批量导入均可选择 `local-ctf` / `remote-ctf`；卡片始终显示归属与题目录。远端 zcode 会话归属真实远程项目，支持同会话续喂；新题放在所选项目的 `tasks/` 下。
-- **实时指挥**：SSE 推流进卡片终端，随时续喂一句话（idle/solved 同会话继续，不受闸限制）；「动态」面板看事件时间线；断线自动重连并按偏移补回输出。
+- **实时指挥**：SSE 推流进卡片终端，随时续喂一句话（idle/solved 同会话继续，受执行器并发上限约束）；已热会话的续喂与桌面输入框一样只有一次原生调用，回车即清空输入框并保持焦点，失败放回原文；「动态」面板看事件时间线；断线自动重连并按偏移补回输出。
 - **候选结果与人工判定**：支持多个 flag 格式及候选置信度排序；`FLAG:` / `CANDIDATE:` 都进入待确认（浏览器标签标题显示待确认数），候选与已确认 flag 均可一键复制（局域网 http 下自动回退），人工点正确才标 solved，点错误在原会话继续。
 - **自动收尾与计时**：正确判定后按设置向同一会话发送 WP 指令；只累计实际解题时间。送达不确定时可核对原会话记录或明确重试。
 - **靶机受限工作流**：「仅本地分析」变体先离线解题，靶机上线后续喂地址，同会话接着打。
@@ -80,6 +80,9 @@ probe/            已验证探针（事件捕获/SQLite 写库/API 冒烟/E2E/�
 | [docs/audit-2026-11-08-zcode-focus.md](docs/audit-2026-11-08-zcode-focus.md) | 后续完整审计：停止/旧队列兼容、续喂配置、目录隔离、表单草稿，以及暂停自建 Claude/Codex |
 | [docs/audit-2026-11-08-operator-workflow.md](docs/audit-2026-11-08-operator-workflow.md) | 双工作区、并行搜索、人工判定、原生会话实测与验证限制 |
 | [docs/audit-2026-11-09-frontend.md](docs/audit-2026-11-09-frontend.md) | 本轮：复制粘贴录入流前端改造、性能对比、服务端审计修复与验证 |
+| [docs/audit-2026-11-09-performance.md](docs/audit-2026-11-09-performance.md) | 发送等待与卡顿专项：原生桥接、并发压测、提醒竞态、验证范围 |
+| [docs/audit-2026-11-09-high-load.md](docs/audit-2026-11-09-high-load.md) | 高负载专项：队列、续喂并发限制、状态流、过载及日志恢复 |
+| [docs/audit-2026-11-10.md](docs/audit-2026-11-10.md) | 发送链路对齐原生（续喂一次往返）、提交前复审修复与安全加固 |
 
 ## 回归验证（probe）
 
@@ -91,18 +94,24 @@ node --test probe/regression-test.cjs probe/brain-check.cjs probe/desktop-client
 python -B probe/zcode-bridge-check.py
 node probe/ui-check-run.cjs
 node --expose-gc probe/memory-check.cjs
+node probe/performance-check.cjs
+node probe/ui-performance-check.cjs
+node probe/load-check.cjs
 ```
 
 - `regression-test.cjs`：REST、调度并发、RPC 断开、状态与日志重试、流式候选/确认协议、模板升级、附件身份与路径边界、自定义字段合并、SQLite 写入范围。
 - `brain-check.cjs`：模块引用、验旗工具契约、native 环境巡检。
 - `memory-check.cjs`：隔离进程 + 显式 GC，检查环形缓冲、flag 窗口、日志截断/重试及 RPC 剩余行的保留内存。
+- `performance-check.cjs`：真实控制台/桥接代码配合合成原生服务，对比 `da99a78` 与工作区的 1/4/16 并发续喂；不调用真实模型。
+- `ui-performance-check.cjs`：隔离浏览器对比 80/500/1,000 卡片的状态事件、文本增量和状态刷新；不读取题目现场。
+- `load-check.cjs`：5,000 卡片调度、512 静默会话、64 路共 64,000 次日志增量、磁盘故障恢复及 16 个并发 HTTP 读者。可传入旧版本源码目录或 Git 版本比较；数据和边界见[高负载审计](docs/audit-2026-11-09-high-load.md)。
 - 浏览器回归：`node probe/ui-check-run.cjs`（零依赖驱动自起服务，跑 `ui-check.js` 与 `ui-audit-check.cjs`，覆盖 320–1920px 布局/主题/竞态/令牌/终端内存上限，截图写 `output/playwright/`）。
 
 需要真实桌面或 app-server 的协议诊断（不属于自动回归）：
 
 | 脚本 | 用途 |
 |---|---|
-| `native-session-check.cjs` | 独立目录中调用一次真实 Start Plan 回合，核验工具结果、输入回执和新连接恢复；运行时须停止控制台以免竞争桌面订阅 |
+| `native-session-check.cjs` | 独立目录中调用一次真实 Start Plan 回合，核验工具结果、输入回执、新连接恢复及准备/确认/首字耗时；使用独立订阅，可与控制台并存 |
 | `capture-sub2.cjs` | 带 deliveryKind 的事件订阅与文本增量捕获 |
 | `brain-load-test.cjs` | 验证会话自动加载根规则，调用一次真实模型回合 |
 | `model-probe.cjs` | 捕获运行时模型及推理等级清单 |
@@ -115,6 +124,6 @@ node --expose-gc probe/memory-check.cjs
 - 回合边界三信号（任一即可，需去重）：`turn.completed` / `operation-event kind=turn-completed` / `state.updated reason=prompt_completed`。
 - `FLAG:` 按完整行识别；最后一行没有换行时在回合结束时补齐检测。控制台记录 Agent 的验旗声明供人工判定，不独立核验。
 - 文本 SSE 带 `sessionId`、`streamId`、`offset`，配对用于断线恢复；偏移按 JavaScript 字符串长度计数。
-- 派发后模型真正开始输出有 ~14s 延迟（建连+排队），属正常。
+- 首次输出时间取决于模型、网络、上下文及排队，需分别测准备、发送确认和首字耗时，不能用固定延迟判断正常。
 - 反向请求自动应答：`session/requestRuntimePreferences` 回 `{nativeSearchEnhancementsEnabled:false}`，其余回 `{}`。
 - ⚠ SQLite 的 `LIKE 'sess_%'` 中 `_` 是通配符，前缀过滤必须用 `substr(task_id,1,5)='sess_'`（2026-10-29 事故教训）。

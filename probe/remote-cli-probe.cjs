@@ -87,16 +87,16 @@ const summarize = (lines, label) => {
     console.log(`\n[2] ${engine} 最小回合(工作目录 ${ex.remoteRoot}/probe)`);
     await ssh(`mkdir -p -- ${dir}`);
     const argv = engine === 'claude'
-      ? `cd ${dir} && exec python3 -u -c ${quote(runner)} claude --print - --output-format stream-json --verbose --permission-mode bypassPermissions`
-      : `cd ${dir} && exec python3 -u -c ${quote(runner)} codex exec --json --skip-git-repo-check --sandbox workspace-write -`;
+      ? `cd ${dir} && exec python3 -I -u -c ${quote(runner)} claude --print - --output-format stream-json --verbose --permission-mode bypassPermissions`
+      : `cd ${dir} && exec python3 -I -u -c ${quote(runner)} codex exec --json --skip-git-repo-check --sandbox workspace-write -`;
     const out = await ssh(argv, '只回复两个字:就绪');
     const sid = summarize(out.split('\n').filter(l => l.trim()), `${engine} 首回合`);
 
     if (sid) {
       console.log(`\n[3] ${engine} resume 续一轮(session ${sid})`);
       const argv2 = engine === 'claude'
-        ? `cd ${dir} && exec python3 -u -c ${quote(runner)} claude --print - --output-format stream-json --verbose --permission-mode bypassPermissions --resume ${quote(sid)}`
-        : `cd ${dir} && exec python3 -u -c ${quote(runner)} codex exec --json --skip-git-repo-check --sandbox workspace-write resume ${quote(sid)} -`;
+        ? `cd ${dir} && exec python3 -I -u -c ${quote(runner)} claude --print - --output-format stream-json --verbose --permission-mode bypassPermissions --resume ${quote(sid)}`
+        : `cd ${dir} && exec python3 -I -u -c ${quote(runner)} codex exec --json --skip-git-repo-check --sandbox workspace-write resume ${quote(sid)} -`;
       const out2 = await ssh(argv2, '只回复:续喂成功');
       summarize(out2.split('\n').filter(l => l.trim()), `${engine} resume 回合`);
     } else throw new Error('未捕获到 session_id，无法验证 resume');

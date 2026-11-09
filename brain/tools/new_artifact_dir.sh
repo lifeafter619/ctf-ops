@@ -65,7 +65,7 @@ if command -v cygpath >/dev/null 2>&1; then
   STATE_DIR="$(cygpath -am "$STATE_DIR")"
   SCRIPT_PATH="$(cygpath -am "$SCRIPT_PATH")"
 fi
-artifacts="$(python -X utf8 - "$STATE_DIR" "$SCRIPT_PATH" <<'PY'
+artifacts="$(python -I -X utf8 - "$STATE_DIR" "$SCRIPT_PATH" <<'PY'
 from pathlib import Path
 import os
 import sys

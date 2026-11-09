@@ -14,6 +14,7 @@ const { spawn } = require('child_process');
 const { DatabaseSync } = require('node:sqlite');
 const { pipeline } = require('node:stream/promises');
 const { Transform } = require('node:stream');
+const { setImmediate: yieldToIO } = require('node:timers/promises');
 
 const ROOT = __dirname;
 const DATA_DIR = path.join(ROOT, 'data');
@@ -301,20 +302,34 @@ function diskLogTail(c) {
 }
 
 // /api/state 每次刷新都会为未跟踪卡片(终态/重启后)读 32KB 日志尾,
-// mtime+size 未变时直接复用上次结果,活跃期多卡场景省掉大部分同步 I/O
-const logTailCache = new Map(); // challengeId → {mtimeMs, size, tail}
+// 路径、文件身份与元数据未变时复用尾部,不重复读取和传输已同步日志
+const logTailCache = new Map(); // challengeId → {revision, tail, streamId, logOffset?}
 function diskLogTailCached(c) {
   try {
-    const st = fs.statSync(sessionLogPath(c));
+    const file = sessionLogPath(c), st = fs.statSync(file);
+    const revision = JSON.stringify([file, st.dev, st.ino, st.ctimeMs, st.mtimeMs, st.size]);
     const hit = logTailCache.get(c.id);
-    if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) return hit.tail;
+    if (hit?.revision === revision) return hit;
     const tail = diskLogTail(c);
-    logTailCache.set(c.id, { mtimeMs: st.mtimeMs, size: st.size, tail });
-    return tail;
+    const entry = { revision, tail, streamId: 'disk-' + rid(16) };
+    logTailCache.set(c.id, entry);
+    return entry;
   } catch (e) {
-    if (e.code === 'ENOENT') { logTailCache.delete(c.id); return ''; }
+    if (e.code === 'ENOENT') { logTailCache.delete(c.id); return { tail: '', streamId: 'disk-missing' }; }
     throw e;
   }
+}
+
+function releaseSession(sid, c) {
+  const s = sessions.get(sid);
+  if (s && c?.sessionId === sid) {
+    try {
+      const disk = diskLogTailCached(c);
+      // Releasing memory must not reset the browser's existing scrollback.
+      if (disk.tail === s.rb.tail(8000).replace(/^[\uDC00-\uDFFF]/, '')) { disk.streamId = s.streamId; disk.logOffset = s.rb.total; }
+    } catch { logTailCache.delete(c.id); }
+  }
+  sessions.delete(sid);
 }
 
 function mirrorMeta(c) {
@@ -503,8 +518,9 @@ class ZcClient {
       catch (e) { clearTimeout(timer); this.pending.delete(id); reject({ code: 'WRITE', message: e.message }); }
     });
   }
-  async subscribe(sessionId) {
-    const r = await this.req('session/subscribe', { sessionId, deliveryKind: 'desktop-continuous' }, 15000);
+  async subscribe(sessionId, refresh = false) {
+    // refresh: a resumed runtime lost its event delivery, so the desktop listener must be recreated.
+    const r = await this.req('session/subscribe', { sessionId, deliveryKind: 'desktop-continuous', ...(refresh && this.desktop ? { refresh: true } : {}) }, 15000);
     if (r.error) throw Object.assign(new Error(r.error.message || '会话订阅失败'), { code: r.error.code });
     return r;
   }
@@ -754,11 +770,12 @@ class RemoteCliExecutor {
         ...(resumeSid ? ['--resume', resumeSid] : [])],
       codex: ['exec', '--json', '--skip-git-repo-check', '--sandbox', 'workspace-write', ...(resumeSid ? ['resume', resumeSid] : []), '-'],
     };
-    const command = engine === 'zcode' ? ['python3', '-u', '-c', fs.readFileSync(path.join(__dirname, 'remote', 'zcode.py'), 'utf8'),
+    const command = engine === 'zcode' ? ['python3', '-I', '-u', '-c', fs.readFileSync(path.join(__dirname, 'remote', 'zcode.py'), 'utf8'),
       JSON.stringify({ root: this.cfg.remoteRoot, title: c.title, category: c.boardId, model: c.model || store.config.defaultModel, mode: c.mode || 'yolo', resume: resumeSid || null, solved: !!c.flag })]
       : [engine, ...argsByEngine[engine]];
     const runner = fs.readFileSync(path.join(__dirname, 'remote', 'run.py'), 'utf8');
-    const remoteCmd = `cd ${dir} && exec python3 -u -c ${shellQuote(runner)} ${command[0]} ${command.slice(1).map(shellQuote).join(' ')}`;
+    // -I: the task directory holds untrusted files that must not shadow the standard library.
+    const remoteCmd = `cd ${dir} && exec python3 -I -u -c ${shellQuote(runner)} ${command[0]} ${command.slice(1).map(shellQuote).join(' ')}`;
     const proc = this.spawn('ssh', this.sshArgs(remoteCmd));
     await new Promise((resolve, reject) => {
       const fail = e => { try { proc.kill(); } catch {} reject(e); };
@@ -1119,6 +1136,7 @@ function recordCandidate(c, hit) {
   c.candidates.sort((a, b) => (b.confidence ?? -1) - (a.confidence ?? -1) || a.observedAt - b.observedAt);
   if (!c.flag) setStatus(c, 'review');
   else saveChallenges();
+  if (!prior) sseSend({ type: 'candidate', challengeId: c.id, sessionId: c.sessionId });
   sseSend({ type: 'refresh' });
 }
 
@@ -1165,7 +1183,12 @@ function trackSession(sessionId, challenge) {
     s = { challengeId: challenge.id, rb: new RingBuf(store.config.ringBufferKB * 1024),
       flagwin: makeFlagWindow(store.config.flagRegex, store.config.flagFormats), turnOpen: false, seenEventAt: now(), streamId: rid(12),
       remoteSid: challenge.remoteSession?.id || null, executorId: executorIdOf(challenge) };
-    try { s.rb.push(diskLogTail(challenge)); }
+    try {
+      const disk = diskLogTailCached(challenge);
+      s.rb.push(disk.tail);
+      // Continue the stream the browser already holds (released tracker or disk snapshot) instead of resetting its scrollback.
+      if (disk.tail) { s.streamId = disk.streamId; s.rb.total = disk.logOffset ?? disk.tail.length; logTailCache.delete(challenge.id); }
+    }
     catch (e) { s.logError = '日志读取失败: ' + e.message; console.error('[log]', challenge.id, s.logError); }
     sessions.set(sessionId, s);
   }
@@ -1189,6 +1212,9 @@ function autoWriteup(c) {
     || ((executorIdOf(c) === 'local' || c.remoteSession?.native) && zc.down) || turnActive(c) || dispatches.has(c.id) || uploads.has(c.id)) return;
   if (action.kind === 'writeup' && !store.config.autoWriteup) return;
   if (action.kind === 'writeup' && c.flag !== action.value) return;
+  // A full pool leaves the action pending; pump() retries it as soon as a slot frees.
+  if (poolFull(c)) { slotWaiters.add(c.id); return; }
+  slotWaiters.delete(c.id);
   const current = () => challengeById(c.id) === c && c.sessionId === action.sessionId
     && c.pendingAction === action && c.verdictRevision === action.revision;
   const remote = executorIdOf(c) !== 'local';
@@ -1341,7 +1367,7 @@ function flushAllLogs(final = false) {
         challenges ||= new Map(store.challenges.map(c => [c.id, c]));
         const c0 = challenges.get(s.challengeId);
         if (c0 && sid === c0.sessionId && !turnActive(c0)
-          && (c0.status === 'solved' || c0.status === 'failed' || c0.status === 'interrupted')) sessions.delete(sid);
+          && (c0.status === 'solved' || c0.status === 'failed' || c0.status === 'interrupted')) releaseSession(sid, c0);
         else if (c0 && sid !== c0.sessionId) sessions.delete(sid);
         else s._releasable = false; // 条件暂不满足(如已续喂复活):清标记,回到零扫描路径
       }
@@ -1374,12 +1400,14 @@ function markReleasable(c) {
 
 // 不是操作者触发的停止:留一条提醒,直到继续/重新派发/解出或操作者手动关闭
 const ALERT_EVENTS = new Set(['turn-failed', 'session-dead', 'reconcile-dead', 'reconcile-restart', 'proc-dead', 'remote-exit-error', 'remote-proc-error', 'dispatch-failed']);
+let lastAlertAt = 0;
 function setStatus(c, status, event, note) {
   if (status !== 'running') pauseSolve(c);
   else { const s = sessions.get(c.sessionId); if (s) s.stall = null; } // 新回合重新计算卡住
   c.status = status;
   if (event) addTimeline(c, event, note);
-  if (status !== 'solved' && status !== 'running' && (ALERT_EVENTS.has(event) || (event === 'turn-completed' && status === 'idle'))) c.alert = { event, note: note || '', t: now() };
+  if (status !== 'solved' && status !== 'running' && (ALERT_EVENTS.has(event) || (event === 'turn-completed' && status === 'idle')))
+    c.alert = { event, note: note || '', t: lastAlertAt = Math.max(now(), lastAlertAt + 1, (c.alert?.t || 0) + 1) };
   else if (['running', 'queued', 'solved'].includes(status) || event === 'stopped') c.alert = null;
   indexer.updateTask(c);
   sseSend({ type: 'status', challengeId: c.id, sessionId: c.sessionId, data: status, active: c.status === 'running' || !!sessions.get(c.sessionId)?.turnOpen, alert: c.alert || null });
@@ -1460,10 +1488,11 @@ zc.notifyHandler = j => {
     || (j.method === 'state.updated' && p.reason === 'prompt_completed')
     || (j.method === 'computer-use/operation-event' && p.kind === 'turn-completed');
   if (ending && s?.awaitingTurnStart && s.awaitingTurnStart === s.turnGeneration) return;
-  if (s && !ending && ((j.method === 'session/event' && /tool/i.test(p.type || ''))
+  if (s && !ending && ((j.method === 'session/event' && (/tool/i.test(p.type || '') || p.type === 'activity'))
     || (j.method === 'computer-use/operation-event' && p.kind))) delete s.awaitingTurnStart;
   if (j.method === 'session/event') {
     const c = challengeBySession(p.sessionId); if (!c) return;
+    if (p.type === 'settings') { if (s) delete s.nativeSettings; return; } // Changed elsewhere: the next send re-reads.
     touchSession(p.sessionId); // 任何事件都算活跃:长工具执行期没有文本增量也不被误判停滞
     if (p.type === 'model.streaming') {
       const pl = p.payload || {};
@@ -1551,6 +1580,7 @@ function applyExecutorSelection(c, selection) {
     flushLogBuf(c, sid, true);
     if (!sessions.get(sid)?.logBuf) sessions.delete(sid);
     sidIndex.delete(sid);
+    zc.desktop?.forget?.(sid)?.catch(error => log('[zc] 订阅清理失败:', error.message));
     resetWorkflow(c);
     c.sessionId = null; c.remoteSession = null; c.status = 'draft';
     addTimeline(c, 'executor-changed', '执行器或引擎已改变，请重新派发');
@@ -1603,9 +1633,9 @@ function validateExecutors(list) {
     ids.add(id);
     if (e.type !== 'ssh') throw httpError(400, `执行器 ${id}: type 仅支持 ssh`);
     const host = String(e.host || '').trim();
-    if (!/^[A-Za-z0-9._-]{1,190}$/.test(host)) throw httpError(400, `执行器 ${id}: host 非法`);
+    if (!/^(?!-)[A-Za-z0-9._-]{1,190}$/.test(host)) throw httpError(400, `执行器 ${id}: host 非法`); // 前导 - 会被 ssh 当作选项
     const user = String(e.user || '').trim();
-    if (!/^[A-Za-z0-9._-]{1,64}$/.test(user)) throw httpError(400, `执行器 ${id}: user 非法`);
+    if (!/^(?!-)[A-Za-z0-9._-]{1,64}$/.test(user)) throw httpError(400, `执行器 ${id}: user 非法`);
     const keyPath = String(e.keyPath || '').trim();
     if (keyPath.length > 300) throw httpError(400, `执行器 ${id}: keyPath 过长`);
     const port = Number(e.port ?? 22);
@@ -1635,10 +1665,24 @@ function enqueue(c) {
   mirrorMeta(c);
   saveChallenges();
 }
+let pumping = false, desktopBusyUntil = 0;
+const slotWaiters = new Set(); // challenge ids whose approved continuation found the pool full
 function pump() {
+  if (pumping) return;
+  pumping = true;
+  try {
+  // Operator-approved continuations that found the pool full take freed slots before new dispatches.
+  for (const id of [...slotWaiters]) { slotWaiters.delete(id); const c = challengeById(id); if (c) autoWriteup(c); }
+  if (!queue.length) return;
+  const byId = new Map(), active = new Map();
+  for (const c of store.challenges) {
+    byId.set(c.id, c);
+    if (turnActive(c)) { const id = executorIdOf(c); active.set(id, (active.get(id) || 0) + 1); }
+  }
+  const desktopBusy = zc.desktop && now() < desktopBusyUntil;
   // 队列可能混多个执行器:local 引擎不在时只跳过 local 项,远程项照常出队
   for (const id of [...queue]) {
-    const c = challengeById(id);
+    const c = byId.get(id);
     if (!c || c.status !== 'queued') { const i = queue.indexOf(id); if (i >= 0) queue.splice(i, 1); continue; }
     const exId = executorIdOf(c);
     if (executionPauseReason(c)) {
@@ -1646,14 +1690,19 @@ function pump() {
       setStatus(c, queuedReturnStatus(c), 'unqueued', '自建 SSH Claude/Codex 已暂停');
       continue;
     }
+    if (desktopBusy) continue;
     if (exId === 'local' ? zc.down : (remoteExecutors.get(exId)?.down ?? true)) continue;
     if (exId !== 'local' && ['unauthenticated', 'missing'].includes(remoteExecutors.get(exId).engineStatus[remoteExecutors.get(exId).engineOf(c)])) continue;
-    if (poolFull(c)) continue; // 其他执行器的排队项不受影响,不 break
     if (starting.has(id)) continue; // Keep initialization entries in FIFO order until creation succeeds.
+    if ((active.get(exId) || 0) >= slotsOf(c)) continue;
     startSession(c).catch(e => {
-      sseSend({ type: 'error', challengeId: c.id, data: '派发失败: ' + (e.message || e.code || e) });
+      // BUSY keeps the card queued and retries shortly; reporting each refusal would only flood the page.
+      if (e?.code !== 'BUSY') sseSend({ type: 'error', challengeId: c.id, data: '派发失败: ' + (e.message || e.code || e) });
     });
+    // Initialization reserves synchronously; a synchronous failure has already released its slot.
+    if (turnActive(c)) active.set(exId, (active.get(exId) || 0) + 1);
   }
+  } finally { pumping = false; }
 }
 
 // --- 派发链路: create → subscribe → setModel → setMode → send → indexer ---
@@ -1661,6 +1710,7 @@ function pump() {
 // 同 provider/model 60s 内复用成功结论;失败不缓存,下一题仍现查
 const precheckCache = { key: '', at: 0, epoch: 0, pending: new Map() };
 async function precheckModel(c) {
+  if (zc.desktop) return { ok: true, skipped: true }; // Native send validates the selection; avoid an extra model generation before it.
   if (executorIdOf(c) !== 'local') return { ok: true }; // provider 预检是 zcode app-server 专属;远程引擎用 ssh 探活
   const m = c.model || store.config.defaultModel;
   const workspace = c.workspace || store.config.workspace;
@@ -1725,27 +1775,36 @@ function renderPrompt(c, rctx) {
   return out;
 }
 
-async function configureSession(sessionId, model, mode, current) {
-  const selection = { providerId: model.providerId, modelId: model.modelId };
+const modelKey = model => JSON.stringify([model.providerId, model.modelId, model.reasoningLevel || 'high']);
+// Returns the settings the runtime accepted; warm native continuations reuse them instead of reading before each send.
+async function configureSession(sessionId, model, mode, current, settings) {
+  const plain = { providerId: model.providerId, modelId: model.modelId };
+  let selection = { ...plain, options: { reasoningLevel: model.reasoningLevel || 'high' } };
+  const actual = settings?.model?.current;
+  const sameModel = actual?.providerId === model.providerId && actual?.modelId === model.modelId
+    && actual?.options?.reasoningLevel === selection.options.reasoningLevel;
   // Setters must settle before releasing the slot, including after a failure or stop.
   const results = await Promise.allSettled([
     (async () => {
-      let r = await zc.req('session/setModel', { sessionId, model: { ...selection, options: { reasoningLevel: model.reasoningLevel || 'high' } } });
-      if (r.error && current()) r = await zc.req('session/setModel', { sessionId, model: selection });
+      if (sameModel) return;
+      let r = await zc.req('session/setModel', { sessionId, model: selection });
+      if (r.error && current()) { selection = plain; r = await zc.req('session/setModel', { sessionId, model: selection }); }
       if (r.error) throw Object.assign(new Error(r.error.message || String(r.error.code)), { code: r.error.code, rpcMethod: 'session/setModel' });
     })(),
-    zc.req('session/setMode', { sessionId, mode: mode || 'yolo' }).then(r => {
+    settings?.mode?.current === (mode || 'yolo') ? Promise.resolve() : zc.req('session/setMode', { sessionId, mode: mode || 'yolo' }).then(r => {
       if (r.error) throw Object.assign(new Error(r.error.message || String(r.error.code)), { code: r.error.code, rpcMethod: 'session/setMode' });
     }),
   ]);
   const failed = results.find(r => r.status === 'rejected');
   if (failed) throw Object.assign(new Error(failed.reason?.message || String(failed.reason)),
-    { code: failed.reason?.code, rpcMethod: failed.reason?.rpcMethod || 'session/configure' });
+    { code: failed.reason?.code, status: failed.reason?.status, rpcMethod: failed.reason?.rpcMethod || 'session/configure' });
+  return { desktop: zc.desktop, key: modelKey(model), selection, mode: mode || 'yolo' };
 }
 
 async function startSession(c) {
   const ex = resolveExecutor(c);
   if (ex !== zc && !zc.desktop) return startRemoteSession(c, ex);
+  const native = !!zc.desktop;
   const previous = { sessionId: c.sessionId, sessionDir: c.sessionDir, status: c.status, flag: c.flag, dispatchedAt: c.dispatchedAt, wpFed: c.wpFed,
     pendingAction: c.pendingAction, verdictRevision: c.verdictRevision, solveMs: c.solveMs, solveStartedAt: c.solveStartedAt, remoteSession: c.remoteSession };
   const unchanged = captureTurnGuard(c);
@@ -1757,16 +1816,18 @@ async function startSession(c) {
     checkedTaskDir(c, true);
     if (ex !== zc) { if (artifactPulls.has(c.id)) await artifactPulls.get(c.id); await ex.prepareWorkspace(c); }
     const workspace = nativeWorkspace(c); delete workspace.nativeSessionId;
-    const r = await zc.req('session/create', { workspace }, 30000);
+    const m = c.model || store.config.defaultModel;
+    // Like the desktop's own creation, carry the initial model and mode so the snapshot usually needs no setter round trips.
+    const initial = native ? { model: { providerId: m.providerId, modelId: m.modelId }, thoughtLevel: m.reasoningLevel || 'high', mode: c.mode || 'yolo' } : {};
+    const r = await zc.req('session/create', { workspace, ...initial }, 30000);
     if (r.error) throw new Error('session/create: ' + (r.error.message || r.error.code));
     sid = r.result && r.result.session && r.result.session.sessionId;
     const traceId = (r.result && r.result.session && r.result.session.traceId) || '';
     if (!sid) throw new Error('session/create 未返回 sessionId');
     if (!unchanged()) throw httpError(409, '原会话已出现新回合，取消重新派发');
-    const m = c.model || store.config.defaultModel;
-    await Promise.all([
+    const [, applied] = await Promise.all([
       zc.subscribe(sid),
-      configureSession(sid, m, c.mode, unchanged),
+      configureSession(sid, m, c.mode, unchanged, native ? r.result?.settings : undefined),
     ]);
 
     if (!unchanged()) throw httpError(409, '原会话已出现新回合，取消重新派发');
@@ -1775,6 +1836,7 @@ async function startSession(c) {
     c.sessionId = sid; c.sessionDir = c.dir;
     if (ex !== zc) c.remoteSession = { id: sid, executor: ex.id, engine: 'zcode', dir: c.dir, root: ex.cfg.remoteRoot, native: true };
     const s = trackSession(sid, c);
+    if (native) s.nativeSettings = applied;
     s.turnGeneration = (s.turnGeneration || 0) + 1;
     s.turnOpen = true;
     const qi = queue.indexOf(c.id); if (qi >= 0) queue.splice(qi, 1);
@@ -1796,7 +1858,7 @@ async function startSession(c) {
 
     const old = previous.sessionId;
     // 旧会话重派后不会再发事件,热路径索引必须即时清,否则每个会话泄漏一条
-    if (old && old !== sid) sidIndex.delete(old);
+    if (old && old !== sid) { sidIndex.delete(old); zc.desktop?.forget?.(old)?.catch(e => log('[zc] 旧订阅清理失败:', e.message)); }
     c.dispatchedAt = now();
     if (old) { flushLogBuf(c, old, true); if (!sessions.get(old)?.logBuf) sessions.delete(old); }
     addTimeline(c, old ? 'redispatched' : 'dispatched', old ? `旧会话 ${old}` : '');
@@ -1809,6 +1871,22 @@ async function startSession(c) {
     log(`[dispatch] ${c.title} → ${sid} (${modelLabel})`);
     if (sendError) throw sendError;
   } catch (e) {
+    if (native && sendAttempted && sid === c.sessionId && ['TIMEOUT', 'PROC_DOWN', 'PROC_DEAD', 'WRITE', 'CDP_ERROR'].includes(e.code)) {
+      // Native work survives transport loss. Keep its identity until the runtime confirms the outcome.
+      const s = sessions.get(sid);
+      if (s) s.connectionLost = zc.down;
+      if (zc.down) pauseSolve(c);
+      c.dispatchedAt = now();
+      if (previous.sessionId && previous.sessionId !== sid) {
+        sidIndex.delete(previous.sessionId);
+        flushLogBuf(c, previous.sessionId, true);
+        if (!sessions.get(previous.sessionId)?.logBuf) sessions.delete(previous.sessionId);
+        zc.desktop?.forget?.(previous.sessionId)?.catch(error => log('[zc] 旧订阅清理失败:', error.message));
+      }
+      addTimeline(c, 'dispatch-uncertain', '发送确认丢失，保留原生会话等待核对，不会自动重发');
+      mirrorMeta(c); saveChallenges();
+      throw httpError(502, '发送确认丢失，已保留原生会话；请先核对或停止当前回合，避免重复发送', { deliveryUncertain: true });
+    }
     if (sid && c.sessionId === sid && c.flag && zc.down) {
       const s = sessions.get(sid); if (s) s.turnOpen = false;
       setStatus(c, 'solved', 'dispatch-failed', '服务断开，保留已验证 flag');
@@ -1819,10 +1897,14 @@ async function startSession(c) {
       flushLogBuf(c, sid, true);
       if (!sessions.get(sid)?.logBuf) sessions.delete(sid);
       try { await zc.req('session/stop', { sessionId: sid }, 10000); } catch {}
+      zc.desktop?.forget?.(sid)?.catch(error => log('[zc] 订阅清理失败:', error.message));
     }
     const keepExternal = c.sessionId === previous.sessionId && !unchanged();
-    const retryQueued = previous.status === 'queued' && !sendAttempted && !keepExternal && zc.down
-      && (e?.code === 'PROC_DEAD' || e?.code === 'PROC_DOWN' || e?.code === 'WRITE');
+    // BUSY means the desktop refused before sending; a queued card waits for the connection to drain instead of failing.
+    const busy = e?.code === 'BUSY' && !sendAttempted;
+    const retryQueued = previous.status === 'queued' && !sendAttempted && !keepExternal && (busy || zc.down
+      && (e?.code === 'PROC_DEAD' || e?.code === 'PROC_DOWN' || e?.code === 'WRITE'));
+    if (busy) { desktopBusyUntil = now() + 1000; setTimeout(pump, 1000); }
     if (!keepExternal) Object.assign(c, previous);
     if (c.status === 'queued' && !retryQueued) c.status = queuedReturnStatus(c);
     if (zc.down && (c.status === 'running' || c.status === 'idle')) c.status = 'interrupted';
@@ -2085,7 +2167,9 @@ async function feedChallenge(c, text, options = {}) {
     throw { status: 409, message: '原会话已中断，请重新派发' };
   if (c.status === 'draft' || c.status === 'queued') throw { status: 409, message: '卡片未在会话中' };
   const ex = resolveExecutor(c);
+  if (poolFull(c)) throw httpError(429, '执行器并发已满，本次消息尚未发送；请等回合结束后重试');
   if (ex !== zc && !zc.desktop) return feedRemote(c, ex, text, options);
+  const native = !!zc.desktop;
   if (c.sessionDir && c.sessionDir !== c.dir) throw httpError(409, '题目录已改名，请重新派发后继续');
   let s = sessions.get(c.sessionId);
   if (!s) s = trackSession(c.sessionId, c);
@@ -2100,31 +2184,63 @@ async function feedChallenge(c, text, options = {}) {
   s.turnOpen = true;
   s.turnPurpose = options.purpose || 'solve';
   setStatus(c, s.turnPurpose === 'writeup' ? 'solved' : 'running');
+  const model = c.model || store.config.defaultModel, cached = s.nativeSettings;
+  // Warm local sessions skip the status read: runtime admission rejects concurrent prompts itself,
+  // and the inline selection keeps the card's model like the desktop composer does.
+  let warm = native && ex === zc && !s.connectionLost && cached?.desktop === zc.desktop && cached.key === modelKey(model)
+    && cached.mode === (c.mode || 'yolo') && !!zc.desktop.subscribed?.has(sid);
+  const prepare = async () => {
+    let settings;
+    if (zc.desktop) {
+      const subscribed = zc.desktop.subscribed?.has(c.remoteSession?.id || sid) && !s.connectionLost;
+      let response = subscribed
+        ? await zc.req('session/read', { sessionId: sid, contentProfile: 'index', messageLimit: 1, runtimePolicy: 'existing-only' }) : null;
+      let resumed = false;
+      if (!response || (response.error && isDeadSessionError(response.error, 'session/read'))) {
+        response = await zc.req('session/resume', { sessionId: sid, workspace: nativeWorkspace(c) }); resumed = true;
+      }
+      if (response.error) throw Object.assign(new Error(response.error.message), response.error, { rpcMethod: resumed ? 'session/resume' : 'session/read' });
+      if (ex !== zc) c.remoteSession.native = true;
+      // Subscribe before reporting a running turn so an external desktop turn still reaches this card.
+      if (!subscribed || resumed || ex !== zc) await zc.subscribe(sid, resumed);
+      delete s.connectionLost;
+      if (response.result?.session?.status === 'running' || response.result?.runtime?.activeTurnId
+        || response.result?.projection?.activeToolCalls?.length || response.result?.projection?.pendingPermissions?.length)
+        throw Object.assign(new Error('Native turn already running'), { code: -32010 });
+      settings = response.result?.settings;
+    }
+    if (sameTurn() && s.turnOpen) {
+      const applied = await configureSession(sid, model, c.mode, () => sameTurn() && s.turnOpen, settings);
+      if (native && sameTurn()) s.nativeSettings = applied;
+    }
+  };
   try {
     starting.add(c.id);
     try {
-      if (zc.desktop) {
-        if (ex !== zc) { if (artifactPulls.has(c.id)) await artifactPulls.get(c.id); await ex.prepareWorkspace(c); }
-        const resumed = await zc.req('session/resume', { sessionId: sid, workspace: nativeWorkspace(c) });
-        if (resumed.error) throw Object.assign(new Error(resumed.error.message), resumed.error, { rpcMethod: 'session/resume' });
-        if (ex !== zc) c.remoteSession.native = true;
-        await zc.subscribe(sid);
-        delete s.connectionLost;
-      }
-      await configureSession(sid, c.model || store.config.defaultModel, c.mode, () => sameTurn() && s.turnOpen);
+      if (native && ex !== zc) { if (artifactPulls.has(c.id)) await artifactPulls.get(c.id); await ex.prepareWorkspace(c); }
+      if (!warm) await prepare();
     }
     finally { starting.delete(c.id); }
-    if (!sameTurn() || !s.turnOpen) {
-      if (c.sessionId === sid && c.status === 'solved') autoWriteup(c);
-      return;
+    let r;
+    for (;;) {
+      if (!sameTurn() || !s.turnOpen) {
+        if (c.sessionId === sid && c.status === 'solved') autoWriteup(c);
+        return;
+      }
+      if (!validAction()) {
+        s.turnOpen = false; s.turnPurpose = null; delete s.awaitingTurnStart;
+        setStatus(c, idleStatus(c)); autoWriteup(c); return;
+      }
+      eventCount = s.eventCount || 0; // Configuration notifications do not prove prompt delivery.
+      sendAttempted = true;
+      r = await zc.req('session/send', { sessionId: sid, content: text, ...(options.action ? { inputId: options.action.inputId } : {}),
+        ...(warm ? { modelSelection: cached.selection } : {}) }, 15000);
+      // Only refusals raised before admission (unloaded session, rejected parameters) are safe to resend.
+      if (!warm || !r.error || !(isDeadSessionError(r.error, 'session/send') || r.error.code === -32602)) break;
+      warm = false; sendAttempted = false; delete s.nativeSettings;
+      starting.add(c.id);
+      try { await prepare(); } finally { starting.delete(c.id); }
     }
-    if (!validAction()) {
-      s.turnOpen = false; s.turnPurpose = null; delete s.awaitingTurnStart;
-      setStatus(c, idleStatus(c)); autoWriteup(c); return;
-    }
-    eventCount = s.eventCount || 0; // Configuration notifications do not prove prompt delivery.
-    sendAttempted = true;
-    const r = await zc.req('session/send', { sessionId: sid, content: text, ...(options.action ? { inputId: options.action.inputId } : {}) }, 15000);
     if (r.error) throw Object.assign(new Error(r.error.message || String(r.error.code)), { code: r.error.code, rpcMethod: 'session/send' });
     if (!sameTurn()) return;
     addTimeline(c, 'manual-message', text.slice(0, 120));
@@ -2137,7 +2253,7 @@ async function feedChallenge(c, text, options = {}) {
   } catch (e) {
     const code = e.code, msg = e.message || '';
     const turnObserved = sendAttempted && (s.eventCount || 0) > eventCount;
-    const deliveryUncertain = sendAttempted && !e.rpcMethod && ['TIMEOUT', 'PROC_DOWN', 'PROC_DEAD', 'WRITE'].includes(code);
+    const deliveryUncertain = sendAttempted && !e.rpcMethod && ['TIMEOUT', 'PROC_DOWN', 'PROC_DEAD', 'WRITE', 'CDP_ERROR'].includes(code);
     const externalTurn = code === -32010 || /already running/i.test(msg);
     // Configuration can discover expired sessions before session/send does.
     if (isDeadSessionError(e, e.rpcMethod)) {
@@ -2145,11 +2261,17 @@ async function feedChallenge(c, text, options = {}) {
       if (current) markSessionDead(c);
       e = httpError(410, current ? `会话已失效，${c.flag ? '已保留 flag' : '已标记为中断'} —— 请「重新派发」新建会话` : '旧续喂回合已失效，当前回合未被改动');
     } else if (externalTurn) e = httpError(409, '回合进行中，等本轮结束后再续喂');
-    else if (e.rpcMethod) e = httpError(502, e.rpcMethod + ': ' + msg);
+    else if (e.rpcMethod) e = httpError(e.status || 502, e.rpcMethod + ': ' + msg);
     e.turnObserved = turnObserved;
     e.deliveryUncertain = deliveryUncertain;
     if (!sameTurn()) throw e;
-    if (externalTurn) {
+    if (native && deliveryUncertain) {
+      s.connectionLost = zc.down;
+      if (zc.down) pauseSolve(c);
+      addTimeline(c, 'message-uncertain', '发送确认丢失，等待原生会话核对，不会自动重发');
+      saveChallenges(); sseSend({ type: 'refresh' });
+      e.message = '发送确认丢失，已保留原生回合；请先核对或停止，避免重复发送';
+    } else if (externalTurn) {
       delete s.awaitingTurnStart;
       s.turnOpen = true;
       setStatus(c, 'running', 'external-turn'); // 不能回滚成"无回合",否则外部回合的事件会被去重丢弃
@@ -2260,7 +2382,7 @@ async function reconcile() {
             if (!isDeadSessionError(error, 'session/read')) throw error;
             const resumed = await zc.req('session/resume', { sessionId: sid, workspace: nativeWorkspace(c) });
             if (resumed.error) throw resumed.error;
-            await zc.subscribe(sid);
+            await zc.subscribe(sid, true);
           }
           delete s.connectionLost;
           const generation = s.turnGeneration, eventCount = s.eventCount;
@@ -2268,7 +2390,7 @@ async function reconcile() {
           if (response.error && isDeadSessionError(response.error, 'session/read')) {
             const resumed = await zc.req('session/resume', { sessionId: sid, workspace: nativeWorkspace(c) });
             if (resumed.error) throw resumed.error;
-            await zc.subscribe(sid);
+            await zc.subscribe(sid, true);
             response = await zc.req('session/read', { sessionId: sid, contentProfile: 'index', messageLimit: 1 });
           }
           if (response.error) throw response.error;
@@ -2337,18 +2459,28 @@ async function reconcile() {
 // 对账后 running 但长期无事件的卡片校正(回合早已结束或状态误标)。
 // turnOpen=false 说明本地根本没有进行中的回合,turnCompleted 会提前返回,
 // 必须直接落 idle,否则这张卡会永远停在 running。
-async function correctStaleRunning() {
+let staleSweep = null;
+function correctStaleRunning() {
+  if (!store._reconciledAt) return Promise.resolve();
+  if (!staleSweep) staleSweep = checkStaleRunning().finally(() => { staleSweep = null; });
+  return staleSweep;
+}
+async function checkStaleRunning() {
   // 启动对账完成前一律不校正;之后新派发的卡片没有 _reconciledAt,由这道闸放行,
   // 否则丢失一次 turn.completed 的卡片会永久占住一个并发槽
   if (!store._reconciledAt) return;
-  const checks = [];
-  for (const c of store.challenges) {
+  const cards = [...store.challenges];
+  let next = 0;
+  await Promise.all(Array.from({ length: Math.min(4, cards.length) }, async () => {
+  while (next < cards.length) {
+    const c = cards[next++];
     const s = sessions.get(c.sessionId);
     if (c.status !== 'running' && !(['solved', 'review'].includes(c.status) && s?.turnOpen)) continue;
     if (executorIdOf(c) !== 'local' && !c.remoteSession?.native) continue; // Headless process close is authoritative.
     if (starting.has(c.id) || stopping.has(c.id)) continue;
     if (s && now() - s.seenEventAt <= 120000) continue;
     if (c._reconciledAt && now() - c._reconciledAt <= 120000) continue;
+    if (challengeById(c.id) !== c) continue;
     if (s?.turnOpen) {
       if (s.checkingStale) continue;
       const sid = c.sessionId, generation = s.turnGeneration, eventCount = s.eventCount;
@@ -2357,7 +2489,9 @@ async function correctStaleRunning() {
         && !starting.has(c.id) && !stopping.has(c.id);
       s.checkingStale = true;
       // Silence is normal during long tools; only the CLI can confirm a missing completion.
-      checks.push(zc.req('session/read', { sessionId: sid, contentProfile: 'index', messageLimit: 1 }, 10000).then(r => {
+      const read = policy => zc.req('session/read', { sessionId: sid, contentProfile: 'index', messageLimit: 1, ...policy }, 10000);
+      // The cheap poll must not start a runtime; a refusal is confirmed with the normal policy before declaring the session dead.
+      await read(zc.desktop ? { runtimePolicy: 'existing-only' } : {}).then(r => r.error && zc.desktop ? read({}) : r).then(r => {
         if (r.error) throw r.error;
         if (!stillCurrent()) return;
         if (r.result.projection?.pendingPermissions?.length) { setStall(c, s, 'permission'); return; }
@@ -2370,7 +2504,7 @@ async function correctStaleRunning() {
         turnCompleted(c, null);
       }).catch(e => {
         if (isDeadSessionError(e, 'session/read') && stillCurrent()) { markSessionDead(c); pump(); }
-      }).finally(() => { s.checkingStale = false; }));
+      }).finally(() => { s.checkingStale = false; });
     } else {
       c._reconciledAt = 0;
       setStatus(c, idleStatus(c), 'turn-completed');
@@ -2378,7 +2512,7 @@ async function correctStaleRunning() {
       pump();
     }
   }
-  await Promise.all(checks);
+  }));
 }
 setInterval(correctStaleRunning, 30000);
 
@@ -2396,7 +2530,7 @@ zc.onDeath = () => {
   flushAllLogs(true);
   for (const [sid, s] of sessions) {
     if (s.executorId && s.executorId !== 'local') continue;
-    if (s.logBuf) s.turnOpen = false; else sessions.delete(sid);
+    if (s.logBuf) s.turnOpen = false; else releaseSession(sid, challengeById(s.challengeId));
   }
   precheckCache.key = ''; precheckCache.epoch++; precheckCache.pending.clear();
   // _spawnProc resumes the queue directly after recovery.
@@ -2472,20 +2606,24 @@ async function readJsonBody(req) {
   return body;
 }
 
-let tokenHash = null; // 常驻哈希缓存:token 仅在启动/reset-token 时变,免每请求重复 sha256
-const invalidateTokenHash = () => { tokenHash = null; };
+let tokenHash = null, linkTokenValue = null; // 常驻缓存:token 仅在启动/reset-token 时变,免每请求重复计算
+const invalidateTokenHash = () => { tokenHash = null; linkTokenValue = null; };
+// 浏览器无法带请求头的链接(EventSource、日志/附件下载)只携带派生的只读令牌:它只能打开这些 GET 路由,
+// 下载记录或文件来源信息泄露后不能写入、派发或读取配置;主令牌只走 Authorization 头
+const LINK_ROUTES = /^\/api\/(stream|challenges\/c_[0-9a-f]+\/(log|attachments\/\d+))$/;
+const linkToken = () => linkTokenValue ||= crypto.createHmac('sha256', store.config.token).update('ctf-ops-link').digest('base64url');
+// 双方先哈希成定长再 timingSafeEqual:常数时间比较,防逐字节定时推测 token
+const sha256 = value => crypto.createHash('sha256').update(value, 'utf8').digest();
 function checkToken(req, urlObj) {
+  if (!store.config.token) return false;
   const h = req.headers.authorization || '';
-  const bearer = h.startsWith('Bearer ') ? h.slice(7) : '';
-  // ?token= 只给浏览器无法带请求头的 GET(EventSource、日志/附件下载链接)。
-  // 这些链接会留在下载记录和文件来源信息里,泄露后不应能写入或派发
-  const q = req.method === 'GET' || req.method === 'HEAD' ? urlObj.searchParams.get('token') || '' : '';
-  const given = bearer || q;
-  if (!given || !store.config.token) return false;
-  // 双方先哈希成定长再 timingSafeEqual:常数时间比较,防逐字节定时推测 token
-  if (!tokenHash) tokenHash = crypto.createHash('sha256').update(store.config.token, 'utf8').digest();
-  const a = crypto.createHash('sha256').update(given, 'utf8').digest();
-  return crypto.timingSafeEqual(a, tokenHash);
+  if (h.startsWith('Bearer ')) {
+    tokenHash ||= sha256(store.config.token);
+    return crypto.timingSafeEqual(sha256(h.slice(7)), tokenHash);
+  }
+  const q = urlObj.searchParams.get('token') || '';
+  return !!q && (req.method === 'GET' || req.method === 'HEAD') && LINK_ROUTES.test(urlObj.pathname)
+    && crypto.timingSafeEqual(sha256(q), sha256(linkToken()));
 }
 
 // --- 题目 CRUD ---
@@ -2539,17 +2677,27 @@ route('GET', /^\/api\/stream$/, async (req, res, m, urlObj) => {
   req.on('close', () => sseClients.delete(res));
 });
 
-// X-Have: <id>~<streamId>~<offset>,... :浏览器已同步到该偏移的终端不再重复下发 8KB 日志尾
+// POST have (legacy GET X-Have): <id>~<streamId>~<offset>,...
 function parseHave(value) {
   const have = new Map();
-  for (const item of String(value || '').split(',').slice(0, 1000)) {
+  const entries = String(value || '').split(',', 10001);
+  if (entries.length > 10000) throw httpError(400, '已同步日志条目不能超过 10000 个');
+  for (const item of entries) {
     const [id, streamId = '', offset] = item.split('~');
-    if (id) have.set(id, { streamId, offset: Number(offset) });
+    if (id && streamId && offset !== undefined && Number.isSafeInteger(Number(offset)) && Number(offset) >= 0)
+      have.set(id, { streamId, offset: Number(offset) });
   }
   return have;
 }
-route('GET', /^\/api\/state$/, async (req, res, m, urlObj) => {
-  const have = parseHave(req.headers['x-have']);
+const stateReaders = new Set();
+async function stateResponse(req, res, m, urlObj) {
+  if (stateReaders.size >= 16) throw httpError(503, '状态读取繁忙，请稍后刷新');
+  stateReaders.add(res);
+  const deadline = setTimeout(() => res.destroy(), 30000);
+  try {
+  const body = req.method === 'POST' ? await readJsonBody(req) : null;
+  if (body && body.have !== undefined && typeof body.have !== 'string') throw httpError(400, 'have 必须为字符串');
+  const have = parseHave(body ? body.have : req.headers['x-have']);
   const logIssues = new Map();
   for (const s of sessions.values()) {
     if (!s.logWriteError && !s.logDropped) continue;
@@ -2559,7 +2707,8 @@ route('GET', /^\/api\/state$/, async (req, res, m, urlObj) => {
     logIssues.set(s.challengeId, issue);
   }
   const queuePositions = new Map(queue.map((id, i) => [id, i + 1]));
-  const challenges = store.challenges.map(c => {
+  const cards = [...store.challenges];
+  const snapshot = c => {
     // timeline 只发 UI 实际消费的尾 8 条(console.html 的变更签名也按尾 8 条算),整场大题能省上千条 JSON 序列化
     const o = { ...c, ...challengeLocation(c),
       _reconciledAt: undefined, turnActive: turnActive(c), timeline: (c.timeline || []).slice(-8) };
@@ -2569,29 +2718,28 @@ route('GET', /^\/api\/state$/, async (req, res, m, urlObj) => {
       catch (e) { s.logError = '日志读取失败: ' + e.message; }
     }
     const known = have.get(c.id);
-    // 无会话时磁盘日志可能在 SSE 断开期间增长,浏览器的偏移无法比对,照常下发(尾部有缓存)
-    const synced = known && s && !s.logError && known.streamId === s.streamId && known.offset >= s.rb.total;
-    if (synced) o.logTail = '';
-    else {
-      try { o.logTail = s ? s.rb.tail(8000) : diskLogTailCached(c); }
-      catch (e) { o.logTail = ''; o.logError = '日志读取失败: ' + e.message; }
-    }
+    try {
+      const disk = s ? null : diskLogTailCached(c);
+      o.streamId = s ? s.streamId : disk.streamId;
+      o.logOffset = s ? s.rb.total : disk.logOffset ?? disk.tail.length;
+      const synced = !s?.logError && known?.streamId === o.streamId && known.offset >= o.logOffset;
+      o.logTail = synced ? '' : s ? s.rb.tail(8000) : disk.tail;
+    } catch (e) { o.logTail = ''; o.logError = '日志读取失败: ' + e.message; }
     o.stall = (s?.turnOpen && s.stall) || null; // 显式 null:错过 SSE 清除事件的浏览器也能在刷新时清掉
     if (s?.logError) o.logError = s.logError;
-    if (s) { o.streamId = s.streamId; o.logOffset = s.rb.total; }
     const issue = logIssues.get(c.id);
     if (issue?.errors.size) o.logWriteError = [...issue.errors].join('; ');
     if (issue?.dropped) o.logDropped = issue.dropped;
     if (queuePositions.has(c.id)) o.queuePos = queuePositions.get(c.id);
     return o;
-  });
+  };
   const variants = {};
   for (const b of store.boards) {
     variants[b.id] = ((store.templates.byBoard || {})[b.id] || []).map(v => ({ id: v.id, name: v.name }));
   }
   const cfg = store.config;
-  json(res, 200, {
-    boards: store.boards, challenges, variants,
+  const metadata = JSON.stringify({
+    boards: store.boards, variants,
     config: { port: cfg.port, zcodeCli: cfg.zcodeCli, workspace: cfg.workspace, defaultModel: cfg.defaultModel,
       defaultMode: cfg.defaultMode, maxConcurrent: cfg.maxConcurrent, flagRegex: cfg.flagRegex, flagFormats: cfg.flagFormats, ringBufferKB: cfg.ringBufferKB,
       autoWriteup: cfg.autoWriteup, executors: executorConfigs(), savedExecutors: cfg.executors || [],
@@ -2601,17 +2749,42 @@ route('GET', /^\/api\/state$/, async (req, res, m, urlObj) => {
       ...executorConfigs().map(e => { const ex = remoteExecutors.get(e.id); return { id: e.id, name: `${e.user}@${e.host}:${e.port ?? 22}`, engines: e.engines,
         ok: !!ex && !ex.down, engineStatus: ex?.engineStatus || {}, error: ex?.error || '', slots: Math.max(1, Number(e.maxSlots) || 1) }; }),
     ],
-    stats: {
-      total: store.challenges.length,
-      running: store.challenges.filter(c => turnActive(c) || c.status === 'queued').length,
-      solved: store.challenges.filter(c => c.status === 'solved').length,
-    },
-    serverOk: !zc.down,
+    serverOk: !zc.down, linkToken: linkToken(),
     serverError: zc.error || null,
     nativeDesktop: !!zc.desktop,
     persistenceErrors: Object.values(store._errors),
   });
-});
+  res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+  if (req.method === 'HEAD') { res.end(); return; }
+  // Bound each synchronous batch and let pipeline stop production for slow/disconnected readers.
+  await pipeline(async function* ({ signal }) {
+    const stats = { total: 0, running: 0, solved: 0 };
+    let list = null, live = null, first = true;
+    yield '{"challenges":[';
+    for (let i = 0; i < cards.length;) {
+      await yieldToIO(undefined, { signal });
+      deadline.refresh(); // Idle limit: a slow but progressing reader keeps its slot, a stalled one is dropped.
+      if (!checkToken(req, urlObj)) throw httpError(401, '未授权：token 已失效');
+      // Deletion replaces the list; skip cards removed while earlier batches were streaming.
+      if (store.challenges !== list) { list = store.challenges; live = new Set(list); }
+      let chunk = '', count = 0;
+      while (i < cards.length && count++ < 16 && chunk.length < 65536) {
+        const c = cards[i++];
+        if (!live.has(c)) continue;
+        const card = snapshot(c);
+        stats.total++;
+        if (card.turnActive || card.status === 'queued') stats.running++;
+        if (card.status === 'solved') stats.solved++;
+        chunk += (first ? '' : ',') + JSON.stringify(card); first = false;
+      }
+      yield chunk;
+    }
+    yield '],' + metadata.slice(1, -1) + ',"stats":' + JSON.stringify(stats) + '}';
+  }, res);
+  } finally { clearTimeout(deadline); stateReaders.delete(res); }
+}
+route('GET', /^\/api\/state$/, stateResponse);
+route('POST', /^\/api\/state$/, stateResponse);
 
 route('POST', /^\/api\/executors\/([A-Za-z0-9_-]{1,32})\/probe$/, async (req, res, m) => {
   const cfg = executorConfig(m[1]);
@@ -2690,6 +2863,7 @@ route('POST', /^\/api\/challenges\/(c_[0-9a-f]+)\/action$/, async (req, res, m) 
 
 route('PUT', /^\/api\/challenges\/(c_[0-9a-f]+)$/, async (req, res, m) => {
   const c = challengeById(m[1]); if (!c) throw httpError(404, '题目不存在');
+  const alertAtStart = c.alert;
   const body = await readJsonBody(req);
   if (challengeById(c.id) !== c) throw httpError(404, '题目已删除');
   const board = boardById(body.boardId ?? c.boardId);
@@ -2733,7 +2907,7 @@ route('PUT', /^\/api\/challenges\/(c_[0-9a-f]+)$/, async (req, res, m) => {
   if (body.model !== undefined) c.model = body.model || null;
   applyExecutorSelection(c, selection);
   if (body.variantId !== undefined && !moving) c.variantId = body.variantId || null;
-  if (body.alert === null) c.alert = null;
+  if (body.alert === null && (body.alertAt === undefined ? c.alert === alertAtStart : body.alertAt === c.alert?.t)) c.alert = null;
   indexer.updateTask(c);
   mirrorMeta(c); saveChallenges();
   sseSend({ type: 'refresh' });
@@ -2773,6 +2947,7 @@ route('DELETE', /^\/api\/challenges\/(c_[0-9a-f]+)$/, async (req, res, m, urlObj
   }
   const qi = queue.indexOf(c.id); if (qi >= 0) queue.splice(qi, 1);
   indexer.deleteTask(c);
+  zc.desktop?.forget?.(c.sessionId)?.catch(error => log('[zc] 订阅清理失败:', error.message));
   for (const [sid, s] of sessions) if (s.challengeId === c.id) sessions.delete(sid);
   logTailCache.delete(c.id);
   store.challenges = store.challenges.filter(x => x.id !== c.id);
@@ -2799,6 +2974,9 @@ route('PUT', /^\/api\/challenges\/(c_[0-9a-f]+)\/attachments$/, async (req, res,
     throw httpError(400, '文件名为系统保留名称，请改名后上传');
   const dir = checkedTaskDir(c, true);
   const disk = checkedTaskWrite(c, name);
+  // A Windows 8.3 alias (META~1.JSO) names a different existing file; renaming onto it would overwrite that file.
+  const onDisk = fs.existsSync(disk) && path.basename(fs.realpathSync.native(disk));
+  if (onDisk && onDisk.toLowerCase() !== name.toLowerCase()) throw httpError(400, '文件名指向已有的其他文件，请改名后上传');
   const temporary = path.join(dir, '.upload-' + rid(12) + '.tmp');
   uploads.set(c.id, (uploads.get(c.id) || 0) + 1);
   // JSON 请求体有 2MB 上限,附件走流式落盘必须单独计量,否则持有 token 者能把磁盘写满。
@@ -2995,9 +3173,11 @@ route('POST', /^\/api\/config\/reset-token$/, async (req, res) => {
   store.config.token = crypto.randomBytes(24).toString('base64url');
   invalidateTokenHash();
   saveConfig();
-  json(res, 200, { ok: true, token: store.config.token });
+  json(res, 200, { ok: true, token: store.config.token, linkToken: linkToken() });
   for (const client of sseClients) client.end();
   sseClients.clear();
+  for (const reader of stateReaders) reader.destroy();
+  stateReaders.clear();
 });
 
 // --- 渠道/模型清单(读 provider_config.json,不含密钥) ---
@@ -3064,7 +3244,8 @@ const server = http.createServer(async (req, res) => {
       const m = pathname.match(r.pattern);
       if (m && (r.method === req.method || (r.method === 'GET' && req.method === 'HEAD'))) {
         const isPublic = pathname === '/' || pathname === '/favicon.ico';
-        if (!isPublic && !checkToken(req, urlObj)) return json(res, 401, { error: '未授权：token 缺失或错误' });
+        // Close unauthenticated connections instead of reading an unsent body indefinitely (requestTimeout is off for uploads).
+        if (!isPublic && !checkToken(req, urlObj)) { res.setHeader('Connection', 'close'); return json(res, 401, { error: '未授权：token 缺失或错误' }); }
         await r.handler(req, res, m, urlObj);
         return;
       }

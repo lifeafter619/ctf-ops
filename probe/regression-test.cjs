@@ -54,7 +54,7 @@ function harness(t, options = {}) {
     setTimeout: (fn, ms) => { const timer = setTimeout(fn, ms); timers.add(timer); return timer; },
     clearTimeout, setInterval: (fn, ms) => { intervals.set(ms, fn); return 0; }, clearInterval,
   });
-  const app = vm.runInContext(source.slice(0, boundary) + '\n({store, zc, ZcClient, RingBuf, sessions, queue, indexer, server, INDEX_REQUIRED_COLS, T_GLOBAL, SEARCH_POLICY, DEFAULT_TEMPLATES, renderPrompt, precheckModel, makeFlagWindow, newChallenge, mirrorMeta, dispatchChallenge, stopChallenge, feedChallenge, turnStarted, turnCompleted, appendDelta, flushAllLogs, setStatus, reconcile, correctStaleRunning, sseClients, sseSend, autoWriteup, nativeWorkspace, pauseNativeSessions, killOrphanAppServer, sidIndex, challengeBySession, RemoteCliExecutor, remoteExecutors, executorIdOf, startupRemoteExecutors})', context);
+  const app = vm.runInContext(source.slice(0, boundary) + '\n({store, zc, ZcClient, RingBuf, sessions, queue, pump, indexer, server, INDEX_REQUIRED_COLS, T_GLOBAL, SEARCH_POLICY, DEFAULT_TEMPLATES, renderPrompt, precheckModel, makeFlagWindow, newChallenge, mirrorMeta, dispatchChallenge, stopChallenge, feedChallenge, turnStarted, turnCompleted, appendDelta, flushAllLogs, setStatus, reconcile, correctStaleRunning, sseClients, sseSend, autoWriteup, nativeWorkspace, pauseNativeSessions, killOrphanAppServer, sidIndex, challengeBySession, RemoteCliExecutor, remoteExecutors, executorIdOf, startupRemoteExecutors})', context);
   app.store.load();
   app.indexer.ok = false;
   app.zc.down = false;
@@ -329,6 +329,275 @@ test('native workspace identity matches SSH host, user, port and root without mo
   } finally { db.close(); }
 });
 
+test('warm native continuations send directly with the applied model after one verified read', async t => {
+  const app = harness(t), c = app.add('native-warm');
+  await app.dispatchChallenge(c, true); app.turnCompleted(c);
+  app.zc.desktop = { subscribed: new Set([c.sessionId]) };
+  const desired = c.model || app.store.config.defaultModel, mode = c.mode || 'yolo';
+  const calls = [], model = { providerId: desired.providerId, modelId: desired.modelId, options: { reasoningLevel: desired.reasoningLevel || 'high' } };
+  let sent;
+  app.zc.req = async (method, params) => {
+    calls.push(method);
+    if (method === 'session/read') {
+      assert.equal(params.contentProfile, 'index'); assert.equal(params.runtimePolicy, 'existing-only');
+      return { result: { session: { status: 'idle' }, settings: { model: { current: model }, mode: { current: mode } } } };
+    }
+    if (method === 'session/send') sent = params;
+    return { result: {} };
+  };
+  await app.feedChallenge(c, 'next turn');
+  assert.deepEqual(calls.filter(m => m !== 'session/rename'), ['session/read', 'session/send']);
+  assert.equal(sent.modelSelection, undefined, 'a verified session needs no inline selection');
+  app.turnStarted(c); app.turnCompleted(c); calls.length = 0;
+  await app.feedChallenge(c, 'warm turn');
+  assert.deepEqual(calls.filter(m => m !== 'session/rename'), ['session/send']);
+  assert.deepEqual(JSON.parse(JSON.stringify(sent.modelSelection)), model);
+  app.turnStarted(c); app.turnCompleted(c); calls.length = 0;
+  c.mode = 'plan';
+  await app.feedChallenge(c, 'changed mode');
+  assert.deepEqual(calls.filter(m => m !== 'session/rename'), ['session/read', 'session/setMode', 'session/send'], 'a changed card setting re-verifies');
+});
+
+test('a warm native send refused before admission prepares once and resends without duplicating', async t => {
+  for (const refusal of [{ code: -32004, message: 'Session is not active: sess' }, { code: -32602, message: 'Invalid params' }]) {
+    const app = harness(t), c = app.add('native-warm-retry');
+    app.zc.desktop = { subscribed: new Set() };
+    await app.dispatchChallenge(c, true); app.turnStarted(c); app.turnCompleted(c);
+    app.zc.desktop.subscribed.add(c.sessionId);
+    const calls = [], sends = [];
+    app.zc.req = async (method, params) => {
+      calls.push(method);
+      if (method === 'session/send') { sends.push(params); if (sends.length === 1) return { error: refusal }; }
+      if (method === 'session/read' && refusal.code === -32004) return { error: refusal };
+      return { result: { session: { status: 'idle' } } };
+    };
+    await app.feedChallenge(c, 'after eviction');
+    assert.equal(sends.length, 2); assert.ok(sends[0].modelSelection); assert.equal(sends[1].modelSelection, undefined);
+    assert.equal(calls.includes('session/resume'), refusal.code === -32004);
+    assert.equal(c.status, 'running'); assert.equal(app.sessions.get(c.sessionId).turnOpen, true);
+  }
+});
+
+test('a warm native send rejected for a running turn is not retried', async t => {
+  const app = harness(t), c = app.add('native-warm-running');
+  app.zc.desktop = { subscribed: new Set() };
+  await app.dispatchChallenge(c, true); app.turnStarted(c); app.turnCompleted(c);
+  app.zc.desktop.subscribed.add(c.sessionId);
+  let sends = 0;
+  app.zc.req = async method => {
+    if (method === 'session/send') { sends++; return { error: { code: -32010, message: 'A prompt is already running for this session' } }; }
+    return { result: {} };
+  };
+  await assert.rejects(app.feedChallenge(c, 'busy'), e => e.status === 409);
+  assert.equal(sends, 1); assert.equal(c.status, 'running');
+});
+
+test('native dispatch creates the session with its model and mode and skips matching setters', async t => {
+  const app = harness(t), c = app.add('native-create-settings');
+  app.zc.desktop = { subscribed: new Set() };
+  const m = app.store.config.defaultModel, level = m.reasoningLevel || 'high', calls = [];
+  let created;
+  app.zc.req = async (method, params) => {
+    calls.push(method);
+    if (method === 'session/create') {
+      created = params;
+      return { result: { session: { sessionId: 'sess_created' }, settings: {
+        model: { current: { providerId: m.providerId, modelId: m.modelId, options: { reasoningLevel: level } } }, mode: { current: c.mode || 'yolo' } } } };
+    }
+    return { result: {} };
+  };
+  await app.dispatchChallenge(c, true);
+  assert.deepEqual(JSON.parse(JSON.stringify(created.model)), { providerId: m.providerId, modelId: m.modelId });
+  assert.equal(created.thoughtLevel, level); assert.equal(created.mode, c.mode || 'yolo');
+  assert.ok(!calls.includes('session/setModel') && !calls.includes('session/setMode'));
+  assert.equal(c.sessionId, 'sess_created'); assert.equal(c.status, 'running');
+});
+
+test('a settings change reported by the desktop makes the next native send re-verify', async t => {
+  const app = harness(t), c = app.add('native-settings-event');
+  app.zc.desktop = { subscribed: new Set() };
+  await app.dispatchChallenge(c, true); app.turnStarted(c); app.turnCompleted(c);
+  app.zc.desktop.subscribed.add(c.sessionId);
+  assert.ok(app.sessions.get(c.sessionId).nativeSettings, 'dispatch caches the applied settings');
+  app.zc.notifyHandler({ method: 'session/event', params: { sessionId: c.sessionId, type: 'settings' } });
+  const calls = [];
+  app.zc.req = async method => { calls.push(method); return { result: { session: { status: 'idle' } } }; };
+  await app.feedChallenge(c, 'after desktop change');
+  assert.equal(calls.filter(m => m !== 'session/rename')[0], 'session/read'); assert.ok(calls.includes('session/setMode'));
+});
+
+test('a resumed native session recreates its event listener and an external turn keeps the subscription', async t => {
+  const app = harness(t), c = app.add('native-resume-refresh');
+  await app.dispatchChallenge(c, true); app.turnCompleted(c);
+  app.zc.desktop = { subscribed: new Set([c.sessionId]) };
+  const subscriptions = [];
+  app.zc.subscribe = async (sid, refresh) => { subscriptions.push(!!refresh); };
+  app.zc.req = async method => method === 'session/read' ? { error: { code: -32004, message: 'Session is not active: x' } }
+    : { result: { session: { status: 'running' }, runtime: { activeTurnId: 'turn_desktop' } } };
+  app.sessions.get(c.sessionId).connectionLost = true;
+  await assert.rejects(app.feedChallenge(c, 'busy elsewhere'), e => e.status === 409);
+  assert.deepEqual(subscriptions, [true], 'the resumed session is re-subscribed before reporting the external turn');
+  assert.equal(app.sessions.get(c.sessionId).connectionLost, undefined); assert.equal(c.status, 'running');
+});
+
+test('a busy desktop keeps queued dispatches queued and retries after a short pause', async t => {
+  const app = harness(t), cards = ['busy-a', 'busy-b'].map(title => app.add(title));
+  app.zc.desktop = { subscribed: new Set() }; app.store.config.maxConcurrent = 4;
+  let creates = 0, busy = true;
+  app.zc.req = async (method, params) => {
+    if (method === 'session/create') { creates++; if (busy) throw Object.assign(new Error('desktop busy'), { code: 'BUSY', status: 503 }); }
+    return { result: method === 'session/create' ? { session: { sessionId: 'sess_busy_' + creates } } : {} };
+  };
+  for (const c of cards) { c.status = 'queued'; c.queuedFrom = 'draft'; app.queue.push(c.id); }
+  app.pump(); await tick(); await tick();
+  assert.deepEqual(cards.map(c => c.status), ['queued', 'queued'], 'back-pressure does not fail queued work');
+  assert.ok(creates >= 1 && creates <= 2);
+  busy = false; await new Promise(resolve => setTimeout(resolve, 1100)); await tick(); await tick();
+  assert.deepEqual(cards.map(c => c.status), ['running', 'running'], 'queued work starts once the desktop drains');
+});
+
+test('an approved continuation waits for a free slot instead of failing', async t => {
+  const app = harness(t), c = app.add('action-waits'), other = app.add('action-blocker');
+  app.store.config.maxConcurrent = 2; app.store.config.autoWriteup = true;
+  await app.dispatchChallenge(c, true); app.turnStarted(c);
+  await app.dispatchChallenge(other, true); app.turnStarted(other);
+  app.appendDelta(c, 'FLAG: result{waits}\n'); await verdict(app, c);
+  const sent = [], original = app.zc.req;
+  app.zc.req = async (method, params) => { if (method === 'session/send') sent.push(params.sessionId); return original(method, params); };
+  app.store.config.maxConcurrent = 1;
+  app.turnCompleted(c); await tick();
+  assert.equal(c.pendingAction.status, 'pending', 'a full pool leaves the action pending');
+  assert.deepEqual(sent, []);
+  app.turnCompleted(other); await tick(); await tick();
+  assert.deepEqual(sent, [c.sessionId], 'the freed slot goes to the waiting continuation');
+  assert.equal(c.pendingAction.status, 'sent');
+});
+
+test('the stale check confirms an existing-only refusal before declaring a session dead', async t => {
+  const app = harness(t), c = app.add('stale-confirm');
+  app.zc.desktop = { subscribed: new Set() };
+  await app.dispatchChallenge(c, true); app.turnStarted(c);
+  app.store._reconciledAt = Date.now(); delete c._reconciledAt;
+  app.sessions.get(c.sessionId).seenEventAt = Date.now() - 130000;
+  const policies = [];
+  app.zc.req = async (method, params) => {
+    if (method !== 'session/read') return { result: {} };
+    policies.push(params.runtimePolicy || 'default');
+    return params.runtimePolicy ? { error: { code: -32000, message: 'ZCode Agent runtime is not running.' } } : { result: { session: { status: 'idle' } } };
+  };
+  await app.correctStaleRunning();
+  assert.deepEqual(policies, ['existing-only', 'default']);
+  assert.equal(c.status, 'idle');
+});
+
+test('feeding a released card continues the browser stream instead of resetting scrollback', async t => {
+  const app = harness(t), c = app.add('stream-continuity');
+  await app.dispatchChallenge(c, true); app.turnStarted(c);
+  app.appendDelta(c, 'earlier output\n'); app.turnCompleted(c);
+  app.setStatus(c, 'failed', 'stopped'); app.flushAllLogs(); app.flushAllLogs();
+  assert.equal(app.sessions.has(c.sessionId), false, 'terminal tracker released');
+  const before = (await api(app, 'GET', '/api/state')).body.challenges[0];
+  await app.feedChallenge(c, 'continue');
+  const s = app.sessions.get(c.sessionId);
+  assert.equal(s.streamId, before.streamId); assert.ok(s.rb.total > before.logOffset);
+  const after = (await api(app, 'POST', '/api/state', { have: `${c.id}~${before.streamId}~${before.logOffset}` })).body.challenges[0];
+  assert.equal(after.streamId, before.streamId); assert.match(after.logTail, /续喂: continue/);
+});
+
+test('native continuation reapplies externally changed settings and resumes only an unloaded session', async t => {
+  for (const missing of [false, true]) {
+    const app = harness(t), c = app.add('native-settings-' + missing);
+    await app.dispatchChallenge(c, true); app.turnCompleted(c);
+    app.zc.desktop = { subscribed: new Set([c.sessionId]) };
+    const calls = [];
+    app.zc.req = async method => {
+      calls.push(method);
+      if (method === 'session/read' && missing) return { error: { code: -32004, message: 'session not found' } };
+      return { result: { session: { status: 'idle' }, settings: { model: { current: { providerId: 'external', modelId: 'different' } }, mode: { current: 'guarded' } } } };
+    };
+    await app.feedChallenge(c, 'next turn');
+    assert.equal(calls.includes('session/resume'), missing);
+    assert.ok(calls.includes('session/setModel')); assert.ok(calls.includes('session/setMode'));
+    assert.ok(calls.indexOf('session/send') > calls.indexOf('session/setMode'));
+  }
+});
+
+test('native continuations do not send over an externally running turn', async t => {
+  const app = harness(t), c = app.add('native-running');
+  await app.dispatchChallenge(c, true); app.turnCompleted(c);
+  app.zc.desktop = { subscribed: new Set([c.sessionId]) };
+  let sent = false;
+  app.zc.req = async method => {
+    if (method === 'session/send') sent = true;
+    return { result: { session: { status: 'running' }, runtime: { activeTurnId: 'external' } } };
+  };
+  await assert.rejects(app.feedChallenge(c, 'do not duplicate'), e => e.status === 409);
+  assert.equal(sent, false); assert.equal(c.status, 'running');
+});
+
+test('native dispatch uses normal model validation without an extra connectivity generation', async t => {
+  const app = harness(t), c = app.add('native-preflight'), original = app.zc.req;
+  app.zc.desktop = {};
+  let probes = 0;
+  app.zc.req = async (method, params) => {
+    if (method === 'provider/testModelConnectivity') probes++;
+    return original(method, params);
+  };
+  await app.dispatchChallenge(c, false);
+  assert.equal(probes, 0);
+});
+
+for (const phase of ['dispatch', 'feed']) for (const errorCode of ['TIMEOUT', 'PROC_DOWN', 'CDP_ERROR'])
+test('native uncertain ' + phase + ' after ' + errorCode + ' retains tracking and blocks duplicate delivery', async t => {
+  const app = harness(t), c = app.add('native-uncertain-' + phase), original = app.zc.req;
+  if (phase === 'feed') { await app.dispatchChallenge(c, true); app.turnCompleted(c); }
+  app.zc.desktop = {};
+  let sends = 0;
+  app.zc.req = async (method, params) => {
+    if (method === 'session/send') {
+      sends++;
+      if (errorCode === 'PROC_DOWN') { app.zc.desktop = null; app.zc.down = true; app.pauseNativeSessions(); }
+      throw { code: errorCode, message: 'acknowledgement lost' };
+    }
+    if (method === 'session/stop') throw { code: 'TIMEOUT', message: 'stop also unavailable' };
+    return original(method, params);
+  };
+  await assert.rejects(phase === 'dispatch' ? app.dispatchChallenge(c, true) : app.feedChallenge(c, 'uncertain'));
+  assert.ok(c.sessionId); assert.ok(app.sessions.get(c.sessionId)?.turnOpen); assert.equal(c.status, 'running');
+  await assert.rejects(app.dispatchChallenge(c, true)); await assert.rejects(app.feedChallenge(c, 'duplicate'));
+  assert.equal(sends, 1);
+});
+
+test('new candidates emit exactly one notification and stale alert dismissal cannot erase a newer failure', async t => {
+  const app = harness(t), c = app.add('notification-race'), events = [];
+  await app.dispatchChallenge(c, true);
+  app.sseClients.add({ write(data) { events.push(JSON.parse(data.slice(6))); } });
+  app.appendDelta(c, 'CANDIDATE: result{notification}\n'); app.appendDelta(c, 'CANDIDATE: result{notification}\n');
+  assert.equal(events.filter(e => e.type === 'candidate').length, 1);
+  app.turnCompleted(c);
+  app.setStatus(c, 'failed', 'turn-failed', 'old'); const old = c.alert.t;
+  app.setStatus(c, 'failed', 'turn-failed', 'new');
+  assert.ok(c.alert.t > old, 'consecutive alerts have distinct increasing identities');
+  assert.equal((await api(app, 'PUT', `/api/challenges/${c.id}`, { alert: null, alertAt: old })).status, 200);
+  assert.equal(c.alert.note, 'new');
+  assert.equal((await api(app, 'PUT', `/api/challenges/${c.id}`, { alert: null, alertAt: c.alert.t })).status, 200);
+  assert.equal(c.alert, null);
+});
+
+test('a legacy dismissal waiting for its request body cannot clear a newer alert', async t => {
+  const app = harness(t), c = app.add('legacy-dismiss-race');
+  app.setStatus(c, 'failed', 'turn-failed', 'old');
+  await api(app, 'GET', '/api/state');
+  const received = deferred();
+  app.server.once('request', () => received.resolve());
+  const pending = delayedBody(app, 'PUT', `/api/challenges/${c.id}`, '{"alert":');
+  await received.promise;
+  app.setStatus(c, 'failed', 'turn-failed', 'new');
+  pending.request.end('null}');
+  assert.equal(await pending.response, 200);
+  assert.equal(c.alert.note, 'new');
+});
+
 test('operator uncertain delivery reconciles only a matching native user receipt before retry', async t => {
   const app = harness(t), c = app.add('operator-receipt'), original = app.zc.req;
   await app.dispatchChallenge(c, true); let sends = 0, prompt;
@@ -533,6 +802,101 @@ test('concurrent startup failures preserve FIFO order and reserve each slot once
   await new Promise(resolve => setImmediate(resolve));
   assert.ok(tasks.slice(0, 3).every(c => c.status === 'running'));
   assert.deepEqual([...app.queue], tasks.slice(3).map(c => c.id));
+});
+
+test('a saturated queue visits challenge identities linearly without starting more work', t => {
+  const app = harness(t); let identities = 0;
+  const count = 2000;
+  for (let i = 0; i < count; i++) {
+    const id = 'c_pressure_' + i;
+    app.store.challenges.push({ get id() { identities++; return id; }, executor: 'local', status: i ? 'queued' : 'running' });
+    if (i) app.queue.push(id);
+  }
+  app.store.config.maxConcurrent = 1;
+  app.zc.req = async () => assert.fail('a full pool must not issue a native request');
+  app.pump();
+  assert.equal(app.queue.length, count - 1);
+  assert.ok(identities <= count * 4, `one pump read ${identities} challenge identities`);
+});
+
+test('a large queue respects all slots and FIFO across repeated pump calls', async t => {
+  const app = harness(t), tasks = Array.from({ length: 40 }, (_, i) => app.add('pressure-fifo-' + i));
+  const gate = deferred(), created = [], sent = [];
+  app.store.config.maxConcurrent = 16;
+  for (const c of tasks) { c.status = 'queued'; app.queue.push(c.id); }
+  app.zc.req = async (method, params) => {
+    if (method === 'session/create') {
+      const sid = 'sess_pressure_' + created.length; created.push(sid);
+      await gate.promise; return { result: { session: { sessionId: sid } } };
+    }
+    if (method === 'session/send') sent.push(params.sessionId);
+    return { result: {} };
+  };
+  for (let i = 0; i < 8; i++) app.pump();
+  assert.equal(created.length, 16);
+  gate.resolve(); await tick();
+  assert.equal(sent.length, 16); assert.equal(new Set(sent).size, 16);
+  assert.deepEqual([...app.queue], tasks.slice(16).map(c => c.id));
+  app.turnCompleted(tasks[0]); await tick();
+  assert.equal(sent.length, 17);
+  assert.equal(tasks[16].sessionId, 'sess_pressure_16');
+});
+
+test('concurrent continuations obey the executor limit and rejected input remains unsent', async t => {
+  const app = harness(t), tasks = Array.from({ length: 20 }, (_, i) => app.add('feed-limit-' + i));
+  for (const c of tasks) { await app.dispatchChallenge(c, true); app.turnCompleted(c); }
+  app.store.config.maxConcurrent = 4;
+  const original = app.zc.req; let sends = 0;
+  app.zc.req = async (method, params) => { if (method === 'session/send') sends++; return original(method, params); };
+  const results = await Promise.allSettled(tasks.map(c => app.feedChallenge(c, 'pressure followup')));
+  assert.equal(results.filter(result => result.status === 'fulfilled').length, 4);
+  assert.equal(sends, 4);
+  for (const result of results.filter(result => result.status === 'rejected')) assert.equal(result.reason.status, 429);
+  assert.ok(tasks.slice(4).every(c => c.status === 'idle' && !app.sessions.get(c.sessionId).turnOpen));
+  app.turnStarted(tasks[0]); app.turnCompleted(tasks[0]); await app.feedChallenge(tasks[4], 'pressure followup');
+  assert.equal(sends, 5);
+});
+
+test('synchronous queued startup failures cannot reenter pump and exceed slots', async t => {
+  const app = harness(t), tasks = Array.from({ length: 6 }, (_, i) => app.add('sync-failure-' + i)), gate = deferred();
+  app.store.config.maxConcurrent = 2;
+  tasks[0].dir = '../../outside-fixture'; tasks[1].dir = '../../outside-fixture';
+  for (const c of tasks) { c.status = 'queued'; app.queue.push(c.id); }
+  let created = 0;
+  app.zc.req = async method => {
+    if (method === 'session/create') { const sid = 'sess_gate_' + ++created; await gate.promise; return { result: { session: { sessionId: sid } } }; }
+    return { result: {} };
+  };
+  app.pump();
+  const before = created; gate.resolve(); await tick();
+  assert.equal(before, 2); assert.equal(created, 2);
+  assert.equal(tasks.filter(c => c.status === 'running').length, 2);
+  assert.deepEqual([...app.queue], tasks.slice(4).map(c => c.id));
+});
+
+test('stale recovery bounds background requests and skips newly active queued checks', async t => {
+  const app = harness(t), gate = deferred(), cards = [];
+  app.store._reconciledAt = Date.now();
+  for (let i = 0; i < 180; i++) {
+    const c = { id: 'c_stale_' + i, sessionId: 'sess_stale_' + i, status: 'running', executor: 'local' };
+    app.store.challenges.push(c); cards.push(c);
+    app.sessions.set(c.sessionId, { turnOpen: true, seenEventAt: Date.now() - 200000 });
+  }
+  let active = 0, peak = 0; const checked = [];
+  app.zc.req = async (method, params) => {
+    assert.equal(method, 'session/read'); checked.push(params.sessionId); peak = Math.max(peak, ++active);
+    try { await gate.promise; return { result: { session: { status: 'running' } } }; }
+    finally { active--; }
+  };
+  const first = app.correctStaleRunning(), overlapping = app.correctStaleRunning();
+  const before = checked.length;
+  app.sessions.get(cards.at(-1).sessionId).seenEventAt = Date.now();
+  gate.resolve(); await Promise.all([first, overlapping]);
+  assert.ok(peak <= 4, `background reads peaked at ${peak}`);
+  assert.ok(before <= 4);
+  assert.equal(checked.length, 179); assert.equal(new Set(checked).size, 179);
+  assert.ok(!checked.includes(cards.at(-1).sessionId));
+  assert.ok([...app.sessions.values()].every(s => !s.checkingStale));
 });
 
 test('child process errors reject pending RPCs and restart only once', async t => {
@@ -3085,6 +3449,152 @@ test('state omits log tails only for terminals the browser already holds in sync
   assert.ok((await stateWith(`${c.id}~~${full.logOffset}`)).logTail.includes('synced output'), 'without a session the disk tail is always sent');
 });
 
+test('state POST carries thousands of known disk revisions and refreshes changed files', async t => {
+  const app = harness(t), c = app.add('disk-revision');
+  const file = path.join(app.root, 'tasks', c.dir, 'session.log');
+  fs.writeFileSync(file, 'first 🙂\n');
+  const first = (await api(app, 'GET', '/api/state')).body.challenges[0];
+  assert.ok(first.streamId, 'disk snapshots need an identity for known-tail suppression');
+  assert.equal(first.logOffset, first.logTail.length);
+  const have = Array.from({ length: 3000 }, (_, i) => `c_absent_${i}~unused~1`);
+  have.push(`${c.id}~${first.streamId}~${first.logOffset}`);
+  const read = async () => {
+    const response = await api(app, 'POST', '/api/state', { have: have.join(',') });
+    assert.equal(response.status, 200); return response.body.challenges[0];
+  };
+  assert.equal((await read()).logTail, '');
+  fs.appendFileSync(file, 'second\n');
+  const grown = await read();
+  assert.equal(grown.logTail, 'first 🙂\nsecond\n'); assert.notEqual(grown.streamId, first.streamId);
+  have[have.length - 1] = `${c.id}~${grown.streamId}~${grown.logOffset}`;
+  assert.equal((await read()).logTail, '');
+  fs.writeFileSync(file, 'replacement\n');
+  const replaced = await read();
+  assert.equal(replaced.logTail, 'replacement\n'); assert.notEqual(replaced.streamId, grown.streamId);
+  fs.unlinkSync(file);
+  const missing = await read();
+  assert.equal(missing.logTail, ''); assert.notEqual(missing.streamId, replaced.streamId);
+  for (const have of [[], {}, 1, null]) assert.equal((await api(app, 'POST', '/api/state', { have })).status, 400);
+  assert.equal((await api(app, 'POST', '/api/state', { have: 'id~disk~1,'.repeat(10000) + 'extra~disk~1' })).status, 400);
+  assert.equal((await api(app, 'POST', '/api/state', { have: '' }, 'wrong')).status, 401);
+});
+
+test('large state responses yield while preserving paired streaming snapshots', async t => {
+  let reads = 0, beforeYield = 0, scheduled = false;
+  const app = harness(t, { fs: { ...fs, statSync(file, ...args) {
+    if (String(file).endsWith('session.log')) {
+      reads++;
+      if (!scheduled) { scheduled = true; setImmediate(() => { beforeYield = reads; }); }
+    }
+    return fs.statSync(file, ...args);
+  } } });
+  for (let i = 0; i < 160; i++) app.store.challenges.push({ ...app.newChallenge('web', 'yield-' + i), status: 'idle' });
+  const c = app.add('tracked-snapshot'); await app.dispatchChallenge(c, true); app.appendDelta(c, 'paired 🙂');
+  const response = await api(app, 'GET', '/api/state');
+  assert.equal(response.status, 200); assert.equal(response.body.challenges.length, 161);
+  assert.ok(beforeYield > 0 && beforeYield < 160, `disk reads before first yield: ${beforeYield}`);
+  const card = response.body.challenges.find(card => card.id === c.id), s = app.sessions.get(c.sessionId);
+  assert.equal(card.logTail, s.rb.tail(8000)); assert.equal(card.logOffset, s.rb.total); assert.equal(card.streamId, s.streamId);
+});
+
+for (const phase of ['session/read', 'session/setModel', 'session/setMode', 'session/send'])
+test('native BUSY during ' + phase + ' rolls back and permits a single retry after draining', async t => {
+  const app = harness(t), c = app.add('native-busy'), original = app.zc.req;
+  await app.dispatchChallenge(c, true); app.turnCompleted(c);
+  app.zc.desktop = { subscribed: new Set([c.sessionId]) };
+  let busy = true, attempts = 0, delivered = 0;
+  app.zc.req = async (method, params) => {
+    if (busy && method === phase && method !== 'session/send') throw Object.assign(new Error('not sent'), { code: 'BUSY', status: 503 });
+    if (method === 'session/send') {
+      attempts++;
+      if (busy && phase === method) throw Object.assign(new Error('not sent'), { code: 'BUSY', status: 503 });
+      delivered++;
+    }
+    return original(method, params);
+  };
+  await assert.rejects(app.feedChallenge(c, 'fixture message'), error => error.status === 503 && !error.deliveryUncertain);
+  assert.equal(c.status, 'idle'); assert.equal(app.sessions.get(c.sessionId).turnOpen, false); assert.equal(delivered, 0);
+  busy = false; await app.feedChallenge(c, 'fixture message');
+  assert.equal(attempts, phase === 'session/send' ? 2 : 1); assert.equal(delivered, 1); assert.equal(c.status, 'running');
+});
+
+test('state admission bounds incomplete readers and releases them after disconnect', async t => {
+  const app = harness(t);
+  await api(app, 'GET', '/api/state');
+  let admitted = 0;
+  app.server.on('request', req => { if (req.method === 'POST' && req.url === '/api/state') admitted++; });
+  const pending = Array.from({ length: 16 }, () => delayedBody(app, 'POST', '/api/state', '{"have":"'));
+  const settled = Promise.allSettled(pending.map(item => item.response));
+  try {
+    for (let i = 0; i < 100 && admitted < 16; i++) await new Promise(resolve => setTimeout(resolve, 5));
+    assert.equal(admitted, 16);
+    assert.equal((await api(app, 'GET', '/api/state')).status, 503);
+    assert.equal((await api(app, 'GET', '/favicon.ico')).status, 204, 'control endpoints keep serving');
+  } finally { for (const item of pending) item.request.destroy(); await settled; }
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal((await api(app, 'GET', '/api/state')).status, 200);
+});
+
+test('token reset immediately releases incomplete old-token state readers', async t => {
+  const app = harness(t); await api(app, 'GET', '/api/state');
+  let admitted = 0;
+  app.server.on('request', req => { if (req.method === 'POST' && req.url === '/api/state') admitted++; });
+  const pending = Array.from({ length: 16 }, () => delayedBody(app, 'POST', '/api/state', '{"have":"'));
+  const settled = Promise.allSettled(pending.map(item => item.response));
+  try {
+    for (let i = 0; i < 100 && admitted < 16; i++) await new Promise(resolve => setTimeout(resolve, 5));
+    assert.equal(admitted, 16);
+    assert.equal((await api(app, 'POST', '/api/config/reset-token')).status, 200);
+    assert.equal((await api(app, 'GET', '/api/state')).status, 200);
+  } finally { for (const item of pending) item.request.destroy(); await settled; }
+});
+
+for (const logText of ['log line\n'.repeat(10000), 'p'.repeat(60000) + '🙂' + 'x'.repeat(7999)])
+test('released terminal trackers preserve stream identity including Unicode tail boundaries ' + logText.length, async t => {
+  const app = harness(t), c = app.add('release-stream');
+  await app.dispatchChallenge(c, true); app.turnCompleted(c);
+  app.appendDelta(c, logText); app.setStatus(c, 'failed');
+  const live = (await api(app, 'GET', '/api/state')).body.challenges[0];
+  app.flushAllLogs(); app.flushAllLogs();
+  assert.equal(app.sessions.has(c.sessionId), false);
+  const disk = (await api(app, 'GET', '/api/state')).body.challenges[0];
+  assert.equal(disk.streamId, live.streamId); assert.equal(disk.logOffset, live.logOffset);
+  assert.equal(disk.logTail, live.logTail.replace(/^[\uDC00-\uDFFF]/, ''));
+  assert.equal((await api(app, 'POST', '/api/state', { have: `${c.id}~${live.streamId}~${live.logOffset}` })).body.challenges[0].logTail, '');
+  fs.appendFileSync(path.join(app.root, 'tasks', c.dir, 'session.log'), 'external append\n');
+  const changed = (await api(app, 'GET', '/api/state')).body.challenges[0];
+  assert.notEqual(changed.streamId, live.streamId); assert.ok(changed.logTail.endsWith('external append\n'));
+});
+
+test('large state stops building on disconnect or token revocation and releases capacity', async t => {
+  let reads = 0, revoke = false;
+  const app = harness(t, { fs: { ...fs, statSync(file, ...args) {
+    if (String(file).endsWith('session.log')) {
+      reads++;
+      if (revoke) { revoke = false; app.store.config.token = ''; }
+    }
+    return fs.statSync(file, ...args);
+  } } });
+  for (let i = 0; i < 1000; i++) app.store.challenges.push({ ...app.newChallenge('web', 'cancel-' + i), status: 'idle' });
+  await new Promise(resolve => app.server.listen(0, '127.0.0.1', resolve));
+  const token = app.store.config.token;
+  const request = abort => new Promise((resolve, reject) => {
+    const req = http.get({ host: '127.0.0.1', port: app.server.address().port, path: '/api/state',
+      headers: { Authorization: 'Bearer ' + token } }, res => {
+      res.on('data', () => { if (abort) req.destroy(); });
+      res.on('error', () => {}); res.on('close', resolve);
+    });
+    req.on('error', reject);
+  });
+  await request(true); await new Promise(resolve => setTimeout(resolve, 20));
+  assert.ok(reads < 1000, `disconnect performed ${reads} disk reads`);
+  reads = 0; revoke = true;
+  await request(false);
+  assert.ok(reads > 0 && reads < 1000, `revoked reader performed ${reads} disk reads`);
+  app.store.config.token = token;
+  assert.equal((await api(app, 'HEAD', '/api/state')).status, 200);
+});
+
 test('restarted state cannot trigger stale correction before reconcile finishes', t => {
   const app = harness(t);
   const c = app.add('last-run');
@@ -3588,28 +4098,61 @@ function rawGet(app, path) {
   });
 }
 
+test('links carry a derived read-only token that opens only stream and download routes', async t => {
+  const app = harness(t), c = app.add('link-token');
+  fs.writeFileSync(path.join(app.root, 'tasks', c.dir, 'session.log'), 'log body\n');
+  await new Promise(resolve => app.server.listen(0, '127.0.0.1', resolve));
+  const token = app.store.config.token;
+  const state = await api(app, 'POST', '/api/state', {});
+  const link = state.body.linkToken;
+  assert.ok(link && link !== token, 'state publishes a distinct link token');
+  assert.equal(await rawGet(app, `/api/challenges/${c.id}/log?token=` + encodeURIComponent(link)), 200, 'downloads accept the link token');
+  assert.equal(await rawGet(app, '/api/state?token=' + encodeURIComponent(link)), 401, 'the link token cannot read full state');
+  assert.equal(await rawGet(app, '/api/config?token=' + encodeURIComponent(link)), 401, 'the link token cannot read configuration');
+  assert.equal(await rawGet(app, `/api/challenges/${c.id}/log?token=` + encodeURIComponent(token)), 401, 'the admin token never travels in a URL');
+  assert.equal(await rawGet(app, '/api/state'), 401, 'no token at all is rejected');
+  const write = await new Promise((resolve, reject) => {
+    const request = http.request({ host: '127.0.0.1', port: app.server.address().port, method: 'POST',
+      path: '/api/challenges?token=' + encodeURIComponent(link) }, res => { res.resume(); resolve([res.statusCode, res.headers.connection]); });
+    request.on('error', reject); request.end('{"boardId":"web","title":"query-token-write"}');
+  });
+  assert.deepEqual(write, [401, 'close'], 'a link token cannot authorize writes and the unauthenticated connection is closed');
+  assert.ok(!app.store.challenges.some(x => x.title === 'query-token-write'));
+  const reset = await api(app, 'POST', '/api/config/reset-token');
+  assert.ok(reset.body.linkToken && reset.body.linkToken !== link, 'rotating the token rotates the link token');
+  assert.equal(await rawGet(app, `/api/challenges/${c.id}/log?token=` + encodeURIComponent(link)), 401);
+});
+
+test('an upload named as an 8.3 alias of an existing file is refused', { skip: process.platform !== 'win32' }, async t => {
+  const app = harness(t), c = app.add('short-alias');
+  const dir = path.join(app.root, 'tasks', c.dir), target = path.join(dir, 'meta.json');
+  const original = fs.readFileSync(target, 'utf8');
+  const short = require('node:child_process').execSync(`cmd /c for %I in ("${target}") do @echo %~snxI`, { encoding: 'utf8' }).trim();
+  if (!short || short.toLowerCase() === 'meta.json') { t.skip('8.3 names are disabled on this volume'); return; }
+  const response = await api(app, 'PUT', `/api/challenges/${c.id}/attachments?name=${encodeURIComponent(short)}`, 'overwrite');
+  assert.equal(response.status, 400);
+  assert.equal(fs.readFileSync(target, 'utf8'), original);
+});
+
 test('the query token authenticates exactly like the bearer header', async t => {
   const app = harness(t);
   await new Promise(resolve => app.server.listen(0, '127.0.0.1', resolve));
-  const token = app.store.config.token;
-  assert.equal(await rawGet(app, '/api/state?token=' + encodeURIComponent(token)), 200, 'the browser sends its token as a query parameter');
-  assert.equal(await rawGet(app, '/api/state'), 401, 'no token at all is rejected');
-  assert.equal(await rawGet(app, '/api/state?token=deadbeef'), 401, 'a wrong query token is rejected');
-  const write = await new Promise((resolve, reject) => {
-    const request = http.request({ host: '127.0.0.1', port: app.server.address().port, method: 'POST',
-      path: '/api/challenges?token=' + encodeURIComponent(token) }, res => { res.resume(); resolve(res.statusCode); });
-    request.on('error', reject); request.end('{"boardId":"web","title":"query-token-write"}');
+  const link = (await api(app, 'POST', '/api/state', {})).body.linkToken;
+  assert.equal(await rawGet(app, '/api/stream?token=deadbeef'), 401, 'a wrong query token is rejected');
+  const ok = await new Promise((resolve, reject) => {
+    const request = http.get({ host: '127.0.0.1', port: app.server.address().port, path: '/api/stream?token=' + encodeURIComponent(link) },
+      res => { resolve(res.statusCode); res.destroy(); });
+    request.on('error', error => error.code === 'ECONNRESET' ? null : reject(error));
   });
-  assert.equal(write, 401, 'a token copied from a download link cannot authorize writes');
-  assert.ok(!app.store.challenges.some(c => c.title === 'query-token-write'));
+  assert.equal(ok, 200, 'EventSource authenticates with the link token');
 });
 
 test('a live SSE stream delivers events and forgets a closed client', async t => {
   const app = harness(t);
   await new Promise(resolve => app.server.listen(0, '127.0.0.1', resolve));
-  const chunks = [];
+  const chunks = [], link = (await api(app, 'POST', '/api/state', {})).body.linkToken;
   const request = http.get({ host: '127.0.0.1', port: app.server.address().port,
-    path: '/api/stream?token=' + encodeURIComponent(app.store.config.token) }, res => {
+    path: '/api/stream?token=' + encodeURIComponent(link) }, res => {
     assert.equal(res.statusCode, 200);
     assert.match(res.headers['content-type'], /text\/event-stream/);
     res.on('data', data => chunks.push(data.toString('utf8')));
@@ -4216,7 +4759,7 @@ test('remote turns frame the full prompt and keep the cancellation channel open'
   const prompt = JSON.parse(input);
   assert.equal(typeof prompt, 'string'); assert.ok(prompt.includes(c.title));
   assert.equal(run.proc.stdin.writableEnded, false);
-  assert.match(run.proc.args.at(-1), /exec python3 -u -c/);
+  assert.match(run.proc.args.at(-1), /exec python3 -I -u -c/);
   await app.stopChallenge(c);
   assert.equal(run.proc.killed, true);
 });

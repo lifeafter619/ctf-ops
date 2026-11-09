@@ -488,6 +488,8 @@ function toast(msg, kind) {
   setTimeout(() => { t.style.opacity = '0'; t.style.transition = 'opacity .3s'; setTimeout(() => t.remove(), 320); }, kind === 'err' ? 5200 : 3200);
 }
 
+// 链接(SSE/下载)只带服务端派生的只读令牌;旧版服务端未提供时回退主令牌
+const linkAuth = () => encodeURIComponent(ST?.linkToken || TOKEN);
 async function api(method, path, body, raw, headers) {
   const token = TOKEN;
   const opt = { method, headers: { 'Authorization': 'Bearer ' + token, ...headers } };
@@ -550,7 +552,7 @@ $('#health-retry').onclick = () => runAction($('#health-retry'), async () => {
 function connectSSE() {
   if (sse) sse.close();
   streamConnected = false; streamFailed = false; updateHealth();
-  sse = new EventSource('/api/stream?token=' + encodeURIComponent(TOKEN));
+  sse = new EventSource('/api/stream?token=' + linkAuth());
   sse.onopen = () => { streamConnected = true; streamFailed = false; updateHealth(); fetchStateSoon(); };
   sse.onerror = () => { streamConnected = false; streamFailed = true; updateHealth(); $('#connection-label').textContent = '连接已断开，自动重连'; fetchStateSoon(); };
   sse.onmessage = ev => {
@@ -558,31 +560,39 @@ function connectSSE() {
     try { handleSSE(m); } catch (e) { console.error('[sse]', m.type, e); }
   };
 }
+let statusFilterFrame = 0;
+function refreshStatusSummary() {
+  updateStats(); // 计数与标签标题即时更新;筛选每帧最多一次,后台标签页暂停的帧在切回时补上
+  if (!statusFilterFrame) statusFilterFrame = requestAnimationFrame(() => { statusFilterFrame = 0; applyTaskFilters(); });
+}
 function handleSSE(m) {
   const c = challengesById.get(m.challengeId);
   if (c && (m.type === 'status' || m.type === 'flag' || m.type === 'stall')) {
     liveRevisions.set(c.id, ++liveRevision);
-    if (m.sessionId && m.sessionId !== c.sessionId) { c.sessionId = m.sessionId; c.flag = null; }
+    if (m.sessionId && m.sessionId !== c.sessionId) { c.sessionId = m.sessionId; c.flag = null; delete c._stallNotified; }
   }
   if (m.type === 'delta' && c) receiveDelta(c, m);
   else if (m.type === 'status' && c) {
-    const fresh = m.alert && m.alert.t !== c.alert?.t;
+    // 已关闭的提醒可能被关闭请求落地前的状态事件带回,不再重复提示
+    const dismissed = m.alert && m.alert.t === c._dismissedT;
+    const fresh = m.alert && m.alert.t !== c.alert?.t && !dismissed;
     c.status = m.data; c.turnActive = m.active ?? m.data === 'running'; if (m.data !== 'queued') delete c.queuePos;
-    if ('alert' in m) c.alert = m.alert;
+    if (!c.turnActive) delete c._stallNotified;
+    if ('alert' in m && !dismissed) c.alert = m.alert;
     if (m.data === 'running' || (!c.turnActive && c.status !== 'running')) c.stall = null; // 服务端进入 running 即清除卡住
-    refreshCardShell(c); updateStats(); applyTaskFilters(); fetchStateSoon();
+    refreshCardShell(c); refreshStatusSummary(); fetchStateSoon();
     if (fresh) notify(c, alertText(m.alert));
   }
   else if (m.type === 'stall' && c) {
     // 同一回合内同类卡住只提醒一次:事件间隔长于检测窗口时卡住会反复清除/重设
     const fresh = m.data && m.data.kind !== c.stall?.kind && !(c._stallNotified?.kind === m.data.kind && c._stallNotified.sid === c.sessionId && c._stallNotified.status === c.status);
     if (fresh) c._stallNotified = { kind: m.data.kind, sid: c.sessionId, status: c.status };
-    c.stall = m.data; refreshCardShell(c); updateStats();
+    c.stall = m.data; refreshCardShell(c); refreshStatusSummary();
     if (fresh) notify(c, stallText(m.data), 'warn');
   }
   else if (m.type === 'flag' && c) {
     c.flag = m.data; c.status = 'solved'; c.turnActive = m.active ?? c.turnActive;
-    refreshCardShell(c); updateStats(); applyTaskFilters(); fetchStateSoon();
+    refreshCardShell(c); refreshStatusSummary(); fetchStateSoon();
   }
   else if (m.type === 'candidate' && c) { fetchStateSoon(); notify(c, '有待确认的 flag', 'ok'); }
   else if (m.type === 'suspect' && c) { termMark(c, 'sus', m.data); toast('疑似 flag [' + c.title + ']: ' + m.data); }
@@ -606,17 +616,17 @@ function fetchState(fresh = false) {
   return stateRequest;
 }
 // 已同步的终端只报偏移,服务端省掉重复的日志尾(大题量时刷新体积降一个数量级)
-function haveHeader() {
+function knownLogs() {
   const parts = [];
   for (const [id, t] of terms) {
     if (!t.items.length || !challengesById.has(id)) continue;
     parts.push(id + '~' + (t.streamId || '') + '~' + (t.offset || 0));
-    if (parts.length >= 200) break; // 约 6KB,远低于 Node 16KB 请求头上限
+    if (parts.length >= 10000) break; // shortcut: cap request memory; larger boards still receive omitted tails correctly.
   }
-  return parts.length ? { 'X-Have': parts.join(',') } : undefined;
+  return parts.join(',');
 }
 async function loadState(revision) {
-  const next = await api('GET', '/api/state', undefined, undefined, haveHeader());
+  const next = await api('POST', '/api/state', { have: knownLogs() });
   const oldBoards = new Map((ST?.boards || []).map(b => [b.id, b]));
   const oldChallenges = new Map((ST?.challenges || []).map(c => [c.id, c]));
   let rolledBackBoardFields = false;
@@ -662,6 +672,7 @@ async function loadState(revision) {
   syncBoards(); updateStats();
   for (const c of ST.challenges) {
     pruneEdits(c);
+    if (!isRunning(c)) delete c._stallNotified;
     syncTermSnapshot(c);
     if (c.logTail && !terms.has(c.id)) ensureTerm(c); // 收进终端缓冲,下次刷新即可报"已同步"
   }
@@ -1365,7 +1376,7 @@ async function writeField(c, patch, submitted) {
     if (challengesById.get(c.id) !== c) return false;
     const live = (liveRevisions.get(c.id) || 0) > requestRevision ? {
       status: c.status, flag: c.flag, turnActive: c.turnActive, sessionId: c.sessionId,
-      queuePos: c.queuePos, streamId: c.streamId, logOffset: c.logOffset,
+      queuePos: c.queuePos, streamId: c.streamId, logOffset: c.logOffset, alert: c.alert, stall: c.stall,
     } : null;
     Object.assign(c, r.challenge, live);
     const edits = savedEdits.get(c.id) || new Map(), revision = ++liveRevision;
@@ -1447,10 +1458,10 @@ const canFeed = c => !continuationBlocked(c) && !c.turnActive && !['draft', 'que
 // 运行中也能输入:发送 = 先中断当前回合,再在同一会话发新指令
 const canRedirect = c => !continuationBlocked(c) && isRunning(c) && !!c.sessionId;
 async function doFeed(c) {
-  if (els.get(c.id)?._feeding) return;
-  const inp = els.get(c.id)?.querySelector('.feedrow input');
-  const text = inp?.value.trim(); if (!text || inp.disabled) return;
-  const card = els.get(c.id); card._feeding = true; refreshCardShell(c);
+  const card = els.get(c.id), inp = card?.querySelector('.feedrow input');
+  const text = inp?.value.trim(); if (!text || inp.disabled || card._feeding) return;
+  // 回车即清空并保持焦点(只读而非禁用),失败放回原文;终端的 ▶ 续喂 行由服务端在送达后推送
+  card._feeding = text; inp.value = ''; refreshCardShell(c);
   const redirect = isRunning(c);
   try {
     await waitForEdits(c);
@@ -1458,11 +1469,11 @@ async function doFeed(c) {
       if (!canRedirect(c)) throw new Error('会话状态已变化，请稍后重试');
       await api('POST', `/api/challenges/${c.id}/stop`);
     } else if (!canFeed(c)) throw new Error('会话状态已变化，请等待回合结束或重新派发');
-    await api('POST', `/api/challenges/${c.id}/message`, { text }); inp.value = '';
+    await api('POST', `/api/challenges/${c.id}/message`, { text });
     if (redirect) toast('已中断并发送新指令：' + c.title, 'ok');
   }
-  catch (e) { toast(e.message, 'err'); }
-  finally { card._feeding = false; refreshCardShell(c); await fetchState(true).catch(e => toast(e.message, 'err')); }
+  catch (e) { if (!inp.value) inp.value = text; toast(e.message, 'err'); }
+  finally { card._feeding = false; refreshCardShell(c); fetchStateSoon(); } // SSE 已推状态;这里只兜底一次合并刷新
 }
 
 /* ---- 中断提醒 ---- */
@@ -1501,9 +1512,22 @@ function renderAlert(c, card) {
   }
 }
 async function dismissAlert(c) {
-  const alert = c.alert; c.alert = null; refreshCardShell(c); updateStats();
-  try { await api('PUT', '/api/challenges/' + c.id, { alert: null }); }
-  catch (e) { if (!c.alert) c.alert = alert; refreshCardShell(c); updateStats(); toast(e.message, 'err'); }
+  const alert = c.alert; if (!alert) return;
+  const { sessionId, status } = c;
+  const revision = ++liveRevision;
+  liveRevisions.set(c.id, revision);
+  const current = () => challengesById.get(c.id) === c && liveRevisions.get(c.id) === revision
+    && c.sessionId === sessionId && c.status === status && !isRunning(c) && (!c.alert || c.alert.t === alert.t);
+  c.alert = null; c._dismissedT = alert.t; refreshCardShell(c); refreshStatusSummary();
+  try {
+    await api('PUT', '/api/challenges/' + c.id, { alert: null, alertAt: alert.t });
+    if (current()) c.alert = null;
+  } catch (e) { delete c._dismissedT; if (current()) c.alert = alert; toast(e.message, 'err'); }
+  finally {
+    if (current()) liveRevisions.set(c.id, ++liveRevision);
+    if (challengesById.get(c.id) === c) { refreshCardShell(c); refreshStatusSummary(); }
+    fetchStateSoon();
+  }
 }
 
 /* ---- 卡片状态刷新(仅就地更新,不重建 DOM) ---- */
@@ -1530,7 +1554,7 @@ function refreshCardShell(c) {
   if (document.activeElement !== boardSelect) boardSelect.value = editedValue(c, 'boardId', c.boardId);
   boardSelect.disabled = !!(c.turnActive || c.status === 'running' || c.status === 'queued' || card._dispatching);
   const logLink = card.querySelector('[name=download-log]');
-  logLink.href = `/api/challenges/${c.id}/log?token=${encodeURIComponent(TOKEN)}`;
+  logLink.href = `/api/challenges/${c.id}/log?token=${linkAuth()}`;
   logLink.title = c.logError || '下载完整会话日志';
   logLink.textContent = c.logError ? '日志不可读' : '下载日志';
   const warning = card.querySelector('.log-warning');
@@ -1604,11 +1628,11 @@ function refreshCardShell(c) {
   }
   // 附件(内容未变不重建,避免状态刷新打断悬停/选中)
   const ar = detail.querySelector('.attrow');
-  const attSig = JSON.stringify([TOKEN, (c.attachments || []).map((a, i) => [i, a.origName, a.size, a.diskPath])]);
+  const attSig = JSON.stringify([linkAuth(), (c.attachments || []).map((a, i) => [i, a.origName, a.size, a.diskPath])]);
   if (ar.dataset.sig !== attSig) {
     ar.dataset.sig = attSig;
     ar.innerHTML = (c.attachments || []).map((a, i) =>
-      `<span class="att" title="${esc(a.diskPath)} (${fmtSize(a.size)})"><a href="/api/challenges/${c.id}/attachments/${i}?token=${encodeURIComponent(TOKEN)}&amp;name=${encodeURIComponent(a.origName)}" download>${esc(a.origName)}</a><button class="x" data-i="${i}" data-name="${esc(a.origName)}" aria-label="删除 ${esc(a.origName)}">✕</button></span>`).join('');
+      `<span class="att" title="${esc(a.diskPath)} (${fmtSize(a.size)})"><a href="/api/challenges/${c.id}/attachments/${i}?token=${linkAuth()}&amp;name=${encodeURIComponent(a.origName)}" download>${esc(a.origName)}</a><button class="x" data-i="${i}" data-name="${esc(a.origName)}" aria-label="删除 ${esc(a.origName)}">✕</button></span>`).join('');
     ar.querySelectorAll('.x').forEach(x => x.onclick = e => {
       e.stopPropagation();
       if (card._deletingAttachment) return;
@@ -1696,11 +1720,12 @@ function refreshCardShell(c) {
   stopBtn.textContent = queued ? '取消排队' : '中断';
   stopBtn.title = queued ? '移出队列，恢复排队前状态' : '中断当前回合；会话保留，可继续续喂';
   const interrupted = c.status === 'interrupted' && !(c.executor && c.executor !== 'local' && c.remoteSession?.id);
-  feedInp.disabled = !(canFeed(c) || canRedirect(c)) || card._feeding || attachmentsPending(c);
-  feedInp.placeholder = continuationBlocked(c) || (running ? '输入新指令，回车 = 中断当前回合并发送' : queued ? '排队中…' : interrupted ? '会话已丢失 · 请重新派发' :
+  feedInp.disabled = (!card._feeding && !(canFeed(c) || canRedirect(c))) || attachmentsPending(c);
+  feedInp.readOnly = !!card._feeding;
+  feedInp.placeholder = card._feeding ? '发送中：' + card._feeding.slice(0, 60) : continuationBlocked(c) || (running ? '输入新指令，回车 = 中断当前回合并发送' : queued ? '排队中…' : interrupted ? '会话已丢失 · 请重新派发' :
     c.status === 'draft' ? '派发后可在此续喂' : '续喂一句话，如：靶机已开放 nc 1.2.3.4 9999');
   const send = card.querySelector('[name=send]');
-  send.disabled = feedInp.disabled; send.textContent = running ? '中断并发送' : '发送';
+  send.disabled = feedInp.disabled || !!card._feeding; send.textContent = card._feeding ? '发送中…' : running ? '中断并发送' : '发送';
 
   // 终端摘要行
   const t = terms.get(c.id);
@@ -2423,6 +2448,7 @@ function renderSysTab(body) {
     if (version !== authVersion) return;
     authVersion++;
     TOKEN = r.token; localStorage.setItem('ops-token', TOKEN);
+    if (ST) ST.linkToken = r.linkToken;
     $('#boot').classList.remove('show');
     s1.querySelector('[name=tk]').value = TOKEN.slice(0, 4) + '…' + TOKEN.slice(-4);
     toast('令牌已重置', 'ok'); connectSSE();

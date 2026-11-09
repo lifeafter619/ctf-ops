@@ -76,6 +76,8 @@ async function run() {
       result.checks += maintenance.checks; result.failures.push(...maintenance.failures);
       const workspace = await require('./ui-workspace-check.cjs')(page);
       result.checks += workspace.checks; result.failures.push(...workspace.failures);
+      const alerts = await require('./ui-alert-check.cjs')(page);
+      result.checks += alerts.checks; result.failures.push(...alerts.failures);
     }
   }
   catch (error) { thrown = error; }

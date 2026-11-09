@@ -17,7 +17,7 @@ done
 
 echo
 echo "== python 库 (native) =="
-python - <<'PY' 2>/dev/null || echo "python 不可用"
+python -P - <<'PY' 2>/dev/null || echo "python 不可用"
 import importlib.metadata as md
 for n in ["pwntools","pycryptodome","sympy","z3-solver","gmpy2","angr","capstone","unicorn",
           "lief","pefile","pyelftools","pillow","httpx","pyjwt","web3","volatility3",

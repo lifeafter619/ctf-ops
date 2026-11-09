@@ -96,7 +96,7 @@ if command -v cygpath >/dev/null 2>&1; then
   OUTDIR="$(cygpath -am "$OUTDIR")"
   SCRIPT_PATH="$(cygpath -am "$SCRIPT_PATH")"
 fi
-OUTDIR="$(python -X utf8 - "$STATE_DIR" "$OUTDIR" "$SCRIPT_PATH" <<'PY'
+OUTDIR="$(python -I -X utf8 - "$STATE_DIR" "$OUTDIR" "$SCRIPT_PATH" <<'PY'
 from pathlib import Path
 import os
 import sys

@@ -530,6 +530,23 @@ async (page) => {
     finally { window.fetch = original; }
   });
   check(failedFeedRefresh, 'continuation controls must recover even when the post-send state refresh fails');
+  const optimisticFeed = await page.evaluate(async () => {
+    const original = window.fetch, c = ST.challenges[1], card = els.get(c.id), input = card.querySelector('.feedrow input');
+    c.status = 'idle'; c.turnActive = false; refreshCardShell(c);
+    let release;
+    window.fetch = (url, options) => url.endsWith('/message') ? new Promise(resolve => { release = resolve; }) : original(url, options);
+    try {
+      input.focus(); input.value = 'optimistic follow-up';
+      const pending = doFeed(c);
+      await new Promise(resolve => setTimeout(resolve, 0));
+      const during = input.value === '' && input.readOnly && !input.disabled && document.activeElement === input
+        && input.placeholder.includes('optimistic follow-up') && card.querySelector('[name=send]').disabled;
+      release(new Response('{"error":"fixture refused"}', { status: 502, headers: { 'Content-Type': 'application/json' } }));
+      await pending;
+      return during && input.value === 'optimistic follow-up' && !input.readOnly && document.activeElement === input;
+    } finally { window.fetch = original; input.value = ''; }
+  });
+  check(optimisticFeed, 'sending clears the input at once, keeps keyboard focus, and restores the text if the send fails');
   await page.evaluate(() => fetchState());
   const sourceAttachments = [...streamTask.attachments];
   streamTask.attachments = [{ origName: 'first.zip', diskPath: 'tasks/misc/first.zip', size: 5 },

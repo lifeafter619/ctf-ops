@@ -6,7 +6,7 @@ class DesktopClient {
   constructor({ port = 9231, onNotification = () => {}, onClose = () => {} } = {}) {
     if (!Number.isInteger(port) || port < 1024 || port > 65535) throw new Error('Invalid desktop port');
     this.port = port; this.onNotification = onNotification; this.onClose = onClose;
-    this.pending = new Map(); this.workspaces = new Map(); this.aliases = new Map(); this.serial = 0;
+    this.pending = new Map(); this.workspaces = new Map(); this.aliases = new Map(); this.subscribed = new Set(); this.serial = 0;
     this.binding = 'ctfOps_' + randomUUID().replaceAll('-', '');
   }
   async connect() {
@@ -25,21 +25,37 @@ class DesktopClient {
     });
     this.socket.addEventListener('message', event => this.receive(event.data));
     this.socket.addEventListener('close', () => {
+      clearInterval(this.heartbeat);
       for (const request of this.pending.values()) { clearTimeout(request.timer); request.reject(Object.assign(new Error('zcode desktop disconnected'), { code: 'PROC_DOWN' })); }
-      this.pending.clear(); this.onClose();
+      this.pending.clear(); this.subscribed.clear(); this.onClose();
     });
     await this.call('Runtime.enable');
     await this.call('Runtime.addBinding', { name: this.binding });
     await this.evaluate(`(${installDesktopBridge.toString()})(${JSON.stringify(this.binding)})`);
+    this.startHeartbeat();
     return this;
   }
+  // One slow renderer frame must not tear down every native session: any CDP traffic proves liveness,
+  // and the connection closes only after three consecutive silent intervals with failed heartbeats.
+  startHeartbeat() {
+    let missed = 0;
+    this.heartbeat = setInterval(() => {
+      if (this.alive) missed = 0;
+      this.alive = false;
+      this.evaluate(`globalThis.__ctfOpsDesktopClients.get(${JSON.stringify(this.binding)}).touch()`, 5000)
+        .then(() => { missed = 0; }, () => { if (++missed >= 3) this.socket?.close(); });
+    }, 30000);
+    this.heartbeat.unref();
+  }
   receive(raw) {
+    this.alive = true;
     let message;
     try { if (typeof raw !== 'string' || raw.length > 16 * 1024 * 1024) return; message = JSON.parse(raw); } catch { return; }
     if (message.id != null) {
       const request = this.pending.get(message.id); if (!request) return;
       this.pending.delete(message.id); clearTimeout(request.timer);
-      if (message.error) request.reject(new Error(message.error.message)); else request.resolve(message.result);
+      if (message.error) request.reject(Object.assign(new Error(message.error.message), { code: 'CDP_ERROR', cdpCode: message.error.code }));
+      else request.resolve(message.result);
     } else if (message.method === 'Runtime.bindingCalled' && message.params?.name === this.binding) {
       try {
         const event = JSON.parse(message.params.payload);
@@ -52,7 +68,8 @@ class DesktopClient {
   }
   call(method, params = {}, timeout = 30000) {
     if (this.socket?.readyState !== WebSocket.OPEN) return Promise.reject(Object.assign(new Error('zcode desktop is not connected'), { code: 'PROC_DOWN' }));
-    if (this.pending.size >= 128) return Promise.reject(new Error('Too many pending desktop requests'));
+    if (this.pending.size >= 128 || this.socket.bufferedAmount > 4 * 1024 * 1024)
+      return Promise.reject(Object.assign(new Error('桌面连接繁忙，请稍后重试；本次请求尚未发送'), { code: 'BUSY', status: 503 }));
     return new Promise((resolve, reject) => {
       const id = ++this.serial;
       const timer = setTimeout(() => { this.pending.delete(id); reject(Object.assign(new Error(`${method} timed out`), { code: 'TIMEOUT' })); }, timeout);
@@ -75,12 +92,29 @@ class DesktopClient {
       params = { ...params, sessionId: workspace.nativeSessionId };
       this.workspaces.set(params.sessionId, workspace);
     }
-    const result = await this.evaluate(`globalThis.__ctfOpsDesktop.request(${JSON.stringify({ method, params, workspace })})`, timeout);
+    const result = await this.evaluate(`globalThis.__ctfOpsDesktopClients.get(${JSON.stringify(this.binding)}).request(${JSON.stringify({ method, params, workspace })})`, timeout);
     if (result?.result?.session?.sessionId) this.workspaces.set(result.result.session.sessionId, workspace);
+    if (!result?.error && method === 'session/subscribe') this.subscribed.add(params.sessionId);
+    if (!result?.error && method === 'session/unsubscribe') this.subscribed.delete(params.sessionId);
     return result;
   }
   models(workspace) { return this.request('provider/models', {}, workspace); }
-  close() { this.socket?.close(); }
+  async forget(sessionId) {
+    const workspace = this.workspaces.get(sessionId), nativeId = workspace?.nativeSessionId || sessionId;
+    try { if (workspace && this.socket?.readyState === WebSocket.OPEN) await this.request('session/unsubscribe', { sessionId }, workspace, 3000); }
+    finally {
+      this.subscribed.delete(nativeId); this.workspaces.delete(sessionId); this.workspaces.delete(nativeId); this.aliases.delete(nativeId);
+    }
+  }
+  async close() {
+    clearInterval(this.heartbeat);
+    try {
+      if (this.socket?.readyState === WebSocket.OPEN) {
+        await this.evaluate(`globalThis.__ctfOpsDesktopClients?.get(${JSON.stringify(this.binding)})?.dispose()`, 1000);
+        await this.call('Runtime.removeBinding', { name: this.binding }, 1000);
+      }
+    } catch {} finally { this.socket?.close(); this.subscribed.clear(); this.workspaces.clear(); this.aliases.clear(); }
+  }
 }
 
 async function installDesktopBridge(binding) {
@@ -91,8 +125,11 @@ async function installDesktopBridge(binding) {
   const module = await import(resource);
   const store = Object.values(module).find(x => typeof x?.getState === 'function' && Object.hasOwn(x.getState(), 'baseServices'));
   if (!store?.getState().baseServices?.zcodeAgentService) throw new Error('zcode native services are not ready');
-  globalThis.__ctfOpsDesktop?.dispose();
+  globalThis.__ctfOpsDesktopClients ||= new Map();
+  const clients = globalThis.__ctfOpsDesktopClients;
+  clients.get(binding)?.dispose();
   const subscriptions = new Map();
+  let lease;
   const servicesFor = workspace => {
     const state = store.getState();
     if (!workspace.workspaceIdentity && !workspace.remote) return state.baseServices;
@@ -110,9 +147,15 @@ async function installDesktopBridge(binding) {
     'session/close': 'closeSession', 'session/stop': 'stopSessionRuntime',
     'provider/testModelConnectivity': 'testModelConnectivity', 'session/lifecycle/ensureReady': 'ensureSessionReady',
   };
-  globalThis.__ctfOpsDesktop = {
-    dispose() { for (const s of subscriptions.values()) s.dispose(); subscriptions.clear(); },
+  clients.set(binding, {
+    touch() { clearTimeout(lease); lease = setTimeout(() => clients.get(binding)?.dispose(), 90000); },
+    dispose() { clearTimeout(lease); for (const s of subscriptions.values()) s.listener.dispose(); subscriptions.clear(); clients.delete(binding); },
     async request({ method, params, workspace }) {
+      this.touch();
+      if (method === 'session/unsubscribe') {
+        subscriptions.get(params.sessionId)?.listener.dispose(); subscriptions.delete(params.sessionId);
+        return { result: {} };
+      }
       const services = servicesFor(workspace), agent = services.zcodeAgentService;
       const args = { ...workspace, ...params }; delete args.workspace; delete args.workspaceKey;
       delete args.remote; delete args.nativeSessionId;
@@ -129,26 +172,52 @@ async function installDesktopBridge(binding) {
           return { result: { messages, hasMore: history.hasMore } };
         }
         if (method === 'session/subscribe') {
-          subscriptions.get(args.sessionId)?.dispose();
-          subscriptions.set(args.sessionId, agent.onDynamicSessionEvent({ ...args, deliveryKind: 'desktop-continuous' })(message => {
+          const prior = subscriptions.get(args.sessionId), refresh = args.refresh;
+          delete args.refresh;
+          if (prior?.agent === agent && !refresh) return { result: { sessionId: args.sessionId } };
+          prior?.listener.dispose();
+          let activityAt = 0;
+          const listener = agent.onDynamicSessionEvent({ ...args, deliveryKind: 'desktop-continuous' })(message => {
             if (message.type !== 'session.event') return;
             const event = message.event;
+            // Mode/model changes from any client invalidate the console's cached settings for this session.
+            if (event.type === 'session.updated' && event.payload && ('mode' in event.payload || 'modelSelection' in event.payload)) {
+              globalThis[binding](JSON.stringify({ method: 'session/event', params: { type: 'settings', sessionId: args.sessionId } }));
+              return;
+            }
             // Desktop retains the full conversation; the console receives only public output and turn boundaries.
-            if (event.type === 'model.streaming' && event.payload?.kind !== 'text_delta') return;
-            if (!['model.streaming', 'turn.started', 'turn.completed', 'turn.failed'].includes(event.type)) return;
-            globalThis[binding](JSON.stringify({ method: 'session/event', params: { ...event, sessionId: args.sessionId } }));
-          }));
+            if ((event.type === 'model.streaming' && event.payload?.kind !== 'text_delta')
+              || !['model.streaming', 'turn.started', 'turn.completed', 'turn.failed'].includes(event.type)) {
+              if (event.type !== 'model.streaming' && !/tool/i.test(event.type)) return;
+              if (Date.now() - activityAt < 1000) return;
+              activityAt = Date.now();
+              globalThis[binding](JSON.stringify({ method: 'session/event', params: { type: 'activity', sessionId: args.sessionId } }));
+              return;
+            }
+            // Forward only fields the console reads; envelope metadata would be serialized for every text delta.
+            const payload = event.type === 'model.streaming' ? { kind: 'text_delta', delta: event.payload.delta } : event.payload;
+            globalThis[binding](JSON.stringify({ method: 'session/event', params: { type: event.type, payload, sessionId: args.sessionId } }));
+          });
+          subscriptions.set(args.sessionId, { agent, listener });
           return { result: { sessionId: args.sessionId } };
         }
         const name = methods[method];
         if (!name || typeof agent[name] !== 'function') throw new Error(`Unsupported native method: ${method}`);
         const result = await agent[name](args);
+        // These callers need settings/status only; serializing history blocks the desktop renderer on long sessions.
+        if (['session/create', 'session/resume'].includes(method) || (method === 'session/read' && args.contentProfile === 'index')) {
+          return { result: { session: result?.session, workspaceIdentity: result?.workspaceIdentity,
+            settings: { model: { current: result?.settings?.model?.current }, mode: result?.settings?.mode }, runtime: result?.runtime,
+            projection: { activeToolCalls: result?.projection?.activeToolCalls, pendingPermissions: result?.projection?.pendingPermissions } } };
+        }
+        if (['session/setModel', 'session/setMode'].includes(method)) return { result: {} };
         if (method === 'session/events') return { result: { events: result } };
         if (method === 'session/list') return { result: { sessions: result } };
         return { result: result ?? {} };
       } catch (error) { return { error: { code: typeof error.code === 'number' ? error.code : -32000, message: error.message || String(error) } }; }
     },
-  };
+  });
+  clients.get(binding).touch();
 }
 
 module.exports = { DesktopClient, installDesktopBridge };
