@@ -121,7 +121,8 @@ async function httpLoad(version) {
     await new Promise(resolve => app.server.listen(0, '127.0.0.1', resolve));
     // Client JSON parsing runs off the server thread so event-loop gaps measure server work only.
     const worker = new Worker(`(${httpReaders.toString()})()`, { eval: true, workerData: {
-      port: app.server.address().port, token: app.store.config.token, count, readers, rounds, log, current: version === 'working',
+      port: app.server.address().port, token: app.store.config.token, count, readers, rounds, log,
+      postState: sourceFor(version).includes("route('POST', /^\\/api\\/state$/,"),
     } });
     const measurements = []; let maxLoopGap = 0, last = performance.now();
     const timer = setInterval(() => { const at = performance.now(); maxLoopGap = Math.max(maxLoopGap, at - last); last = at; }, 5);
@@ -156,7 +157,7 @@ async function httpReaders() {
     });
     const read = index => new Promise((resolve, reject) => {
       const start = performance.now(), warm = phase === 'warm';
-      const post = warm && data.current;
+      const post = warm && data.postState;
       const headers = { Authorization: 'Bearer ' + data.token };
       if (warm && !post) headers['X-Have'] = known[index];
       const req = http.request({ host: '127.0.0.1', port: data.port, path: '/api/state', method: post ? 'POST' : 'GET', headers }, res => {
@@ -167,10 +168,10 @@ async function httpReaders() {
             assert.equal(res.statusCode, 200);
             const body = Buffer.concat(chunks); bytes += body.length;
             const state = JSON.parse(body); assert.equal(state.challenges.length, data.count);
-            const expected = warm && data.current ? '' : data.log.slice(-8000);
+            const expected = warm && data.postState ? '' : data.log.slice(-8000);
             assert.ok(state.challenges.every(c => c.logTail === expected));
             tails += state.challenges.filter(c => c.logTail).length;
-            if (!warm) known[index] = state.challenges.slice(0, data.current ? 10000 : 200)
+            if (!warm) known[index] = state.challenges.slice(0, data.postState ? 10000 : 200)
               .map(c => `${c.id}~${c.streamId || ''}~${c.logOffset || 0}`).join(',');
             samples.push(performance.now() - start); resolve();
           } catch (error) { reject(error); }

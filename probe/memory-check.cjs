@@ -8,7 +8,7 @@ const { PassThrough } = require('node:stream');
 
 assert.equal(typeof global.gc, 'function', 'run with node --expose-gc probe/memory-check.cjs');
 const source = fs.readFileSync(path.join(__dirname, '..', 'console.js'), 'utf8');
-const context = vm.createContext({ Buffer });
+const context = vm.createContext({ Buffer, require, sseSend() {} });
 const { RingBuf, makeFlagWindow } = vm.runInContext(
   source.slice(source.indexOf('const FLAG_SEEN_CAP'), source.indexOf('function trackSession'))
   + source.slice(source.indexOf('class RingBuf {'), source.indexOf('const LOG_PENDING_CAP'))
@@ -36,6 +36,9 @@ measure('ring-buffer', () => new RingBuf(4096), ring => ring.push('x'.repeat(16 
   assert.equal(ring.tail(2), '\ud83d\ude42');
 });
 measure('flag-window', () => makeFlagWindow('no-match'), win => win.feed('x'.repeat(16 * 1024 * 1024)), win => {
+  assert.equal(win.feed('ordinary continuation').length, 0);
+});
+measure('flag-timeout', () => makeFlagWindow('(a+)+$'), win => win.feed('a'.repeat(32) + '!' + 'x'.repeat(16 * 1024 * 1024)), win => {
   assert.equal(win.feed('ordinary continuation').length, 0);
 });
 for (const prefix of ['CANDIDATE: ', 'FLAG: ', '']) {

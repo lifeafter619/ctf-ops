@@ -74,6 +74,8 @@ async function run() {
       result.checks += projects.checks; result.failures.push(...projects.failures);
       const maintenance = await require('./ui-maintenance-check.cjs')(page);
       result.checks += maintenance.checks; result.failures.push(...maintenance.failures);
+      const regex = await require('./ui-regex-check.cjs')(page);
+      result.checks += regex.checks; result.failures.push(...regex.failures);
       const workspace = await require('./ui-workspace-check.cjs')(page);
       result.checks += workspace.checks; result.failures.push(...workspace.failures);
       const alerts = await require('./ui-alert-check.cjs')(page);

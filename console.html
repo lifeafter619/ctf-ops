@@ -531,12 +531,15 @@ $('#boot-go').onclick = $('#boot-token').onkeydown = e => {
 let sse = null;
 let streamConnected = false, streamFailed = false;
 let startupError = '';
+let flagHighlightWarning = '';
 function updateHealth() {
   const ready = !!ST?.serverOk;
   $('#srv-dot').classList.toggle('ok', ready && streamConnected);
   $('#connection-label').textContent = !ready ? 'Agent 服务离线' : streamConnected ? '实时已连接' : '实时连接中';
   $('#srv-dot').title = $('#connection-label').textContent;
   const problems = (ST?.persistenceErrors || []).map(error => '状态保存失败，正在重试：' + error);
+  problems.push(...(ST?.flagRegexWarnings || []));
+  if (flagHighlightWarning) problems.push(flagHighlightWarning);
   if (startupError) problems.push('初始化失败：' + startupError);
   if (streamFailed) problems.push('实时连接已断开，正在自动重连；也可以点击重新连接');
   else if (ST && !ready) problems.push(ST.serverError || 'Agent 服务离线，控制台正在尝试恢复');
@@ -662,6 +665,7 @@ async function loadState(revision) {
     next.challenges.sort((a, b) => (position.get(a.id) ?? 1e9) - (position.get(b.id) ?? 1e9));
   }
   ST = next;
+  syncFlagHighlightSource();
   startupError = '';
   challengesById.clear();
   for (const c of ST.challenges) challengesById.set(c.id, c);
@@ -2031,24 +2035,111 @@ function renderTermInc(t, box) {
   if (t.follow) box.scrollTop = box.scrollHeight;
 }
 function makeLn(s) { const d = el('div', 'ln'); setLine(d, s); return d; }
-// flagRegex 只在保存配置时变化,缓存编译结果;否则流式渲染每行都 new RegExp 一次(终端渲染热路径)
-let _flagReSrc = null, _flagRe = null;
+const DEFAULT_FLAG_SOURCE = 'flag\\{[^}\\s]{1,64}\\}';
+const defaultFlagRegex = new RegExp(DEFAULT_FLAG_SOURCE, 'g');
+const flagHighlights = { source: null, worker: null, ready: false, timer: null, active: null, pending: new Map(), chars: 0 };
+function stopFlagHighlights() {
+  clearTimeout(flagHighlights.timer);
+  flagHighlights.worker?.terminate();
+  flagHighlights.worker = null; flagHighlights.active = null; flagHighlights.ready = false;
+  flagHighlights.pending.clear(); flagHighlights.chars = 0;
+}
+function syncFlagHighlightSource() {
+  const source = ST?.config?.flagRegex || '';
+  if (source === flagHighlights.source) return;
+  stopFlagHighlights(); flagHighlights.source = source; flagHighlightWarning = '';
+}
+function failFlagHighlights() {
+  stopFlagHighlights();
+  flagHighlightWarning = '自定义 Flag 高亮超时或不可用，已停用；原文仍保留，请修改正则后重试';
+  updateHealth();
+}
+function flagHighlightWorker() {
+  let source, regex;
+  onmessage = ({ data }) => {
+    try {
+      if (source !== data.source) { source = data.source; regex = new RegExp(source, 'g'); }
+      regex.lastIndex = 0;
+      const ranges = [];
+      let match;
+      while ((match = regex.exec(data.text))) {
+        if (!match[0]) { regex.lastIndex++; continue; }
+        ranges.push([match.index, match.index + match[0].length]);
+        if (ranges.length >= 512) break;
+      }
+      /^/.test('');
+      postMessage({ ranges });
+    } catch { postMessage({ error: true }); }
+  };
+  postMessage({ ready: true });
+}
+function pumpFlagHighlights() {
+  const state = flagHighlights;
+  if (!state.ready || state.active || !state.pending.size) return;
+  const [line, text] = state.pending.entries().next().value;
+  state.pending.delete(line); state.chars -= text.length;
+  state.active = { line, text, source: state.source };
+  state.timer = setTimeout(failFlagHighlights, 100);
+  state.worker.postMessage({ source: state.source, text });
+}
+function queueFlagHighlight(line, text) {
+  const state = flagHighlights;
+  // shortcut: bounded presentation work; oversized or evicted lines remain readable as plain text.
+  if (flagHighlightWarning || text.length > 32768) return;
+  if (!state.worker) {
+    let url;
+    try {
+      url = URL.createObjectURL(new Blob(['(' + flagHighlightWorker.toString() + ')()'], { type: 'text/javascript' }));
+      const worker = state.worker = new Worker(url);
+      state.timer = setTimeout(failFlagHighlights, 2000);
+      worker.onerror = event => { event.preventDefault(); if (state.worker === worker) failFlagHighlights(); };
+      worker.onmessage = ({ data }) => {
+        if (state.worker !== worker) return;
+        clearTimeout(state.timer);
+        if (data.error) { failFlagHighlights(); return; }
+        if (data.ready) state.ready = true;
+        else {
+          const job = state.active; state.active = null;
+          if (job && job.source === ST?.config?.flagRegex && job.line.dataset.raw === job.text) {
+            const box = job.line.closest('.term-body');
+            const follow = box && terms.get(box.id.slice(5))?.follow;
+            paintFlagLine(job.line, job.text, data.ranges);
+            if (follow) box.scrollTop = box.scrollHeight;
+          }
+        }
+        pumpFlagHighlights();
+      };
+    } catch { failFlagHighlights(); return; }
+    finally { if (url) URL.revokeObjectURL(url); }
+  }
+  if (state.pending.has(line)) state.chars -= state.pending.get(line).length;
+  state.pending.delete(line); state.pending.set(line, text); state.chars += text.length;
+  while (state.pending.size > 256 || state.chars > 256 * 1024) {
+    const [oldest, value] = state.pending.entries().next().value;
+    state.pending.delete(oldest); state.chars -= value.length;
+  }
+  pumpFlagHighlights();
+}
+function paintFlagLine(ln, text, ranges) {
+  if (!ranges.length) return;
+  let html = '', cursor = 0;
+  for (const [start, end] of ranges) {
+    html += esc(text.slice(cursor, start)) + '<mark>' + esc(text.slice(start, end)) + '</mark>'; cursor = end;
+  }
+  ln.innerHTML = html + esc(text.slice(cursor));
+}
 function setLine(ln, text) {
   ln.dataset.raw = text;
-  const plain = esc(text);
-  let h = '', cursor = 0;
-  const src = ST?.config?.flagRegex;
-  if (src !== _flagReSrc) { _flagReSrc = src; try { _flagRe = src ? new RegExp(src, 'g') : null; } catch { _flagRe = null; } }
-  if (_flagRe) {
-    for (const m of text.matchAll(_flagRe)) {
-      if (!m[0]) continue;
-      h += esc(text.slice(cursor, m.index)) + '<mark>' + esc(m[0]) + '</mark>'; cursor = m.index + m[0].length;
-    }
+  ln.className = 'ln'; ln.textContent = text;
+  syncFlagHighlightSource();
+  if (/^\s*FLAG:/i.test(text)) { ln.className = 'ln flagline'; ln.innerHTML = '<mark>' + esc(text) + '</mark>'; return; }
+  const source = flagHighlights.source;
+  if (source === DEFAULT_FLAG_SOURCE) {
+    const ranges = [...text.matchAll(defaultFlagRegex)].map(match => [match.index, match.index + match[0].length]);
+    paintFlagLine(ln, text, ranges);
+  } else if (source) {
+    queueFlagHighlight(ln, text);
   }
-  h += esc(text.slice(cursor));
-  if (/^\s*FLAG:/i.test(text)) { ln.className = 'ln flagline'; ln.innerHTML = '<mark>' + h + '</mark>'; }
-  else if (h !== plain) { ln.className = 'ln'; ln.innerHTML = h; }
-  else { ln.className = 'ln'; ln.textContent = text; }
 }
 function termCaret(c, running) {
   const card = els.get(c.id); if (!card) return;
@@ -2474,7 +2565,7 @@ function renderSysTab(body) {
 
   const s2 = el('div', 'sec');
   s2.innerHTML = `<div class="sec-t">检测与运行</div>
-    <div class="fld"><label>Flag 格式（每行一种）</label><textarea class="mono" name="formats" rows="4" placeholder="flag{...}&#10;DASCTF{...}&#10;zzuctf{...}">${esc((cfg.flagFormats || []).join('\n'))}</textarea><div class="hint">支持多种比赛格式；{...} 表示内容。也可填写完整正则表达式。匹配后仍需你确认正误。</div></div>
+    <div class="fld"><label>Flag 格式（每行一种）</label><textarea class="mono" name="formats" rows="4" placeholder="flag{...}&#10;DASCTF{...}&#10;zzuctf{...}">${esc((cfg.flagFormats || []).join('\n'))}</textarea><div class="hint">支持多种比赛格式；{...} 表示内容。也可填写完整正则表达式；执行超时会停用规则并显示提示，修改匹配配置后重试。匹配后仍需你确认正误。</div></div>
     <details class="adv"><summary>兼容原有匹配规则</summary><div class="fld"><label>原有 Flag 正则</label><input class="mono" name="fr" value="${esc(cfg.flagRegex)}"></div></details>
     <div class="fld"><label>环形缓冲 KB（每会话内存上限）</label><input name="rb" type="number" min="16" max="4096" value="${cfg.ringBufferKB}"></div>
     <div class="fld"><label>zcode CLI 路径（重启生效）</label><input class="mono" name="zc" value="${esc(cfg.zcodeCli)}"></div>

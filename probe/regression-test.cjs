@@ -130,6 +130,10 @@ test('operator candidates require a verdict and never schedule writeup from mode
   assert.equal(c.wpFed, false);
 });
 
+test('custom regex matching is bounded, visible and recoverable', () => {
+  require('node:child_process').execFileSync(process.execPath, [path.join(__dirname, 'regex-check.cjs')], { timeout: 12000 });
+});
+
 for (const resource of ['challenges', 'boards']) test(`resource ids retry collisions for ${resource}`, async t => {
   const crypto = require('node:crypto');
   let fixed = false, calls = 0;

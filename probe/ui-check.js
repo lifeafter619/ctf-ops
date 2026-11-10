@@ -152,8 +152,10 @@ async (page) => {
     return { total, kept, resumed: body.textContent.includes('after') };
   });
   check(bounded.total <= 300000 && bounded.kept && bounded.resumed, 'terminal buffer must stay bounded and keep appending after trimming');
-  const highlighted = await page.evaluate(() => {
+  const highlighted = await page.evaluate(async () => {
     const line = makeLn('flag{<img src=x onerror=alert(1)>}');
+    const deadline = performance.now() + 3000;
+    while (!line.querySelector('mark') && performance.now() < deadline) await new Promise(resolve => setTimeout(resolve, 20));
     return line.textContent === 'flag{<img src=x onerror=alert(1)>}' && line.querySelectorAll('img').length === 0 && line.querySelectorAll('mark').length === 1;
   });
   check(highlighted, 'flag highlighting must escape markup without changing the text');

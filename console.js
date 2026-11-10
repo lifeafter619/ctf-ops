@@ -1007,6 +1007,39 @@ const indexer = {
 // 调度器:会话跟踪/环形缓冲/flag 双通道/队列/派发/续喂/对账
 // ---------------------------------------------------------------------------
 const FLAG_SEEN_CAP = 256; // flag 去重集合上限,防止长会话内存无界增长
+const DEFAULT_FLAG_SOURCE = 'flag\\{[^}\\s]{1,64}\\}';
+const flagRegexWarnings = new Map();
+const flagVm = require('node:vm');
+let flagRegexContext;
+// Only this fixed code executes in the VM; operator patterns and log text are data.
+const flagRegexScan = new flagVm.Script(`(() => {
+  const regex = new RegExp(source, 'g'), values = new Set();
+  let match;
+  while ((match = regex.exec(text))) {
+    if (!match[0]) { regex.lastIndex++; continue; }
+    if (match[0].length <= 512) values.add(match[0]);
+  }
+  return [...values];
+})()`);
+const flagRegexRelease = new flagVm.Script("/^/.test('')");
+function matchCustomFlags(source, text) {
+  if (flagRegexWarnings.has(source)) return [];
+  flagRegexContext ||= flagVm.createContext({ source: '', text: '' });
+  const context = flagRegexContext;
+  context.source = source; context.text = text;
+  try {
+    return flagRegexScan.runInContext(context, { timeout: 25 });
+  } catch (error) {
+    flagRegexWarnings.set(source, 'Flag 正则已停用（' + (error.code === 'ERR_SCRIPT_EXECUTION_TIMEOUT'
+      ? '执行超过 25 ms' : '匹配失败') + '），请修改匹配配置后重试：' + source);
+    flagRegexContext = null;
+    sseSend({ type: 'refresh' });
+    return [];
+  } finally {
+    context.source = ''; context.text = '';
+    flagRegexRelease.runInContext(context); // Release V8's legacy last-match input as well.
+  }
+}
 const sessions = new Map(); // sessionId → {challengeId, rb, flagwin, turnOpen, seenEventAt, _lastEnd}
 // Detach bounded tails from large V8 backing strings without changing surrogate code units.
 const copyText = text => Buffer.from(text, 'utf16le').toString('utf16le');
@@ -1036,8 +1069,11 @@ function makeFlagWindow(regexStr, formats = []) {
     if (set.size >= FLAG_SEEN_CAP) for (const oldest of set) { set.delete(oldest); break; }
     set.add(value);
   };
-  const patterns = [regexStr, ...formats.map(flagPatternSource)].filter(Boolean).map(src => {
-    try { return new RegExp(src, 'g'); } catch { return /flag\{[^}\s]{1,64}\}/g; }
+  const patterns = [regexStr, ...formats.map(flagPatternSource)].filter(Boolean).map(source => {
+    // Only the exact built-in and our escaped templates bypass the execution limit.
+    const safe = source === DEFAULT_FLAG_SOURCE || formats.some(format => flagPatternSource(format) === source && source !== format);
+    try { const regex = new RegExp(source, 'g'); return { source, regex: safe ? regex : null }; }
+    catch { return { source: DEFAULT_FLAG_SOURCE, regex: /flag\{[^}\s]{1,64}\}/g }; }
   });
   return {
     reset() { win = ''; atLineStart = true; },
@@ -1066,12 +1102,16 @@ function makeFlagWindow(regexStr, formats = []) {
       }
       // 显式归零,让"每 feed 从头全量扫"不依赖 exec 匹配失败时 lastIndex 自动归零的隐式语义
       // (未来若在循环内提前退出仍安全);跨 delta 的匹配靠 win 保留尾 1024 字符衔接,重复命中由 Set 去重。
-      for (const r2 of patterns) {
+      const suspect = match => {
+        if (!sus.has(match) && !real.has(match)) { const value = copyText(match); remember(sus, value); out.push({ kind: 'suspect', value }); }
+      };
+      for (const { source, regex: r2 } of patterns) {
+        if (!r2) { for (const value of matchCustomFlags(source, win)) suspect(value); continue; }
         r2.lastIndex = 0;
         while ((m = r2.exec(win))) {
           if (!m[0]) { r2.lastIndex++; continue; }
           if (m[0].length > 512) continue;
-          if (!sus.has(m[0]) && !real.has(m[0])) { const value = copyText(m[0]); remember(sus, value); out.push({ kind: 'suspect', value }); }
+          suspect(m[0]);
         }
       }
       const start = Math.max(0, win.length - 1024);
@@ -2810,6 +2850,7 @@ async function stateResponse(req, res, m, urlObj) {
     serverError: zc.error || null,
     nativeDesktop: !!zc.desktop,
     persistenceErrors: Object.values(store._errors),
+    flagRegexWarnings: [...flagRegexWarnings.values()],
   });
   res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
   if (req.method === 'HEAD') { res.end(); return; }
@@ -3242,7 +3283,10 @@ route('PUT', /^\/api\/config$/, async (req, res) => {
   if (body.executors !== undefined) cfg.executors = validateExecutors(body.executors);
   const flagRegexChanged = cfg.flagRegex !== store.config.flagRegex || JSON.stringify(cfg.flagFormats) !== JSON.stringify(store.config.flagFormats);
   store.config = cfg;
-  if (flagRegexChanged) for (const s of sessions.values()) s.flagwin = makeFlagWindow(cfg.flagRegex, cfg.flagFormats);
+  if (flagRegexChanged) {
+    flagRegexWarnings.clear();
+    for (const s of sessions.values()) s.flagwin = makeFlagWindow(cfg.flagRegex, cfg.flagFormats);
+  }
   saveConfig(); sseSend({ type: 'refresh' });
   pump();
   json(res, 200, { ok: true, note: 'port/zcodeCli/workspace/executors 变更后需重启 console.js 生效' });
