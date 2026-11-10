@@ -1919,7 +1919,13 @@ function scheduleTermRender(c) {
   t.raf = requestAnimationFrame(() => {
     t.raf = 0;
     const card = els.get(c.id);
-    if (card && t.open) renderTermInc(t, card.querySelector('.term-body'));
+    if (!card || terms.get(c.id) !== t) return;
+    if (t.previewDirty) {
+      t.previewDirty = false;
+      const live = t.liveEl?.isConnected ? t.liveEl : (t.liveEl = card.querySelector('.term-h .live'));
+      live.textContent = (t.items.findLast(item => item.k === 'text')?.s || '').slice(-400).trimEnd().split('\n').pop().slice(-90);
+    }
+    if (t.open) renderTermInc(t, card.querySelector('.term-body'));
   });
 }
 const termItemSize = it => it.k === 'text' ? it.s.length : 16 + (it.value?.length || 0);
@@ -1946,11 +1952,8 @@ function termAppend(c, delta) {
   if (last && last.k === 'text') last.s += delta; else t.items.push({ k: 'text', s: delta });
   trimTerm(t);
   const card = els.get(c.id); if (!card) return;
-  if (t.open) scheduleTermRender(c);
-  // 每条 delta 都走:缓存引用替代逐条 querySelector;卡片重建后 isConnected 失效自动重查
-  const live = (t.liveEl && t.liveEl.isConnected) ? t.liveEl : (t.liveEl = card.querySelector('.term-h .live'));
-  // 只看尾部:流式高频增量下不做全量字符串拼接
-  live.textContent = (last && last.k === 'text' ? last.s.slice(-400) : delta).trimEnd().split('\n').pop().slice(-90);
+  // Closed previews also batch: slicing a growing text rope and writing DOM per token blocks input.
+  t.previewDirty = true; scheduleTermRender(c);
 }
 function termMark(c, kind, value) {
   const t = ensureTerm(c);

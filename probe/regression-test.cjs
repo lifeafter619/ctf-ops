@@ -309,6 +309,140 @@ test('native creation and dispatch stay responsive while desktop title synchroni
   } finally { clearTimeout(timeout); titleGate.resolve({ result: {} }); }
 });
 
+test('native title synchronization yields to sends and serializes the latest title', async t => {
+  const app = harness(t), c = app.add('native-title-order'), gate = deferred(), calls = [];
+  app.zc.desktop = {}; c.sessionId = 'sess_title'; c.status = 'idle';
+  app.zc.req = async (method, params) => {
+    calls.push({ method, ...params });
+    if (method === 'session/rename' && calls.filter(call => call.method === method).length === 1) return gate.promise;
+    return { result: {} };
+  };
+  app.indexer.updateTask(c);
+  await app.zc.req('session/send', { sessionId: c.sessionId, content: 'fixture' });
+  assert.equal(calls[0].method, 'session/send', 'metadata must not enter the desktop before the prompt');
+  await tick();
+  c.status = 'running'; app.indexer.updateTask(c);
+  c.status = 'solved'; app.indexer.updateTask(c);
+  assert.equal(calls.filter(call => call.method === 'session/rename').length, 1, 'one rename per session may be in flight');
+  gate.resolve({ result: {} }); await tick();
+  assert.deepEqual(calls.filter(call => call.method === 'session/rename').map(call => call.title), ['web-native-title-order-待续喂', 'web-native-title-order-已解出']);
+  app.indexer.updateTask(c); await tick();
+  assert.equal(calls.length, 3, 'the acknowledged title is not sent again');
+  app.zc.desktop = {}; app.indexer.updateTask(c); await tick();
+  assert.equal(calls.length, 4, 'a new desktop connection revalidates its title');
+});
+
+test('native title synchronization retries a failed title and skips a deleted card', async t => {
+  const app = harness(t), c = app.add('native-title-retry'); let calls = 0;
+  app.zc.desktop = {}; c.sessionId = 'sess_title';
+  app.zc.req = async () => { calls++; return calls === 1 ? { error: { message: 'fixture failure' } } : { result: {} }; };
+  app.indexer.updateTask(c); await tick();
+  app.indexer.updateTask(c); await tick();
+  assert.equal(calls, 2);
+  c.title = 'removed'; app.indexer.updateTask(c);
+  app.store.challenges.splice(app.store.challenges.indexOf(c), 1); app.indexer.deleteTask(c);
+  await tick(); assert.equal(calls, 2, 'deleted cards must not leave queued native writes');
+});
+
+test('redispatch releases retired and rejected native title caches', async t => {
+  const app = harness(t), c = app.add('native-title-lifetime'), original = app.zc.req;
+  app.zc.desktop = {};
+  await app.dispatchChallenge(c, true); app.turnCompleted(c); await tick();
+  const retired = c.sessionId;
+  await app.dispatchChallenge(c, true); app.turnCompleted(c); await tick();
+  assert.equal(app.indexer._updates.has(retired), false, 'a replaced session must release its desktop cache');
+  const sid = c.sessionId;
+  app.zc.req = async (method, params) => method === 'session/send' ? { error: { message: 'rejected fixture' } } : original(method, params);
+  await assert.rejects(app.dispatchChallenge(c, true), /rejected fixture/); await tick();
+  assert.deepEqual([...app.indexer._updates.keys()], [sid], 'a rejected new session must release its desktop cache');
+});
+
+test('native dispatch persists its identity before sending work that survives a crash', async t => {
+  const app = harness(t), c = app.add('native-durable-send'), original = app.zc.req;
+  app.zc.desktop = {};
+  app.zc.req = async (method, params) => {
+    if (method === 'session/send') {
+      const saved = JSON.parse(fs.readFileSync(path.join(app.root, 'data/challenges.json'), 'utf8'))[0];
+      assert.equal(saved?.sessionId, params.sessionId);
+      assert.equal(saved?.status, 'running');
+    }
+    return original(method, params);
+  };
+  await app.dispatchChallenge(c, true);
+});
+
+test('native dispatch refuses to send when its identity cannot be saved', async t => {
+  const app = harness(t), c = app.add('native-durable-failure'), original = app.zc.req; let sent = 0;
+  app.zc.desktop = {}; app.store._save = () => false;
+  app.zc.req = async (method, params) => { if (method === 'session/send') sent++; return original(method, params); };
+  await assert.rejects(app.dispatchChallenge(c, true), error => error.status === 507);
+  assert.equal(sent, 0); assert.equal(c.sessionId, null); assert.equal(c.status, 'draft');
+});
+
+test('a refused native send restores the previous durable session', async t => {
+  const app = harness(t), c = app.add('native-durable-rollback'), original = app.zc.req;
+  app.zc.desktop = {};
+  await app.dispatchChallenge(c, true); app.turnCompleted(c);
+  const sid = c.sessionId;
+  app.zc.req = async (method, params) => method === 'session/send' ? { error: { message: 'fixture rejected' } } : original(method, params);
+  await assert.rejects(app.dispatchChallenge(c, true), /fixture rejected/);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(app.root, 'data/challenges.json'), 'utf8'))[0]?.sessionId, sid);
+});
+
+test('late failure signals cannot cancel a continuation still preparing its settings', async t => {
+  for (const signal of [
+    { method: 'session/event', type: 'turn.failed' },
+    { method: 'state.updated', reason: 'prompt_failed' },
+    { method: 'computer-use/operation-event', kind: 'turn-failed' },
+  ]) {
+    const app = harness(t), c = app.add('late-failure'), gate = deferred();
+    await app.dispatchChallenge(c, true); app.turnCompleted(c);
+    const original = app.zc.req; let sent = 0;
+    app.zc.req = async (method, params) => {
+      if (method === 'session/setModel') await gate.promise;
+      if (method === 'session/send') sent++;
+      return original(method, params);
+    };
+    const feeding = app.feedChallenge(c, 'fixture retry');
+    app.zc.notifyHandler({ method: signal.method, params: { ...signal, sessionId: c.sessionId, error: 'old failure' } });
+    gate.resolve(); await feeding;
+    assert.equal(sent, 1, signal.method + ' must not discard the pending input');
+    app.zc.notifyHandler({ method: signal.method, params: { ...signal, sessionId: c.sessionId, error: 'current failure' } });
+    assert.equal(c.status, 'failed', 'a current failure after sending must still work without a turn.started event');
+  }
+});
+
+test('native ownership survives restart and disconnection without legacy index writes', async t => {
+  const app = harness(t), c = app.add('native-index-ownership');
+  app.zc.desktop = {}; await app.dispatchChallenge(c, true); app.turnCompleted(c);
+  const sid = c.sessionId;
+  app.store._save('challenges.json', app.store.challenges); app.store.load();
+  const recovered = app.store.challenges.find(item => item.id === c.id);
+  const file = path.join(app.root, '.zcode/v2/tasks-index.sqlite');
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const db = new DatabaseSync(file);
+  try {
+    db.exec('CREATE TABLE tasks (' + app.INDEX_REQUIRED_COLS.map(name => name + ' TEXT').join(',') + ')');
+    db.prepare('INSERT INTO tasks (task_id,title) VALUES (?,?)').run(sid, 'native history');
+    app.indexer.ok = null; app.zc.desktop = null;
+    app.indexer.updateTask(recovered); await tick();
+    assert.equal(db.prepare('SELECT title FROM tasks WHERE task_id=?').get(sid)?.title, 'native history');
+    app.indexer.deleteTask(recovered); await tick();
+    assert.equal(db.prepare('SELECT title FROM tasks WHERE task_id=?').get(sid)?.title, 'native history', 'disconnect must not erase desktop history');
+  } finally { db.close(); }
+});
+
+test('pre-upgrade local sessions retain native ownership before the desktop reconnects', async t => {
+  const app = harness(t), c = app.add('native-ownership-migration');
+  c.sessionId = 'sess_imported'; c.status = 'idle'; delete c.nativeSession;
+  app.store._save('challenges.json', app.store.challenges);
+  app.store.load(); app.zc.desktop = null;
+  const recovered = app.store.challenges.find(item => item.id === c.id);
+  assert.equal(recovered.nativeSession, true, 'unknown pre-upgrade ownership must conservatively preserve desktop history');
+  app.indexer._validateOnce = () => assert.fail('disconnected migrated cards must not write legacy SQLite');
+  app.indexer.updateTask(recovered); app.indexer.deleteTask(recovered); await tick();
+});
+
 test('native workspace identity matches SSH host, user, port and root without modifying the registry', t => {
   const app = harness(t), c = app.add('native-identity');
   c.executor = 'srv1';
@@ -5036,6 +5170,25 @@ test('artifact pull cannot overwrite a file through a nested directory junction'
   const error = await ex.pullArtifacts(c).then(() => null, e => e);
   assert.equal(fs.readFileSync(path.join(outside, 'keep.txt'), 'utf8'), 'original outside');
   assert.equal(error?.status, 403);
+});
+
+test('artifact exclusion treats bracketed attachment names literally', async t => {
+  const app = harness(t), c = app.add('remote-literal-brackets'), ex = new app.RemoteCliExecutor(EXEC_CFG);
+  const source = path.join(app.root, 'source'); fs.mkdirSync(source);
+  fs.writeFileSync(path.join(source, '[payload].zip'), 'input'); fs.writeFileSync(path.join(source, 'p.zip'), 'output');
+  c.attachments = [{ diskPath: path.join('tasks', c.dir, '[payload].zip') }];
+  let entries;
+  ex.transfer = async (cmd, args) => {
+    const excludes = [...args.at(-1).matchAll(/--exclude='([^']*)'/g)].map(match => '--exclude=' + match[1]);
+    const { spawnSync } = require('node:child_process');
+    const packed = spawnSync('tar', ['-C', source, ...excludes, '-cf', '-', '.'], { windowsHide: true });
+    assert.equal(packed.status, 0, String(packed.stderr));
+    const listed = spawnSync('tar', ['-tf', '-'], { input: packed.stdout, encoding: 'utf8', windowsHide: true });
+    assert.equal(listed.status, 0, listed.stderr); entries = listed.stdout;
+  };
+  await ex.pullArtifacts(c);
+  assert.ok(entries.includes('./p.zip'), 'generated artifacts must remain in the archive');
+  assert.ok(!entries.includes('[payload].zip'), 'the exact input attachment must be excluded');
 });
 
 test('artifact pull extracts into a Windows task path with whichever tar is first on PATH', async t => {

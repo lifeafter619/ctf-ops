@@ -83,6 +83,7 @@ probe/            已验证探针（事件捕获/SQLite 写库/API 冒烟/E2E/�
 | [docs/audit-2026-11-09-performance.md](docs/audit-2026-11-09-performance.md) | 发送等待与卡顿专项：原生桥接、并发压测、提醒竞态、验证范围 |
 | [docs/audit-2026-11-09-high-load.md](docs/audit-2026-11-09-high-load.md) | 高负载专项：队列、续喂并发限制、状态流、过载及日志恢复 |
 | [docs/audit-2026-11-10.md](docs/audit-2026-11-10.md) | 发送链路对齐原生（续喂一次往返）、提交前复审修复与安全加固 |
+| [docs/audit-2026-11-10-review.md](docs/audit-2026-11-10-review.md) | 最近提交再审：原生会话持久化、断线归属、桥接重载恢复、标题顺序及流式摘要提速 |
 
 ## 回归验证（probe）
 

@@ -31,11 +31,12 @@ async function measure(version, concurrency) {
   app.store.config.maxConcurrent = concurrency;
   const selection = { ...app.store.config.defaultModel, options: { reasoningLevel: 'high' } };
   const counters = { nativeCalls: 0, cdpCalls: 0, bytes: 0, subscriptions: 0 };
+  const sendStarts = new Map(), admission = [];
   const snapshot = sid => ({ session: { sessionId: sid, status: 'idle' }, runtime: {}, projection: {},
     settings: { model: { current: selection }, mode: { current: 'yolo' } }, messages: [{ content: 'x'.repeat(2 * 1024 * 1024) }] });
   const response = async args => { counters.nativeCalls++; await delay(5); return snapshot(args.sessionId); };
   const agent = { resumeSession: response, readSession: response, setModel: response, setMode: response,
-    sendPrompt: async () => { counters.nativeCalls++; await delay(5); return {}; },
+    sendPrompt: async args => { admission.push(performance.now() - sendStarts.get(args.sessionId)); counters.nativeCalls++; await delay(5); return {}; },
     onDynamicSessionEvent: () => () => { counters.subscriptions++; return { dispose() {} }; } };
   const context = vm.createContext({ setTimeout: () => 0, clearTimeout() {},
     performance: { getEntriesByType: () => [{ name: 'file:///fixture/subagentsStore-perf.js' }] },
@@ -66,9 +67,9 @@ async function measure(version, concurrency) {
     const heartbeat = setInterval(() => { const stamp = performance.now(); maxLoopGap = Math.max(maxLoopGap, stamp - last); last = stamp; }, 1);
     const start = performance.now();
     try {
-      for (let round = 0; round < 3; round++) {
+      for (let round = 0; round < 21; round++) {
         await Promise.all(cards.map(async c => {
-          const began = performance.now(); await app.feedChallenge(c, 'Performance fixture');
+          const began = performance.now(); sendStarts.set(c.sessionId, began); await app.feedChallenge(c, 'Performance fixture');
           elapsed.push(performance.now() - began);
           app.turnStarted(c); app.turnCompleted(c);
         }));
@@ -76,10 +77,14 @@ async function measure(version, concurrency) {
       await delay(5);
     } finally { clearInterval(heartbeat); }
     const measured = { version, concurrency, sends: elapsed.length, wallMs: +(performance.now() - start).toFixed(2),
-      p50Ms: +percentile(elapsed, .5).toFixed(2), p95Ms: +percentile(elapsed, .95).toFixed(2), maxLoopGapMs: +maxLoopGap.toFixed(2), ...counters };
+      p50Ms: +percentile(elapsed, .5).toFixed(2), p95Ms: +percentile(elapsed, .95).toFixed(2),
+      warmAdmissionP50Ms: +percentile(admission.slice(cards.length), .5).toFixed(2),
+      warmAdmissionP95Ms: +percentile(admission.slice(cards.length), .95).toFixed(2), maxLoopGapMs: +maxLoopGap.toFixed(2), ...counters };
     if (version === 'working') {
       assert.equal(counters.nativeCalls, elapsed.length + cards.length, 'only the first send per session reads settings; warm sends go straight to the runtime');
       assert.equal(counters.subscriptions, 0, 'warm send does not replay subscriptions');
+      assert.equal(admission.length, elapsed.length, 'every send must reach native admission exactly once');
+      assert.ok(admission.every(Number.isFinite), 'admission samples must start at the corresponding console send');
       assert.ok(counters.bytes < elapsed.length * 4096, 'history must not cross CDP');
     }
     return measured;
@@ -89,5 +94,6 @@ async function measure(version, concurrency) {
 (async () => {
   const measurements = [];
   for (const concurrency of [1, 4, 16]) for (const version of [baseline, 'working']) measurements.push(await measure(version, concurrency));
-  console.log(JSON.stringify({ kind: 'offline synthetic native service', rpcDelayMs: 5, historyBytes: 2 * 1024 * 1024, measurements }, null, 2));
+  console.log(JSON.stringify({ kind: 'offline synthetic native service', rpcDelayMs: 5, historyBytes: 2 * 1024 * 1024,
+    rounds: 21, warmRounds: 20, admissionScope: 'console entry to synthetic native sendPrompt; excludes real CDP/IPC, network and generation', measurements }, null, 2));
 })().catch(error => { console.error(error); process.exitCode = 1; });

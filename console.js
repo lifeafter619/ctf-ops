@@ -182,12 +182,14 @@ const store = {
     for (const c of this.challenges) {
       c.tasksRoot ||= TASKS_DIR;
       c.workspace ||= path.dirname(c.tasksRoot);
+      // Existing local sessions are adopted by the native desktop; preserve history even before reconnecting.
+      if (c.sessionId && c.nativeSession == null && ((!c.executor || c.executor === 'local') || c.remoteSession?.native)) c.nativeSession = true;
       restoreWorkflow(c);
     }
     // 老数据回填执行器归属:未标或指向已删除执行器配置的统一回落 local(派发时会再校验)
     for (const c of this.challenges) if (c.executor !== 'local' && !this.config.executors.some(e => e.id === c.executor)) {
       if (c.executor) {
-        c.engine = null; c.sessionId = null; c.remoteSession = null;
+        c.engine = null; c.sessionId = null; c.remoteSession = null; c.nativeSession = false;
         c.status = c.flag ? 'solved' : 'draft';
       }
       c.executor = 'local';
@@ -754,7 +756,7 @@ class RemoteCliExecutor {
       if (entry.isDirectory()) for (const name of fs.readdirSync(disk)) pending.push(path.join(disk, name));
     }
     const excludes = ['AGENTS.md', 'notes.md', '.ctf-ops-owner', ...c.attachments.map(a => remoteSafeName(path.basename(a.diskPath)))]
-      .map(f => `--exclude='./${f}'`).join(' ');
+      .map(f => `--exclude='./${f.replace(/\[/g, '[[]')}'`).join(' ');
     // ssh tar -cf - | 本地 tar -xf -:拉回流必须双进程管道(exec 只看退出码拿不到 stdout)
     // GNU tar (Git Bash first in PATH) unescapes "\t" "\a" "\r" in an extract-mode -C path; "/" suits both tars.
     await this.transfer('ssh', this.sshArgs(`tar -C ${dir} ${excludes} -cf - .`),
@@ -899,6 +901,7 @@ const indexer = {
     return undefined; // 设计§10:索引失败不影响会话本身
   },
   insertTask(c, sessionId, traceId, modelLabel) {
+    if (!zc.desktop && (c.nativeSession || c.remoteSession?.native)) return;
     if (zc.desktop && (executorIdOf(c) === 'local' || c.remoteSession?.native)) { this.updateTask(c); return; }
     if (!sessionId || !sessionId.startsWith('sess_')) return;
     const wsKey = c.workspace || store.config.workspace;
@@ -936,15 +939,29 @@ const indexer = {
   },
   updateTask(c) {
     const sid = c.sessionId;
+    if (!zc.desktop && (c.nativeSession || c.remoteSession?.native)) return;
     if (zc.desktop && (executorIdOf(c) === 'local' || c.remoteSession?.native) && sid) {
-      const title = this._title(c);
-      if (this._updates.get(sid) === title) return;
-      this._updates.set(sid, title);
-      zc.req('session/rename', { sessionId: sid, title }).then(response => {
-        if (response.error) throw new Error(response.error.message);
-      }).catch(error => {
-        if (this._updates.get(sid) === title) this._updates.delete(sid);
-        console.error('[idx] 原生标题同步失败:', error.message);
+      c.nativeSession = true;
+      const desktop = zc.desktop, title = this._title(c);
+      let update = this._updates.get(sid);
+      if (update?.desktop !== desktop) { update = { desktop }; this._updates.set(sid, update); }
+      update.title = title;
+      if (update.pending || update.sent === title) return;
+      update.pending = true;
+      // Let prompts enter the desktop first; serialize and coalesce title changes while a rename is pending.
+      Promise.resolve().then(async () => {
+        try {
+          while (this._updates.get(sid) === update && zc.desktop === desktop && challengeById(c.id) === c && c.sessionId === sid) {
+            const next = update.title;
+            const response = await zc.req('session/rename', { sessionId: sid, title: next });
+            if (response.error) throw new Error(response.error.message);
+            update.sent = next;
+            if (update.title === next) break;
+          }
+        } catch (error) {
+          if (this._updates.get(sid) === update) this._updates.delete(sid);
+          console.error('[idx] 原生标题同步失败:', error.message);
+        } finally { update.pending = false; }
       });
       return;
     }
@@ -965,8 +982,10 @@ const indexer = {
       } finally { db.close(); }
     }, 'UPDATE').finally(() => { if (this._updates.get(sid) === update) this._updates.delete(sid); });
   },
+  forgetNativeTitle(sid) { if (this._updates.get(sid)?.desktop) this._updates.delete(sid); },
   deleteTask(c) {
     const sid = c.sessionId;
+    if (c.nativeSession || c.remoteSession?.native) { this._updates.delete(sid); return; }
     if (zc.desktop && (executorIdOf(c) === 'local' || c.remoteSession?.native)) { this._updates.delete(sid); return; }
     if (!sid || !sid.startsWith('sess_')) return;
     this._updates.delete(sid);
@@ -1178,6 +1197,7 @@ function applyVerdict(c, body) {
 }
 
 function trackSession(sessionId, challenge) {
+  if (zc.desktop && (executorIdOf(challenge) === 'local' || challenge.remoteSession?.native)) challenge.nativeSession = true;
   let s = sessions.get(sessionId);
   if (!s) {
     s = { challengeId: challenge.id, rb: new RingBuf(store.config.ringBufferKB * 1024),
@@ -1488,6 +1508,10 @@ zc.notifyHandler = j => {
     || (j.method === 'state.updated' && p.reason === 'prompt_completed')
     || (j.method === 'computer-use/operation-event' && p.kind === 'turn-completed');
   if (ending && s?.awaitingTurnStart && s.awaitingTurnStart === s.turnGeneration) return;
+  const failed = (j.method === 'session/event' && p.type === 'turn.failed')
+    || (j.method === 'state.updated' && p.reason === 'prompt_failed')
+    || (j.method === 'computer-use/operation-event' && p.kind === 'turn-failed');
+  if (failed && s?.awaitingTurnStart === s?.turnGeneration && starting.has(s?.challengeId)) return;
   if (s && !ending && ((j.method === 'session/event' && (/tool/i.test(p.type || '') || p.type === 'activity'))
     || (j.method === 'computer-use/operation-event' && p.kind))) delete s.awaitingTurnStart;
   if (j.method === 'session/event') {
@@ -1579,10 +1603,10 @@ function applyExecutorSelection(c, selection) {
     const sid = c.sessionId;
     flushLogBuf(c, sid, true);
     if (!sessions.get(sid)?.logBuf) sessions.delete(sid);
-    sidIndex.delete(sid);
+    sidIndex.delete(sid); indexer.forgetNativeTitle(sid);
     zc.desktop?.forget?.(sid)?.catch(error => log('[zc] 订阅清理失败:', error.message));
     resetWorkflow(c);
-    c.sessionId = null; c.remoteSession = null; c.status = 'draft';
+    c.sessionId = null; c.remoteSession = null; c.nativeSession = false; c.status = 'draft';
     addTimeline(c, 'executor-changed', '执行器或引擎已改变，请重新派发');
   }
   c.executor = selection.executor; c.engine = selection.engine;
@@ -1805,7 +1829,7 @@ async function startSession(c) {
   const ex = resolveExecutor(c);
   if (ex !== zc && !zc.desktop) return startRemoteSession(c, ex);
   const native = !!zc.desktop;
-  const previous = { sessionId: c.sessionId, sessionDir: c.sessionDir, status: c.status, flag: c.flag, dispatchedAt: c.dispatchedAt, wpFed: c.wpFed,
+  const previous = { sessionId: c.sessionId, sessionDir: c.sessionDir, nativeSession: c.nativeSession, status: c.status, flag: c.flag, dispatchedAt: c.dispatchedAt, wpFed: c.wpFed,
     pendingAction: c.pendingAction, verdictRevision: c.verdictRevision, solveMs: c.solveMs, solveStartedAt: c.solveStartedAt, remoteSession: c.remoteSession };
   const unchanged = captureTurnGuard(c);
   dispatches.add(c.id);
@@ -1833,7 +1857,7 @@ async function startSession(c) {
     if (!unchanged()) throw httpError(409, '原会话已出现新回合，取消重新派发');
     const prompt = ex === zc ? renderPrompt(c) : renderPrompt(c, remotePromptCtx(ex, c)) + REMOTE_PROMPT_APPENDIX;
     resetWorkflow(c);
-    c.sessionId = sid; c.sessionDir = c.dir;
+    c.sessionId = sid; c.sessionDir = c.dir; c.nativeSession = native;
     if (ex !== zc) c.remoteSession = { id: sid, executor: ex.id, engine: 'zcode', dir: c.dir, root: ex.cfg.remoteRoot, native: true };
     const s = trackSession(sid, c);
     if (native) s.nativeSettings = applied;
@@ -1844,6 +1868,8 @@ async function startSession(c) {
     const line = previous.sessionId ? '\n↻ 重新派发，新会话已建立…\n' : '\n⏳ 会话已建立，模型连接中…\n';
     pushLine(c, line);
     let se, sendError;
+    // Native work survives this process: its new identity must be recoverable before admission.
+    if (native && !store._save('challenges.json', store.challenges)) throw httpError(507, '无法保存原生会话身份，本次消息尚未发送；请检查磁盘后重试');
     sendAttempted = true;
     try { se = await zc.req('session/send', { sessionId: sid, content: prompt }); }
     catch (e) {
@@ -1858,7 +1884,7 @@ async function startSession(c) {
 
     const old = previous.sessionId;
     // 旧会话重派后不会再发事件,热路径索引必须即时清,否则每个会话泄漏一条
-    if (old && old !== sid) { sidIndex.delete(old); zc.desktop?.forget?.(old)?.catch(e => log('[zc] 旧订阅清理失败:', e.message)); }
+    if (old && old !== sid) { sidIndex.delete(old); indexer.forgetNativeTitle(old); zc.desktop?.forget?.(old)?.catch(e => log('[zc] 旧订阅清理失败:', e.message)); }
     c.dispatchedAt = now();
     if (old) { flushLogBuf(c, old, true); if (!sessions.get(old)?.logBuf) sessions.delete(old); }
     addTimeline(c, old ? 'redispatched' : 'dispatched', old ? `旧会话 ${old}` : '');
@@ -1878,7 +1904,7 @@ async function startSession(c) {
       if (zc.down) pauseSolve(c);
       c.dispatchedAt = now();
       if (previous.sessionId && previous.sessionId !== sid) {
-        sidIndex.delete(previous.sessionId);
+        sidIndex.delete(previous.sessionId); indexer.forgetNativeTitle(previous.sessionId);
         flushLogBuf(c, previous.sessionId, true);
         if (!sessions.get(previous.sessionId)?.logBuf) sessions.delete(previous.sessionId);
         zc.desktop?.forget?.(previous.sessionId)?.catch(error => log('[zc] 旧订阅清理失败:', error.message));
@@ -1894,6 +1920,7 @@ async function startSession(c) {
       throw e;
     }
     if (sid) {
+      indexer.forgetNativeTitle(sid);
       flushLogBuf(c, sid, true);
       if (!sessions.get(sid)?.logBuf) sessions.delete(sid);
       try { await zc.req('session/stop', { sessionId: sid }, 10000); } catch {}
@@ -1913,6 +1940,7 @@ async function startSession(c) {
     } else {
       setStatus(c, c.status, 'dispatch-failed', e.message || e.code);
     }
+    if (native && sid) store._save('challenges.json', store.challenges);
     throw e;
   } finally {
     starting.delete(c.id);
@@ -2022,7 +2050,7 @@ const REMOTE_PROMPT_APPENDIX = `
 缺工具时优先换已有工具或 pip install --user,不为环境问题阻塞主线。`;
 
 async function startRemoteSession(c, ex) {
-  const previous = { sessionId: c.sessionId, status: c.status, flag: c.flag, dispatchedAt: c.dispatchedAt, wpFed: c.wpFed, engine: c.engine, remoteSession: c.remoteSession,
+  const previous = { sessionId: c.sessionId, nativeSession: c.nativeSession, status: c.status, flag: c.flag, dispatchedAt: c.dispatchedAt, wpFed: c.wpFed, engine: c.engine, remoteSession: c.remoteSession,
     pendingAction: c.pendingAction, verdictRevision: c.verdictRevision, solveMs: c.solveMs, solveStartedAt: c.solveStartedAt };
   const unchanged = captureTurnGuard(c);
   dispatches.add(c.id);
@@ -2038,7 +2066,7 @@ async function startRemoteSession(c, ex) {
     const sid = 'r_' + rid(12);
     const prompt = renderPrompt(c, remotePromptCtx(ex, c)) + REMOTE_PROMPT_APPENDIX;
     resetWorkflow(c);
-    c.sessionId = sid; c.engine = engine;
+    c.sessionId = sid; c.engine = engine; c.nativeSession = false;
     c.remoteSession = { id: null, executor: ex.id, engine, dir: c.dir, root: ex.cfg.remoteRoot };
     const s = trackSession(sid, c);
     s.remoteSid = null; s.executorId = ex.id;
@@ -2052,7 +2080,7 @@ async function startRemoteSession(c, ex) {
     turnStarted(c);
     c.dispatchedAt = now();
     const old = previous.sessionId;
-    if (old && old !== sid) sidIndex.delete(old);
+    if (old && old !== sid) { sidIndex.delete(old); indexer.forgetNativeTitle(old); }
     if (old) { flushLogBuf(c, old, true); if (!sessions.get(old)?.logBuf) sessions.delete(old); }
     addTimeline(c, old ? 'redispatched' : 'dispatched', `${ex.id}/${engine}`);
     mirrorMeta(c); sseSend({ type: 'refresh' }); saveChallenges();
@@ -2065,7 +2093,7 @@ async function startRemoteSession(c, ex) {
       if (failed) failed.turnOpen = false;
       flushLogBuf(c, c.sessionId, true);
       if (!failed?.logBuf) sessions.delete(c.sessionId);
-      sidIndex.delete(c.sessionId);
+      sidIndex.delete(c.sessionId); indexer.forgetNativeTitle(c.sessionId);
     }
     if (!keepExternal) Object.assign(c, previous);
     setStatus(c, c.status === 'queued' ? queuedReturnStatus(c) : c.status, 'dispatch-failed', String(e.message || e.code || e));

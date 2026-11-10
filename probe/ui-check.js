@@ -122,6 +122,20 @@ async (page) => {
     return [...els.get(c.id).querySelectorAll('.term-body .ln')].map(e => e.textContent).join('\n');
   });
   check(terminal === 'alphabeta\nsecond line', 'terminal must append every chunk to the correct line');
+  const previewBurst = await page.evaluate(async () => {
+    const c = ST.challenges[1], t = ensureTerm(c), live = els.get(c.id).querySelector('.term-h .live');
+    t.open = false; t.items = []; t.inited = false;
+    await new Promise(requestAnimationFrame);
+    const observer = new MutationObserver(() => {});
+    observer.observe(live, { childList: true, characterData: true, subtree: true });
+    for (let i = 0; i < 200; i++) termAppend(c, 'preview-' + i + '\n');
+    const immediateWrites = observer.takeRecords().length;
+    await new Promise(requestAnimationFrame);
+    observer.disconnect();
+    return { immediateWrites, preview: live.textContent, text: t.items.map(item => item.s || '').join('') };
+  });
+  check(previewBurst.immediateWrites <= 1, 'closed terminal previews must batch a stream burst into one frame');
+  check(previewBurst.preview === 'preview-199' && previewBurst.text.includes('preview-0\n'), 'batched previews must keep the latest line and every buffered delta');
   const bounded = await page.evaluate(async () => {
     const c = ST.challenges[1], t = ensureTerm(c); c.logTail = ''; t.items = []; t.inited = false; t.open = false;
     toggleTerm(c);

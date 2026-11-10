@@ -95,17 +95,22 @@ async function measurePage(browser, version, cards) {
               : { type: 'status', challengeId: c.id, sessionId: c.sessionId,
                 data: Math.floor(i / streams) % 2 ? 'idle' : 'running', active: Math.floor(i / streams) % 2 === 0, alert: null });
           });
-          const original = { updateStats, applyTaskFilters, renderTermInc };
+          const original = { updateStats, applyTaskFilters, renderTermInc, requestAnimationFrame };
           const calls = { stats: 0, filters: 0, terminal: 0 }, spent = { stats: 0, filters: 0, terminal: 0 };
           let inBurst = true, deferredMs = 0;
           const timed = (name, fn) => (...args) => {
             const start = performance.now(); calls[name]++;
             const result = fn(...args), elapsed = performance.now() - start;
-            spent[name] += elapsed; if (!inBurst) deferredMs += elapsed;
+            spent[name] += elapsed;
             return result;
           };
           updateStats = timed('stats', updateStats); applyTaskFilters = timed('filters', applyTaskFilters);
           renderTermInc = timed('terminal', renderTermInc);
+          // Count all deferred DOM work, including closed previews, without double-counting nested renderers.
+          window.requestAnimationFrame = callback => original.requestAnimationFrame.call(window, stamp => {
+            const start = performance.now();
+            try { return callback(stamp); } finally { if (!inBurst) deferredMs += performance.now() - start; }
+          });
           try {
             const start = performance.now();
             for (const data of messages) sse.onmessage({ data });
@@ -115,7 +120,7 @@ async function measurePage(browser, version, cards) {
             return { handlerMs, workMs: handlerMs + deferredMs, frameMs, calls, spent,
               running: Number($('#st-run').textContent), textOffset: [...terms.values()].reduce((sum, t) => sum + t.offset, 0),
               expectedOffset: kind === 'delta' ? events * payload.length : 0 };
-          } finally { ({ updateStats, applyTaskFilters, renderTermInc } = original); }
+          } finally { ({ updateStats, applyTaskFilters, renderTermInc } = original); window.requestAnimationFrame = original.requestAnimationFrame; }
         }, { kind, events });
         assert.equal(sample.running, kind === 'delta' ? 16 : 0, 'final counters must match received events');
         assert.equal(sample.textOffset, sample.expectedOffset, 'every delta must be retained at the correct stream offset');

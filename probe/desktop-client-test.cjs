@@ -102,6 +102,28 @@ test('two desktop bridge clients keep independent subscriptions and cleanup', as
   first.dispose(); assert.equal(disposed, 1);
 });
 
+test('renderer reload immediately reconnects instead of keeping a missing bridge alive', () => {
+  const client = new DesktopClient(); let closed = 0;
+  client.socket = { close() { closed++; } };
+  client.subscribed.add('sess_fixture');
+  client.receive(JSON.stringify({ method: 'Runtime.executionContextsCleared', params: {} }));
+  assert.equal(closed, 1, 'a reload destroys the bridge even while CDP remains connected');
+  assert.equal(client.subscribed.size, 0, 'old subscriptions must not qualify for warm sends');
+});
+
+test('a missing bridge lease reconnects even when CDP keeps responding', async () => {
+  const client = new DesktopClient(), realSetInterval = global.setInterval;
+  let closed = 0, heartbeat;
+  global.setInterval = fn => { heartbeat = fn; return { unref() {} }; };
+  try {
+    client.socket = { close() { closed++; } };
+    client.evaluate = async expression => vm.runInNewContext(expression);
+    client.startHeartbeat();
+    heartbeat(); await new Promise(setImmediate);
+    assert.equal(closed, 1, 'an absent renderer registry is a dead bridge, not a slow heartbeat');
+  } finally { global.setInterval = realSetInterval; }
+});
+
 test('an abandoned bridge lease disposes subscriptions without stopping the native turn', async () => {
   let expire, disposed = 0;
   const bridge = await bridgeFixture({}, true, {

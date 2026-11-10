@@ -42,8 +42,8 @@ class DesktopClient {
     this.heartbeat = setInterval(() => {
       if (this.alive) missed = 0;
       this.alive = false;
-      this.evaluate(`globalThis.__ctfOpsDesktopClients.get(${JSON.stringify(this.binding)}).touch()`, 5000)
-        .then(() => { missed = 0; }, () => { if (++missed >= 3) this.socket?.close(); });
+      this.evaluate(`globalThis.__ctfOpsDesktopClients?.get(${JSON.stringify(this.binding)})?.touch() === true`, 5000)
+        .then(present => { missed = 0; if (!present) this.socket?.close(); }, () => { if (++missed >= 3) this.socket?.close(); });
     }, 30000);
     this.heartbeat.unref();
   }
@@ -51,7 +51,10 @@ class DesktopClient {
     this.alive = true;
     let message;
     try { if (typeof raw !== 'string' || raw.length > 16 * 1024 * 1024) return; message = JSON.parse(raw); } catch { return; }
-    if (message.id != null) {
+    if (message.method === 'Runtime.executionContextsCleared') {
+      // A renderer reload destroys the bridge without necessarily closing its debugger socket.
+      this.subscribed.clear(); this.socket?.close();
+    } else if (message.id != null) {
       const request = this.pending.get(message.id); if (!request) return;
       this.pending.delete(message.id); clearTimeout(request.timer);
       if (message.error) request.reject(Object.assign(new Error(message.error.message), { code: 'CDP_ERROR', cdpCode: message.error.code }));
@@ -148,7 +151,7 @@ async function installDesktopBridge(binding) {
     'provider/testModelConnectivity': 'testModelConnectivity', 'session/lifecycle/ensureReady': 'ensureSessionReady',
   };
   clients.set(binding, {
-    touch() { clearTimeout(lease); lease = setTimeout(() => clients.get(binding)?.dispose(), 90000); },
+    touch() { clearTimeout(lease); lease = setTimeout(() => clients.get(binding)?.dispose(), 90000); return true; },
     dispose() { clearTimeout(lease); for (const s of subscriptions.values()) s.listener.dispose(); subscriptions.clear(); clients.delete(binding); },
     async request({ method, params, workspace }) {
       this.touch();
