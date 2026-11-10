@@ -137,12 +137,17 @@ def runtime():
 
 
 class Client:
+    WRITE_TIMEOUT = 30
+
     def __init__(self, command, env, on_event):
         self.proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env)
         self.messages = queue.Queue(maxsize=256)
         self.serial = 0
         self.on_event = on_event
-        threading.Thread(target=self.read_lines, daemon=True).start()
+        self.read_error = None
+        self.read_done = False
+        self.reader = threading.Thread(target=self.read_lines, daemon=True)
+        self.reader.start()
 
     def read_lines(self):
         try:
@@ -157,15 +162,48 @@ class Client:
                 except (ValueError, UnicodeError):
                     continue
                 if isinstance(message, dict):
-                    self.messages.put(message)
+                    self.messages.put(message, timeout=1)
+        except queue.Full:
+            self.read_error = RuntimeError("zcode app-server event queue overflow")
+            # Break the stdout/stdin cycle even if the child ignores graceful termination.
+            self.proc.kill()
         finally:
-            self.messages.put(None)
+            self.read_done = True
+            try:
+                self.messages.put_nowait(None)
+            except queue.Full:
+                pass
 
     def send(self, message):
-        self.proc.stdin.write((json.dumps(message, ensure_ascii=False) + "\n").encode("utf-8"))
-        self.proc.stdin.flush()
+        if self.read_error:
+            raise self.read_error
+        encoded = (json.dumps(message, ensure_ascii=False) + "\n").encode("utf-8")
+
+        def expire():
+            self.read_error = self.read_error or TimeoutError("zcode app-server write timeout")
+            self.proc.kill()
+
+        watchdog = threading.Timer(self.WRITE_TIMEOUT, expire)
+        watchdog.daemon = True
+        watchdog.start()
+        try:
+            self.proc.stdin.write(encoded)
+            self.proc.stdin.flush()
+        except OSError as error:
+            if self.read_error:
+                raise self.read_error from error
+            raise
+        finally:
+            watchdog.cancel()
+            watchdog.join()
+        if self.read_error:
+            raise self.read_error
 
     def receive(self, timeout=60):
+        if self.read_error:
+            raise self.read_error
+        if self.read_done and self.messages.empty():
+            raise RuntimeError("zcode app-server disconnected")
         message = self.messages.get(timeout=timeout)
         if message is None:
             raise RuntimeError("zcode app-server disconnected")
@@ -179,8 +217,8 @@ class Client:
     def call(self, method, params):
         self.serial += 1
         request_id = self.serial
-        self.send(dict(id=request_id, method=method, params=params))
         deadline = time.monotonic() + 30
+        self.send(dict(id=request_id, method=method, params=params))
         while True:
             message = self.receive(max(.01, deadline - time.monotonic()))
             if message.get("id") == request_id and "method" not in message:
@@ -199,6 +237,12 @@ class Client:
             except subprocess.TimeoutExpired:
                 self.proc.kill()
                 self.proc.wait()
+        self.reader.join(timeout=2)
+        for pipe in [self.proc.stdin, *([] if self.reader.is_alive() else [self.proc.stdout])]:
+            try:
+                pipe.close()
+            except OSError:
+                pass
 
 
 def emit(kind, **fields):
@@ -218,6 +262,7 @@ def main():
         index.verify_session(sid)
     prompt = sys.stdin.read()
     active = False
+    admitted = False
     awaiting_start = bool(sid)
     done = False
     solved = options.get("solved") is True
@@ -238,7 +283,7 @@ def main():
                   or (method == "state.updated" and p.get("reason") == "prompt_completed")
                   or (method == "computer-use/operation-event" and p.get("kind") == "turn-completed"))
         if ending:
-            if not awaiting_start:
+            if not awaiting_start or (failed and admitted):
                 if failed:
                     error = payload.get("error") or p.get("error") or "zcode turn failed"
                     raise RuntimeError(str(error.get("message", error) if isinstance(error, dict) else error))
@@ -280,6 +325,7 @@ def main():
         emit("session", session_id=sid)
         active = True
         client.call("session/send", dict(sessionId=sid, content=prompt))
+        admitted = True
         while not done:
             try:
                 client.receive()

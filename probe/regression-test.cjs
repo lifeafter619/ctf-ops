@@ -48,6 +48,7 @@ function harness(t, options = {}) {
     console: { log: (...args) => output.push(['log', ...args]), error: (...args) => output.push(['error', ...args]) },
     process: proc,
     require: name => name === 'os' ? { ...os, homedir: () => root }
+      : name === 'crypto' && options.crypto ? options.crypto
       : name === 'fs' && options.fs ? options.fs
       : name === 'child_process' && (options.spawn || options.exec) ? { ...require(name),
         ...(options.spawn ? { spawn: options.spawn } : {}), ...(options.exec ? { exec: options.exec } : {}) } : require(name),
@@ -127,6 +128,162 @@ test('operator candidates require a verdict and never schedule writeup from mode
   app.turnCompleted(c); await tick();
   assert.equal(c.status, 'review');
   assert.equal(c.wpFed, false);
+});
+
+for (const resource of ['challenges', 'boards']) test(`resource ids retry collisions for ${resource}`, async t => {
+  const crypto = require('node:crypto');
+  let fixed = false, calls = 0;
+  const app = harness(t, { crypto: { ...crypto, randomBytes(size) {
+    return fixed ? Buffer.alloc(size, ++calls <= 2 ? 1 : 2) : crypto.randomBytes(size);
+  } } });
+  fixed = true;
+  const first = await api(app, 'POST', '/api/' + resource, { boardId: 'web', title: 'id-first', name: 'id-first' });
+  const second = await api(app, 'POST', '/api/' + resource, { boardId: 'web', title: 'id-second', name: 'id-second' });
+  assert.equal(first.status, 200); assert.equal(second.status, 200);
+  const key = resource === 'challenges' ? 'challenge' : 'board';
+  assert.notEqual(first.body[key].id, second.body[key].id, 'a repeated random value must never alias another resource');
+  assert.ok(second.body[key].id.length >= 26, 'new ids must have at least 96 bits of randomness');
+});
+
+test('token rotation commits revocation before reporting success and preserves credentials on disk failure', async t => {
+  let fail = false;
+  const app = harness(t, { fs: { ...fs, renameSync(from, to) {
+    if (fail && to.endsWith('config.json')) throw new Error('fixture config write denied');
+    return fs.renameSync(from, to);
+  } } });
+  const original = app.store.config.token, file = path.join(app.root, 'data/config.json');
+  const first = await api(app, 'POST', '/api/config/reset-token');
+  assert.equal(first.status, 200);
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).token, first.body.token, 'successful revocation must survive immediate restart');
+  assert.equal((await api(app, 'GET', '/api/config', undefined, original)).status, 401);
+  const stream = { end() { this.ended = true; }, write() {} }; app.sseClients.add(stream);
+  fail = true;
+  const rejected = await api(app, 'POST', '/api/config/reset-token');
+  assert.equal(rejected.status, 507);
+  assert.equal(app.store.config.token, first.body.token);
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).token, first.body.token);
+  assert.equal(stream.ended, undefined, 'failed rotation must not disconnect authenticated clients');
+  assert.equal((await api(app, 'GET', '/api/config')).status, 200);
+});
+
+for (const operation of ['create', 'rename', 'delete']) test(`task filesystem ${operation} remains consistent when state persistence fails`, async t => {
+  let fail = false;
+  const app = harness(t, { fs: { ...fs, renameSync(from, to) {
+    if (fail && to.endsWith('challenges.json')) throw new Error('fixture state write denied');
+    return fs.renameSync(from, to);
+  } } });
+  const c = app.add('durable-task');
+  app.store._save('challenges.json', app.store.challenges);
+  const original = JSON.stringify(c), dir = path.join(app.root, 'tasks', c.dir);
+  fs.writeFileSync(path.join(dir, 'evidence.txt'), 'keep evidence');
+  fail = true;
+  const request = () => operation === 'create'
+    ? api(app, 'POST', '/api/challenges', { boardId: 'web', title: 'durable-created' })
+    : operation === 'rename' ? api(app, 'PUT', '/api/challenges/' + c.id, { title: 'durable-renamed' })
+    : api(app, 'DELETE', '/api/challenges/' + c.id + '?purgeDir=1');
+  const rejected = await request();
+  assert.equal(rejected.status, 507);
+  assert.equal(app.store.challenges.length, 1);
+  assert.equal(JSON.stringify(c), original, 'failed filesystem transitions must preserve card metadata');
+  assert.equal(fs.readFileSync(path.join(dir, 'evidence.txt'), 'utf8'), 'keep evidence');
+  assert.equal(fs.existsSync(path.join(app.root, 'tasks/durable-created')), false);
+  assert.equal(fs.existsSync(path.join(app.root, 'tasks/durable-renamed')), false);
+  fail = false;
+  assert.equal((await request()).status, 200);
+  const saved = JSON.parse(fs.readFileSync(path.join(app.root, 'data/challenges.json'), 'utf8'));
+  assert.equal(JSON.stringify(saved), JSON.stringify(app.store.challenges), 'successful filesystem transitions must commit before responding');
+});
+
+test('failed combined rename and executor change preserves the live session subscription', async t => {
+  let fail = false;
+  const app = harness(t, { fs: { ...fs, renameSync(from, to) {
+    if (fail && to.endsWith('challenges.json')) throw new Error('fixture state write denied');
+    return fs.renameSync(from, to);
+  } } });
+  const c = app.add('combined-rename');
+  await app.dispatchChallenge(c, true); app.turnCompleted(c);
+  const sid = c.sessionId, tracker = app.sessions.get(sid);
+  const forgotten = [];
+  app.zc.desktop = { forget: async id => forgotten.push(id) };
+  app.store.config.executors = [{ id: 'fixture', engines: ['zcode'], remoteRoot: '/opt/fixture' }];
+  const original = JSON.stringify(c);
+  fail = true;
+  const result = await api(app, 'PUT', '/api/challenges/' + c.id, { title: 'combined-renamed', executor: 'fixture' });
+  assert.equal(result.status, 507);
+  assert.equal(JSON.stringify(c), original);
+  assert.equal(app.sessions.get(sid), tracker);
+  assert.equal(app.challengeBySession(sid), c);
+  assert.deepEqual(forgotten, []);
+  fail = false;
+  assert.equal((await api(app, 'PUT', '/api/challenges/' + c.id, { title: 'combined-renamed', executor: 'fixture' })).status, 200);
+  assert.equal(app.sessions.has(sid), false);
+  assert.deepEqual(forgotten, [sid]);
+  assert.equal(c.sessionId, null);
+});
+
+for (const ending of ['completed', 'failed', 'stopped', 'reconciled']) test(`native remote ${ending} reserves artifact collection before follow-up`, async t => {
+  const app = harness(t), c = app.add('native-pull-' + ending), pending = deferred();
+  const cfg = { id: 'fixture', engines: ['zcode'], remoteRoot: '/opt/fixture' };
+  const ex = new app.RemoteCliExecutor(cfg);
+  let pulls = 0;
+  ex.pullArtifacts = async () => { pulls++; await pending.promise; };
+  app.remoteExecutors.set(cfg.id, ex); app.store.config.executors = [cfg]; app.zc.desktop = {};
+  Object.assign(c, { executor: cfg.id, engine: 'zcode', sessionId: 'sess_native_pull', nativeSession: true, status: 'running',
+    remoteSession: { id: 'sess_native_pull', native: true, engine: 'zcode', dir: c.dir, root: cfg.remoteRoot } });
+  app.turnStarted(c);
+  const event = { method: 'session/event', params: { sessionId: c.sessionId, type: 'turn.' + ending } };
+  if (ending === 'stopped') await app.stopChallenge(c);
+  else if (ending === 'reconciled') {
+    app.zc.subscribe = async () => {};
+    app.zc.req = async () => ({ result: { session: { status: 'idle' } } });
+    await app.reconcile(); await app.reconcile();
+  } else { app.zc.notifyHandler(event); app.zc.notifyHandler(event); }
+  await tick();
+  assert.equal(pulls, 1, 'duplicate end signals must not duplicate collection');
+  assert.equal((await api(app, 'DELETE', '/api/challenges/' + c.id)).status, 409);
+  assert.equal((await api(app, 'PUT', '/api/challenges/' + c.id, { title: 'during-pull' })).status, 409);
+  pending.resolve(); await tick(); await tick();
+  assert.equal(c.timeline.filter(item => item.event === 'artifacts-pulled').length, 1);
+  app.zc.notifyHandler({ method: 'session/event', params: { sessionId: c.sessionId, type: 'turn.completed' } });
+  if (ending === 'reconciled') await app.reconcile();
+  await tick(); assert.equal(pulls, 1, 'late completion or repeated recovery must not repeat collection');
+  assert.equal((await api(app, 'PUT', '/api/challenges/' + c.id, { title: 'after-pull' })).status, 200);
+});
+
+for (const scenario of ['released tracker', 'waiting follow-up']) test(`native artifact results survive a ${scenario}`, async t => {
+  const app = harness(t), c = app.add('native-artifact-result'), pending = deferred();
+  const cfg = { id: 'fixture', engines: ['zcode'], remoteRoot: '/opt/fixture' };
+  const ex = new app.RemoteCliExecutor(cfg), sid = 'sess_native_result', calls = [];
+  ex.down = false;
+  ex.pullArtifacts = async () => {
+    await pending.promise;
+    if (scenario === 'waiting follow-up') throw new Error('fixture artifact transfer failed');
+  };
+  ex.prepareWorkspace = async () => { calls.push('prepare'); };
+  app.remoteExecutors.set(cfg.id, ex); app.store.config.executors = [cfg];
+  app.zc.desktop = { subscribed: new Set([sid]) };
+  app.zc.req = async method => { calls.push(method); return { result: { session: { status: 'idle' } } }; };
+  Object.assign(c, { executor: cfg.id, engine: 'zcode', sessionId: sid, nativeSession: true, status: 'running',
+    remoteSession: { id: sid, native: true, engine: 'zcode', dir: c.dir, root: cfg.remoteRoot } });
+  app.turnStarted(c);
+  if (scenario === 'released tracker') c.status = 'failed';
+  app.turnCompleted(c);
+  await tick();
+  if (scenario === 'released tracker') {
+    app.flushAllLogs();
+    assert.equal(app.sessions.has(sid), false, 'terminal trackers may be released while the transfer runs');
+    pending.resolve(); await tick(); await tick();
+    assert.ok(c.timeline.some(item => item.event === 'artifacts-pulled'), 'completed transfer must remain visible after tracker release');
+  } else {
+    const feeding = app.feedChallenge(c, 'continue after collection');
+    await tick();
+    assert.ok(!calls.includes('prepare') && !calls.includes('session/send'), 'follow-up must wait for artifact collection');
+    pending.resolve();
+    await feeding;
+    assert.ok(c.timeline.some(item => item.event === 'artifacts-pull-failed' && item.note.includes('fixture artifact transfer failed')),
+      'a waiting follow-up must not hide the previous transfer failure');
+    assert.ok(calls.includes('session/send'));
+  }
 });
 
 test('operator formats and ranked JSON candidates survive split chunks and final lines', async t => {
@@ -256,7 +413,7 @@ test('native recovery tracks remote, review and writeup turns without reviving f
   const app = harness(t), remote = app.add('native-remote'), review = app.add('native-review'), writeup = app.add('native-writeup');
   Object.assign(remote, { executor: 'srv1', remoteSession: { id: 'sess_remote', native: true }, sessionId: 'sess_remote', status: 'running' });
   Object.assign(review, { sessionId: 'sess_review', status: 'review', candidates: [{ value: 'result{review}', verdict: 'pending', sessionId: 'sess_review' }] });
-  Object.assign(writeup, { sessionId: 'sess_writeup', status: 'solved', flag: 'result{writeup}', pendingAction: { kind: 'writeup', status: 'sent', sessionId: 'sess_writeup' } });
+  Object.assign(writeup, { sessionId: 'sess_writeup', status: 'solved', flag: 'result{writeup}', pendingAction: { kind: 'writeup', status: 'sent', sessionId: 'sess_writeup', revision: writeup.verdictRevision } });
   app.zc.desktop = {}; const subscriptions = [];
   app.zc.subscribe = async sid => subscriptions.push(sid);
   app.zc.req = async (method, params) => ({ result: { session: { status: params.sessionId === remote.sessionId ? 'idle' : 'running' }, runtime: { activeTurnId: params.sessionId === remote.sessionId ? null : 'turn_fixture' } } });
@@ -267,6 +424,77 @@ test('native recovery tracks remote, review and writeup turns without reviving f
   assert.equal(app.sessions.get(writeup.sessionId).turnPurpose, 'writeup');
   assert.equal(writeup.solveStartedAt, null);
 });
+
+for (const delivery of ['sent', 'uncertain']) test(`native recovery collects a restarted ${delivery} writeup once without resending`, async t => {
+  const app = harness(t), c = app.add('native-restarted-writeup');
+  const cfg = { id: 'fixture', engines: ['zcode'], remoteRoot: '/opt/fixture' }, calls = [];
+  const ex = new app.RemoteCliExecutor(cfg);
+  let pulls = 0;
+  ex.pullArtifacts = async () => { pulls++; };
+  app.remoteExecutors.set(cfg.id, ex); app.store.config.executors = [cfg]; app.zc.desktop = {};
+  Object.assign(c, { executor: cfg.id, engine: 'zcode', sessionId: 'sess_restarted_wp', status: 'solved', flag: 'accepted fixture',
+    remoteSession: { id: 'sess_restarted_wp', native: true, engine: 'zcode', dir: c.dir, root: cfg.remoteRoot } });
+  c.pendingAction = { kind: 'writeup', status: delivery, sessionId: c.sessionId, revision: c.verdictRevision, prompt: 'write fixture documentation' };
+  app.zc.subscribe = async () => {};
+  app.zc.req = async method => {
+    calls.push(method);
+    return { result: method === 'session/messages'
+      ? { messages: [{ info: { id: 'msg_writeup', role: 'user' }, parts: [{ type: 'text', text: c.pendingAction.prompt }] }] }
+      : { session: { status: 'idle' } } };
+  };
+  await app.reconcile(); await tick();
+  assert.equal(c.pendingAction.status, 'sent');
+  assert.ok(c.pendingAction.completedAt, 'receipt confirmation and completion must happen in the same recovery');
+  assert.equal(pulls, 1, 'a persisted unfinished writeup must collect artifacts after restart');
+  await app.reconcile(); await tick();
+  assert.equal(pulls, 1, 'completed recovery must not collect the same writeup again');
+  assert.equal(calls.filter(method => method === 'session/send').length, 0);
+  assert.equal(c.solveStartedAt, null);
+});
+
+for (const stale of ['session', 'revision']) test(`native recovery ignores a sent writeup from a stale ${stale}`, async t => {
+  const app = harness(t), c = app.add('native-stale-writeup');
+  Object.assign(c, { executor: 'fixture', sessionId: 'sess_current_wp', status: 'solved', flag: 'accepted fixture',
+    remoteSession: { id: 'sess_current_wp', native: true } });
+  c.pendingAction = { kind: 'writeup', status: 'sent', sessionId: stale === 'session' ? 'sess_old_wp' : c.sessionId,
+    revision: c.verdictRevision + (stale === 'revision' ? 1 : 0) };
+  let pulls = 0;
+  app.remoteExecutors.set('fixture', { pullArtifacts: async () => { pulls++; } });
+  app.zc.desktop = {}; app.zc.subscribe = async () => {};
+  app.zc.req = async () => ({ result: { session: { status: 'idle' } } });
+  await app.reconcile(); await tick();
+  assert.equal(c.pendingAction.completedAt, undefined);
+  assert.equal(pulls, 0);
+});
+
+for (const race of ['turn', 'event', 'session']) for (const failed of [false, true])
+  test(`native recovery ignores an old receipt ${failed ? 'failure' : 'success'} after a newer ${race}`, async t => {
+    const app = harness(t), c = app.add('native-receipt-race'), entered = deferred(), receipt = deferred();
+    Object.assign(c, { executor: 'fixture', sessionId: 'sess_receipt_race', status: 'solved', flag: 'accepted fixture',
+      remoteSession: { id: 'sess_receipt_race', native: true } });
+    const action = c.pendingAction = { kind: 'writeup', status: 'uncertain', sessionId: c.sessionId,
+      revision: c.verdictRevision, prompt: 'write fixture documentation' };
+    let pulls = 0;
+    app.remoteExecutors.set('fixture', { pullArtifacts: async () => { pulls++; } });
+    app.zc.desktop = {}; app.zc.subscribe = async () => {};
+    app.zc.req = async method => {
+      if (method === 'session/messages') { entered.resolve(); return receipt.promise; }
+      return { result: { session: { status: 'idle' } } };
+    };
+    const recovering = app.reconcile(); await entered.promise;
+    const tracker = app.sessions.get(c.sessionId);
+    if (race === 'turn') app.turnStarted(c);
+    else if (race === 'event') app.appendDelta(c, 'new native output\n');
+    else c.sessionId = 'sess_replacement';
+    receipt.resolve(failed ? { error: { message: 'old receipt lookup failed' } }
+      : { result: { messages: [{ info: { id: 'msg_race', role: 'user' }, parts: [{ type: 'text', text: action.prompt }] }] } });
+    await recovering; await tick();
+    assert.equal(c._reconciledAt, undefined, 'an outdated idle snapshot must not complete recovery');
+    assert.equal(action.completedAt, undefined);
+    assert.equal(pulls, 0);
+    assert.equal(tracker.connectionLost, undefined, 'a failed outdated lookup must not disconnect the current turn');
+    if (race === 'turn') { assert.equal(tracker.turnOpen, true); assert.equal(c.status, 'running'); }
+  });
 
 test('native recovery preserves queued work and a newer turn that races the status read', async t => {
   const app = harness(t), c = app.add('native-race'), queued = app.add('native-queued');

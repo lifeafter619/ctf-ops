@@ -1166,7 +1166,20 @@ function syncCards() {
     if (ordered) for (let i = 0; i < existing.length; i++) if (existing[i] !== nodes[i]) { ordered = false; break; }
     if (!ordered) nodes.forEach(n => body.append(n));
   }
-  for (const c of ST.challenges) refreshCardShell(c);
+  const context = JSON.stringify([ST.boards, ST.variants, ST.config, modelsVersion, linkAuth()]);
+  for (const c of ST.challenges) {
+    const card = els.get(c.id); if (!card) continue;
+    // Log tails share their existing string; do not duplicate large logs in the render cache.
+    const { logTail, ...fields } = c;
+    const snapshot = JSON.stringify([fields, folded.has(c.id)]);
+    const editing = card.contains(document.activeElement) || unsavedEdits.has(c.id) || attachmentsPending(c)
+      || card._feeding || card._dispatching || card._deletingAttachment || card._verdictSaving;
+    if (!editing && card._shellSnapshot === snapshot && card._shellContext === context && card._shellLogTail === logTail) continue;
+    refreshCardShell(c);
+    // shortcut: oversized metadata always renders; avoid retaining another large copy per card.
+    card._shellSnapshot = !editing && snapshot.length <= 32768 ? snapshot : null;
+    card._shellContext = context; card._shellLogTail = logTail;
+  }
   applyTaskFilters();
 }
 
@@ -1535,6 +1548,7 @@ const CHIP_TXT = { draft: '草稿', queued: '排队中', running: '运行中', i
 const needsAttention = c => c.status === 'review' || (!!c.alert && !isRunning(c)) || (isRunning(c) && c.stall?.kind === 'permission');
 function refreshCardShell(c) {
   const card = els.get(c.id); if (!card) return;
+  card._shellSnapshot = null; // Direct event/local rendering invalidates the last bulk snapshot.
   const chip = card.querySelector('.chip');
   chip.className = 'chip ' + c.status; card.dataset.status = c.status;
   const isFolded = folded.has(c.id), foldButton = card.querySelector('[name=fold]');
@@ -1851,10 +1865,11 @@ function fillModelControls(c, card) {
   const model = editedValue(c, 'model', c.model), value = modelKey(model);
   if (document.activeElement !== select) {
     if (select.dataset.full !== String(modelsVersion)) {
-      if (select.dataset.value !== value || select.dataset.full || !select.options.length) {
+      if (select.dataset.value !== value || select.dataset.full || select.options[0]?.textContent !== modelName(model)) {
         select.replaceChildren(new Option(modelName(model), value)); delete select.dataset.full;
       }
     } else if (![...select.options].some(option => option.value === value)) select.add(new Option(modelName(model), value));
+    if (select.dataset.full === String(modelsVersion) && select.options[0].textContent !== modelName(null)) select.options[0].textContent = modelName(null);
     select.dataset.value = value; select.value = value;
     select.title = '派发和续喂使用的模型：' + modelName(model);
   }

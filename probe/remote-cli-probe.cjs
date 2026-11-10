@@ -68,18 +68,21 @@ const summarize = (lines, label) => {
 };
 
 (async () => {
+  const engines = engineArg === 'check' ? ex.engines : engineArg === 'both'
+    ? ex.engines.filter(engine => ['claude', 'codex'].includes(engine)) : [engineArg];
+  if (!engines.length || engines.some(engine => !['claude', 'codex', ...(engineArg === 'check' ? ['zcode'] : [])].includes(engine)))
+    throw new Error('no supported engines selected');
   console.log(`[1] 检查 ${exId} …`);
-  const health = JSON.parse((await ssh('python3 -c ' + quote(fs.readFileSync(path.join(ROOT, 'remote', 'health.py'), 'utf8')))).trim().split(/\r?\n/).at(-1));
+  const health = JSON.parse((await ssh('python3 -c ' + quote(fs.readFileSync(path.join(ROOT, 'remote', 'health.py'), 'utf8'))
+    + ' ' + engines.map(quote).join(' '))).trim().split(/\r?\n/).at(-1));
   console.log('    SSH OK; 认证配置: ' + JSON.stringify(health));
   console.log('    此检查不验证 API 凭据有效性。');
   if (engineArg === 'check') return;
-  for (const eng of ex.engines) {
+  for (const eng of engines) {
     try { console.log(`    ${eng}: ${(await ssh(`${eng} --version`)).trim()}`); }
     catch (e) { console.log(`    ${eng}: 版本检查失败 —— ${e.message}`); }
   }
 
-  const engines = engineArg === 'both' ? ex.engines : [engineArg];
-  if (engines.some(engine => !['claude', 'codex'].includes(engine))) throw new Error('engine must be claude, codex or both');
   if (!/^~?[A-Za-z0-9._/-]{0,120}$/.test(ex.remoteRoot) || ex.remoteRoot.includes('..')) throw new Error('invalid remoteRoot');
   const dir = ex.remoteRoot.startsWith('~/') ? `"$HOME"/'${ex.remoteRoot.slice(2)}/probe'` : `'${ex.remoteRoot}/probe'`;
   for (const engine of engines) {

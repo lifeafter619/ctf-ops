@@ -5,6 +5,8 @@ import pathlib
 import runpy
 import sqlite3
 import tempfile
+import threading
+import time
 import unittest
 from contextlib import closing
 from unittest.mock import patch
@@ -160,8 +162,9 @@ class IndexTests(unittest.TestCase):
                    dict(method='computer-use/operation-event', params=dict(sessionId='sess_owned', kind='turn-failed'))]
         for ending in endings:
             with self.subTest(method=ending['method']):
-                updates = self.run_resumed_turn(ending=ending, expected_error=RuntimeError)
-                self.assertEqual(updates[-1], ('error', False))
+                for start_event in (None, False):
+                    updates = self.run_resumed_turn(ending=ending, start_event=start_event, expected_error=RuntimeError)
+                    self.assertEqual(updates[-1], ('error', False))
 
     def test_old_failure_is_ignored_until_resumed_turn_activity(self):
         self.assertEqual(self.run_resumed_turn(late_end=dict(method='session/event', params=dict(sessionId='sess_owned', type='turn.failed', payload=dict(error=dict(message='old failure')))))[-1], ('completed', False))
@@ -277,6 +280,84 @@ class IndexTests(unittest.TestCase):
                 self.assertEqual(bridge.main(), 0)
         self.assertTrue(received, 'bridge must process the current turn before closing')
         return updates
+
+
+class ClientTests(unittest.TestCase):
+    def run_call(self, source, content):
+        events, results, errors = [], [], []
+        client = bridge.Client([bridge.sys.executable, '-I', '-u', '-c', source], None, events.append)
+
+        def call():
+            try:
+                results.append(client.call('session/send', dict(content=content)))
+            except Exception as error:
+                errors.append(error)
+
+        worker = threading.Thread(target=call, daemon=True)
+        worker.start()
+        try:
+            worker.join(timeout=5)
+            self.assertFalse(worker.is_alive(), 'backpressure must not leave the RPC blocked writing stdin')
+            return events, results, errors
+        finally:
+            if client.proc.poll() is None:
+                client.proc.kill()
+                client.proc.wait(timeout=5)
+            worker.join(timeout=5)
+            client.close()
+
+    def test_backpressure_unblocks_a_large_request_with_an_explicit_error(self):
+        source = """
+import json,sys
+for i in range(300):
+    print(json.dumps({'method':'event','params':{'index':i,'text':'x'*16384}}),flush=True)
+request=json.loads(sys.stdin.readline())
+print(json.dumps({'id':request['id'],'result':{'accepted':True}}),flush=True)
+"""
+        _, results, errors = self.run_call(source, 'p' * (4 * 1024 * 1024))
+        self.assertEqual(results, [])
+        self.assertEqual(len(errors), 1)
+        self.assertIsInstance(errors[0], RuntimeError)
+        self.assertIn('event queue overflow', str(errors[0]))
+
+    def test_an_ordinary_burst_is_drained_without_losing_events(self):
+        source = """
+import json,sys
+for i in range(300):
+    print(json.dumps({'method':'event','params':{'index':i,'text':'x'*16384}}),flush=True)
+request=json.loads(sys.stdin.readline())
+print(json.dumps({'id':request['id'],'result':{'accepted':True}}),flush=True)
+"""
+        events, results, errors = self.run_call(source, 'small prompt')
+        self.assertEqual(errors, [])
+        self.assertEqual(results, [dict(accepted=True)])
+        self.assertEqual([event['params']['index'] for event in events], list(range(300)))
+
+    def test_unresponsive_child_cannot_block_stdin_forever(self):
+        with patch.object(bridge.Client, 'WRITE_TIMEOUT', .2, create=True):
+            _, results, errors = self.run_call('import time; time.sleep(10)', 'p' * (4 * 1024 * 1024))
+        self.assertEqual(results, [])
+        self.assertEqual(len(errors), 1)
+        self.assertIsInstance(errors[0], TimeoutError)
+        self.assertIn('write timeout', str(errors[0]))
+
+    def test_disconnect_preserves_the_messages_in_a_full_queue(self):
+        source = "import json\nfor i in range(256): print(json.dumps({'method':'event','params':{'index':i}}),flush=True)"
+        events = []
+        client = bridge.Client([bridge.sys.executable, '-I', '-u', '-c', source], None, events.append)
+        try:
+            client.proc.wait(timeout=5)
+            deadline = time.monotonic() + 5
+            while client.messages.qsize() < 256 and time.monotonic() < deadline:
+                time.sleep(.01)
+            self.assertEqual(client.messages.qsize(), 256)
+            for _ in range(256):
+                client.receive(timeout=.5)
+            with self.assertRaisesRegex(RuntimeError, 'disconnected'):
+                client.receive(timeout=.5)
+            self.assertEqual([event['params']['index'] for event in events], list(range(256)))
+        finally:
+            client.close()
 
 
 if __name__ == "__main__":

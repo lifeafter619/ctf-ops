@@ -1468,6 +1468,7 @@ function turnCompleted(c, payload) {
   if (s.turnPurpose === 'writeup' && c.pendingAction?.kind === 'writeup') c.pendingAction.completedAt = now();
   s.turnPurpose = null;
   if (['running', 'solved', 'review'].includes(c.status)) setStatus(c, idleStatus(c), 'turn-completed');
+  if (c.remoteSession?.native) pullRemoteArtifacts(c, remoteExecutors.get(executorIdOf(c)));
   autoWriteup(c);
   pump(); // 有槽位空出则出队下一个
 }
@@ -1497,6 +1498,7 @@ function turnFailed(c, payload) {
   }
   s.turnPurpose = null;
   setStatus(c, c.flag ? 'solved' : idleStatus(c) === 'review' ? 'review' : 'failed', 'turn-failed', message);
+  if (c.remoteSession?.native) pullRemoteArtifacts(c, remoteExecutors.get(executorIdOf(c)));
   flushLogBuf(c); sseSend({ type: 'refresh' }); autoWriteup(c); pump();
 }
 
@@ -1599,17 +1601,22 @@ function validateExecutorSelection(c, body) {
   return { executor, engine, changed };
 }
 function applyExecutorSelection(c, selection) {
+  let sid;
   if (selection.changed && c.sessionId) {
-    const sid = c.sessionId;
-    flushLogBuf(c, sid, true);
-    if (!sessions.get(sid)?.logBuf) sessions.delete(sid);
-    sidIndex.delete(sid); indexer.forgetNativeTitle(sid);
-    zc.desktop?.forget?.(sid)?.catch(error => log('[zc] 订阅清理失败:', error.message));
+    sid = c.sessionId;
     resetWorkflow(c);
     c.sessionId = null; c.remoteSession = null; c.nativeSession = false; c.status = 'draft';
     addTimeline(c, 'executor-changed', '执行器或引擎已改变，请重新派发');
   }
   c.executor = selection.executor; c.engine = selection.engine;
+  return sid;
+}
+function releaseExecutorSession(c, sid) {
+  if (!sid) return;
+  flushLogBuf(c, sid, true);
+  if (!sessions.get(sid)?.logBuf) sessions.delete(sid);
+  sidIndex.delete(sid); indexer.forgetNativeTitle(sid);
+  zc.desktop?.forget?.(sid)?.catch(error => log('[zc] 订阅清理失败:', error.message));
 }
 const remoteExecutors = new Map(); // id → RemoteCliExecutor(M2 起)
 function resolveExecutor(c) {
@@ -2029,16 +2036,23 @@ function watchRemoteRun(c, ex, run) {
       setStatus(c, c.flag ? 'solved' : 'interrupted', 'remote-exit-error', errTail.trim().slice(-160));
     }
     // Reserve the pull before turnCompleted can start an automatic follow-up.
-    const sid = c.sessionId;
-    const pulling = ex.pullArtifacts(c)
-      .then(() => { if (c.sessionId === sid) { addTimeline(c, 'artifacts-pulled', ex.id); saveChallenges(); } })
-      .catch(e => { if (c.sessionId === sid) { addTimeline(c, 'artifacts-pull-failed', String(e.message || e.code || e).slice(0, 160)); saveChallenges(); } })
-      .finally(() => { if (artifactPulls.get(c.id) === pulling) artifactPulls.delete(c.id); });
-    artifactPulls.set(c.id, pulling);
+    pullRemoteArtifacts(c, ex);
     turnCompleted(c, null);
   });
   // Keep stdin open: the supervisor treats its EOF as cancellation, while the CLI receives a complete prompt.
   try { run.proc.stdin.write(JSON.stringify(run.prompt) + '\n'); } catch (e) { fail(e.message); throw e; }
+}
+
+function pullRemoteArtifacts(c, ex) {
+  if (!ex || artifactPulls.has(c.id)) return artifactPulls.get(c.id);
+  const sid = c.sessionId;
+  const current = () => challengeById(c.id) === c && c.sessionId === sid;
+  const pulling = Promise.resolve().then(() => ex.pullArtifacts(c))
+    .then(() => { if (current()) { addTimeline(c, 'artifacts-pulled', ex.id); saveChallenges(); } })
+    .catch(e => { if (current()) { addTimeline(c, 'artifacts-pull-failed', String(e.message || e.code || e).slice(0, 160)); saveChallenges(); } })
+    .finally(() => { if (artifactPulls.get(c.id) === pulling) artifactPulls.delete(c.id); });
+  artifactPulls.set(c.id, pulling);
+  return pulling;
 }
 
 const REMOTE_PROMPT_APPENDIX = `
@@ -2359,9 +2373,10 @@ async function stopChallenge(c) {
       if (isDeadSessionError(r.error, 'session/stop')) { markSessionDead(c); return; }
       throw httpError(502, '停止失败: ' + (r.error.message || r.error.code));
     }
-    const s = sessions.get(sid);
+    const s = sessions.get(sid), wasOpen = !!s?.turnOpen;
     if (s) { s.turnOpen = false; s.turnGeneration = (s.turnGeneration || 0) + 1; s.flagwin.reset(); }
     setStatus(c, 'failed', 'stopped', procDown ? 'app-server 未运行，本地停止' : '');
+    if (wasOpen && !procDown && c.remoteSession?.native) pullRemoteArtifacts(c, remoteExecutors.get(executorIdOf(c)));
     if (s) { pushLine(c, '\n■ 已手动停止\n'); flushLogBuf(c); }
   } finally { stopping.delete(c.id); pump(); }
 }
@@ -2403,7 +2418,9 @@ async function reconcile() {
         const same = () => challengeById(c.id) === c && c.sessionId === sid && sessions.get(sid) === s && !starting.has(c.id);
         s.turnOpen ||= c.status === 'running';
         const action = c.pendingAction;
-        if (action?.kind === 'writeup' && ['sending', 'sent', 'uncertain'].includes(action.status) && !action.completedAt) s.turnPurpose = 'writeup';
+        const sameAction = () => c.pendingAction === action && action?.sessionId === sid && action.revision === c.verdictRevision;
+        if (sameAction() && action.kind === 'writeup' && ['sending', 'sent', 'uncertain'].includes(action.status) && !action.completedAt) s.turnPurpose = 'writeup';
+        let generation = s.turnGeneration, eventCount = s.eventCount;
         try {
           try { await zc.subscribe(sid); }
           catch (error) {
@@ -2413,7 +2430,7 @@ async function reconcile() {
             await zc.subscribe(sid, true);
           }
           delete s.connectionLost;
-          const generation = s.turnGeneration, eventCount = s.eventCount;
+          generation = s.turnGeneration; eventCount = s.eventCount;
           let response = await zc.req('session/read', { sessionId: sid, contentProfile: 'index', messageLimit: 1 });
           if (response.error && isDeadSessionError(response.error, 'session/read')) {
             const resumed = await zc.req('session/resume', { sessionId: sid, workspace: nativeWorkspace(c) });
@@ -2428,15 +2445,22 @@ async function reconcile() {
           const active = snapshot?.session?.status === 'running' || !!snapshot?.runtime?.activeTurnId
             || !!snapshot?.projection?.activeToolCalls?.length || !!snapshot?.projection?.pendingPermissions?.length;
           if (!active && snapshot?.session?.status !== 'idle') throw new Error('原生回合状态未就绪');
+          if (sameAction() && action.status === 'uncertain') {
+            await reconcileActionDelivery(c);
+            if (!same()) continue;
+            if (s.turnGeneration !== generation || s.eventCount !== eventCount) { startSolve(c, s); continue; }
+          }
           delete s.connectionLost; delete s.awaitingTurnStart;
+          const unfinishedWriteup = sameAction() && action.kind === 'writeup' && action.status === 'sent' && !action.completedAt;
+          const wasOpen = s.turnOpen || unfinishedWriteup;
           s.turnOpen = active; s.seenEventAt = now(); c._reconciledAt = now();
-          if (!active) { s.turnPurpose = null; if (action?.kind === 'writeup' && action.status === 'sent') action.completedAt ||= now(); }
+          if (!active) { s.turnPurpose = null; if (unfinishedWriteup) action.completedAt = now(); }
           setStatus(c, c.flag ? 'solved' : active && idleStatus(c) !== 'review' ? 'running' : idleStatus(c));
+          if (wasOpen && !active && c.remoteSession?.native) pullRemoteArtifacts(c, remoteExecutors.get(executorIdOf(c)));
           if (active) startSolve(c, s);
-          if (action?.status === 'uncertain') await reconcileActionDelivery(c);
           autoWriteup(c);
         } catch (error) {
-          if (!same()) continue;
+          if (!same() || s.turnGeneration !== generation || s.eventCount !== eventCount) continue;
           pauseSolve(c); s.connectionLost = true;
           addTimeline(c, 'native-recovery-failed', error.message || String(error));
           saveChallenges();
@@ -2659,10 +2683,15 @@ function addTimeline(c, event, note) {
   c.timeline.push({ t: now(), event, note: note || '' });
   if (c.timeline.length > 120) c.timeline.splice(0, c.timeline.length - 120); // 防无限增长
 }
+function uniqueId(prefix, items) {
+  let id;
+  do { id = prefix + rid(24); } while (items.some(item => item.id === id));
+  return id;
+}
 function newChallenge(boardId, title) {
   const dirBase = sanitizeTitle(title);
   return {
-    id: 'c_' + rid(6), boardId, title: String(title).trim(), dir: dirBase,
+    id: uniqueId('c_', store.challenges), boardId, title: String(title).trim(), dir: dirBase,
     workspace: store.config.workspace, tasksRoot: path.join(store.config.workspace, 'tasks'),
     desc: '', url: '', attachments: [], mode: store.config.defaultMode || 'yolo',
     model: null, extra: {}, variantId: null, status: 'draft', executor: 'local',
@@ -2836,14 +2865,19 @@ route('POST', /^\/api\/challenges$/, async (req, res) => {
   if (fs.existsSync(dirPath)) throw httpError(409, store.challenges.some(x => x.dir === dir)
     ? `目录 tasks/${dir}/ 已存在（重名题目？）`
     : `目录 tasks/${dir}/ 已存在但没有对应卡片（删除题目时保留了现场），删除该目录后重试或换个题名`);
-  applyExecutorSelection(c, selection);
+  releaseExecutorSession(c, applyExecutorSelection(c, selection));
   c.dir = dir;
   c.desc = String(body.desc || '');
   c.url = String(body.url || '');
   c.extra = validateExtra(board, body.extra);
   fs.mkdirSync(dirPath, { recursive: true });
   store.challenges.push(c);
-  mirrorMeta(c); saveChallenges();
+  if (!store._save('challenges.json', store.challenges)) {
+    store.challenges.pop();
+    try { fs.rmdirSync(dirPath); } catch (error) { log('[create] 未清理非空题目录:', dirPath, error.message); }
+    throw httpError(507, '题目保存失败，未创建卡片；请检查磁盘后重试');
+  }
+  mirrorMeta(c);
   sseSend({ type: 'refresh' });
   json(res, 200, { ok: true, challenge: c });
 });
@@ -2908,6 +2942,7 @@ route('PUT', /^\/api\/challenges\/(c_[0-9a-f]+)$/, async (req, res, m) => {
   // 所有取值先完成转换,再做目录改名等副作用,避免改名后才抛错留下半更新状态
   const desc = body.desc !== undefined ? String(body.desc) : undefined;
   const url = body.url !== undefined ? String(body.url) : undefined;
+  let renamedFrom, previous;
   if (body.title !== undefined) {
     const title = String(body.title).trim();
     if (!title) throw httpError(400, '题名不能为空');
@@ -2919,6 +2954,8 @@ route('PUT', /^\/api\/challenges\/(c_[0-9a-f]+)$/, async (req, res, m) => {
       if (fs.existsSync(newPath)) throw httpError(409, `目录 tasks/${newDir}/ 已存在`);
       const exists = fs.existsSync(challengeDir(c));
       if (exists) checkedTaskDir(c);
+      previous = { ...c, attachments: c.attachments.map(a => ({ ...a })), timeline: c.timeline.slice() };
+      renamedFrom = challengeDir(c);
       try { if (exists) fs.renameSync(challengeDir(c), newPath); else fs.mkdirSync(newPath, { recursive: true }); }
       catch (e) { throw httpError(500, '目录改名失败: ' + e.message); }
       if (c.sessionId && executorIdOf(c) === 'local') c.sessionDir ||= c.dir;
@@ -2933,9 +2970,21 @@ route('PUT', /^\/api\/challenges\/(c_[0-9a-f]+)$/, async (req, res, m) => {
   if (moving) { c.boardId = board.id; c.variantId = null; addTimeline(c, 'moved', board.name); }
   if (body.mode !== undefined) c.mode = body.mode;
   if (body.model !== undefined) c.model = body.model || null;
-  applyExecutorSelection(c, selection);
+  const abandonedSid = applyExecutorSelection(c, selection);
   if (body.variantId !== undefined && !moving) c.variantId = body.variantId || null;
   if (body.alert === null && (body.alertAt === undefined ? c.alert === alertAtStart : body.alertAt === c.alert?.t)) c.alert = null;
+  if (renamedFrom && !store._save('challenges.json', store.challenges)) {
+    try { fs.renameSync(challengeDir(c), renamedFrom); }
+    catch (error) {
+      releaseExecutorSession(c, abandonedSid);
+      saveChallenges();
+      throw httpError(507, '目录已改名但状态保存和目录回退均失败，请勿重启；正在重试保存：' + error.message);
+    }
+    for (const key of Object.keys(c)) if (!Object.hasOwn(previous, key)) delete c[key];
+    Object.assign(c, previous);
+    throw httpError(507, '题目保存失败，目录改名已回退；请检查磁盘后重试');
+  }
+  releaseExecutorSession(c, abandonedSid);
   indexer.updateTask(c);
   mirrorMeta(c); saveChallenges();
   sseSend({ type: 'refresh' });
@@ -2973,15 +3022,16 @@ route('DELETE', /^\/api\/challenges\/(c_[0-9a-f]+)$/, async (req, res, m, urlObj
     flushLogBuf(c, sid);
     if (s.logBuf) throw httpError(503, '日志尚未保存，请修复磁盘写入后再删除');
   }
+  const remaining = store.challenges.filter(x => x !== c);
+  if (!store._save('challenges.json', remaining)) throw httpError(507, '删除状态保存失败，题目与目录均已保留；请检查磁盘后重试');
   const qi = queue.indexOf(c.id); if (qi >= 0) queue.splice(qi, 1);
   indexer.deleteTask(c);
   zc.desktop?.forget?.(c.sessionId)?.catch(error => log('[zc] 订阅清理失败:', error.message));
   for (const [sid, s] of sessions) if (s.challengeId === c.id) sessions.delete(sid);
   logTailCache.delete(c.id);
-  store.challenges = store.challenges.filter(x => x.id !== c.id);
+  store.challenges = remaining;
   if (c.sessionId) sidIndex.delete(c.sessionId); // 数组删除点之一:重派发时也会清旧 sid(见 startSession),幽灵条目必须清干净
   if (urlObj.searchParams.get('purgeDir') === '1') purgeTaskDir(c);
-  saveChallenges();
   sseSend({ type: 'refresh' });
   json(res, 200, { ok: true });
 });
@@ -3061,7 +3111,7 @@ route('POST', /^\/api\/challenges\/(c_[0-9a-f]+)\/dispatch$/, async (req, res, m
   const c = challengeById(m[1]); if (!c) throw httpError(404, '题目不存在');
   const body = await readJsonBody(req);
   if (challengeById(c.id) !== c) throw httpError(404, '题目已删除');
-  applyExecutorSelection(c, validateExecutorSelection(c, body));
+  releaseExecutorSession(c, applyExecutorSelection(c, validateExecutorSelection(c, body)));
   saveChallenges();
   const r = await dispatchChallenge(c, !!(body && body.force));
   json(res, 200, r);
@@ -3110,7 +3160,7 @@ route('POST', /^\/api\/boards$/, async (req, res) => {
   const body = await readJsonBody(req);
   const name = String(body.name || '').trim();
   if (!name) throw httpError(400, '板块名必填');
-  const id = 'b_' + rid(6);
+  const id = uniqueId('b_', store.boards);
   store.boards.push({ id, name, order: store.boards.length + 1, fields: [{ ...DEFAULT_TARGET_FIELD }] });
   store.templates.byBoard[id] = [{ id: 'default', name: '默认解题', body: `题目描述：{{描述}}\n{{附件清单}}\n` }];
   saveBoards(); saveTemplates(); sseSend({ type: 'refresh' });
@@ -3198,9 +3248,10 @@ route('PUT', /^\/api\/config$/, async (req, res) => {
   json(res, 200, { ok: true, note: 'port/zcodeCli/workspace/executors 变更后需重启 console.js 生效' });
 });
 route('POST', /^\/api\/config\/reset-token$/, async (req, res) => {
-  store.config.token = crypto.randomBytes(24).toString('base64url');
+  const config = { ...store.config, token: crypto.randomBytes(24).toString('base64url') };
+  if (!store._save('config.json', config)) throw httpError(507, '令牌保存失败，原令牌仍有效；请检查磁盘后重试');
+  store.config = config;
   invalidateTokenHash();
-  saveConfig();
   json(res, 200, { ok: true, token: store.config.token, linkToken: linkToken() });
   for (const client of sseClients) client.end();
   sseClients.clear();

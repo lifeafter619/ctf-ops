@@ -349,6 +349,17 @@ test('flag extraction cannot announce an unverified candidate as solved', () => 
   assert.equal(verified.status, 0); assert.equal(verified.stdout.trim(), 'FLAG: result{fixture_value}');
 });
 
+test('native Windows environment check does not import challenge attachments', t => {
+  const cwd = temporary(t);
+  fs.writeFileSync(path.join(cwd, 'json.py'), 'raise RuntimeError("AUDIT_UNTRUSTED_MODULE_IMPORTED")\n');
+  const result = spawnSync('powershell', ['-NoProfile', '-File', path.join(root, 'brain/tools/env-check.ps1'), '-Json'], {
+    cwd, encoding: 'utf8', windowsHide: true,
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.ok(Array.isArray(JSON.parse(result.stdout).pythonPackages));
+  assert.equal(fs.existsSync(path.join(cwd, '__pycache__')), false);
+});
+
 test('native Windows environment check is read-only and returns structured output', () => {
   const script = path.join(root, 'brain/tools/env-check.ps1');
   assert.ok(fs.existsSync(script));

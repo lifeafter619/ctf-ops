@@ -22,7 +22,7 @@ for name in names:
         result.append({'name': name, 'available': False, 'version': None})
 print(json.dumps(result))
 '@
-    $packageOutput = & $python.Source -c $packageProbe
+    $packageOutput = & $python.Source -P -c $packageProbe
     if ($LASTEXITCODE -ne 0) { throw 'Python package inventory failed' }
     $pythonPackages = @($packageOutput | ConvertFrom-Json)
 }

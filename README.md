@@ -84,6 +84,7 @@ probe/            已验证探针（事件捕获/SQLite 写库/API 冒烟/E2E/�
 | [docs/audit-2026-11-09-high-load.md](docs/audit-2026-11-09-high-load.md) | 高负载专项：队列、续喂并发限制、状态流、过载及日志恢复 |
 | [docs/audit-2026-11-10.md](docs/audit-2026-11-10.md) | 发送链路对齐原生（续喂一次往返）、提交前复审修复与安全加固 |
 | [docs/audit-2026-11-10-review.md](docs/audit-2026-11-10-review.md) | 最近提交再审：原生会话持久化、断线归属、桥接重载恢复、标题顺序及流式摘要提速 |
+| [docs/audit-2026-11-10-full.md](docs/audit-2026-11-10-full.md) | 全项目补充审计：覆盖矩阵、九类修复、千卡片刷新优化、故障注入与未解决风险 |
 
 ## 回归验证（probe）
 
@@ -91,8 +92,8 @@ probe/            已验证探针（事件捕获/SQLite 写库/API 冒烟/E2E/�
 
 ```powershell
 node --check console.js
-node --test probe/regression-test.cjs probe/brain-check.cjs probe/desktop-client-test.cjs
-python -B probe/zcode-bridge-check.py
+node --test probe/regression-test.cjs probe/brain-check.cjs probe/desktop-client-test.cjs probe/remote-cli-test.cjs
+python -I -B probe/zcode-bridge-check.py
 node probe/ui-check-run.cjs
 node --expose-gc probe/memory-check.cjs
 node probe/performance-check.cjs
@@ -102,6 +103,7 @@ node probe/load-check.cjs
 
 - `regression-test.cjs`：REST、调度并发、RPC 断开、状态与日志重试、流式候选/确认协议、模板升级、附件身份与路径边界、自定义字段合并、SQLite 写入范围。
 - `brain-check.cjs`：模块引用、验旗工具契约、native 环境巡检。
+- `remote-cli-test.cjs`：用隔离 SSH 替身验证诊断脚本的引擎选择，不连接远端或调用模型。
 - `memory-check.cjs`：隔离进程 + 显式 GC，检查环形缓冲、flag 窗口、日志截断/重试及 RPC 剩余行的保留内存。
 - `performance-check.cjs`：真实控制台/桥接代码配合合成原生服务，对比 `da99a78` 与工作区的 1/4/16 并发续喂；不调用真实模型。
 - `ui-performance-check.cjs`：隔离浏览器对比 80/500/1,000 卡片的状态事件、文本增量和状态刷新；不读取题目现场。
