@@ -243,7 +243,7 @@ test('remote startup state stays pending while the desktop is still connecting',
     headers: { Authorization: 'Bearer ' + app.store.config.token },
   })).json();
   assert.equal((await state()).executors.find(e => e.id === ex.id).readiness.pending, true);
-  ex.startupUntil = Date.now() - 1;
+  ex.retryUntil = 0;
   assert.ok(!(await state()).executors.find(e => e.id === ex.id).readiness.pending, 'startup grace must expire');
 });
 
@@ -313,10 +313,26 @@ test('startup grace does not hide permanent failures or retry a missing project 
   app.zc.req = async () => ({ error: { code: 'MODEL_DISABLED', message: 'Model is disabled' } });
   await ex.probeAlive();
   assert.ok(!ex.readiness.pending); assert.equal(ex.probeTimer, undefined);
-  ex.startupUntil = Date.now() - 1;
+  ex.retryUntil = 0;
   app.zc.req = async () => ({ error: { code: 'REMOTE_PROJECT_NOT_READY', message: 'Project is absent' } });
   await ex.probeAlive();
   assert.ok(!ex.readiness.pending); assert.equal(ex.probeTimer, undefined); ex.stop();
+});
+
+test('a persistent retryable failure rolls the grace forward until the five minute cap', async t => {
+  const { app, ex } = await setup(t); app.zc.desktop = {};
+  ex.exec = async () => '{"zcode":"ready"}';
+  app.zc.req = async () => ({ error: { code: 'REMOTE_PROJECT_NOT_READY', message: 'Project is absent' } });
+  await ex.probeAlive();
+  assert.equal(ex.readiness.pending, true, 'a fresh startup failure is retried, not terminal');
+  ex.retryUntil = Date.now() + 1000; ex.retryStreakStart = Date.now() - 4 * 60000; // 桌面还在恢复,已连续失败 4 分钟
+  await ex.probeAlive();
+  assert.equal(ex.readiness.pending, true, 'still inside the cap');
+  assert.ok(ex.retryUntil > Date.now() + 50000, 'each retryable failure rolls the grace forward');
+  ex.retryUntil = Date.now() + 1000; ex.retryStreakStart = Date.now() - 6 * 60000; // 连续失败超过 5 分钟
+  await ex.probeAlive();
+  assert.ok(!ex.readiness.pending, 'past the cap the failure becomes terminal and stops auto retrying');
+  ex.stop();
 });
 
 for (const first of ['upload', 'pull']) test(`attachment upload and artifact pull serialize when ${first} starts first`, async t => {

@@ -637,7 +637,9 @@ class RemoteCliExecutor {
     this.error = '';
     this.transfers = 0;
     this.transferWaiters = [];
-    this.startupUntil = now() + 60000;
+    // 暂时性就绪失败(桌面未起、远程项目仍在加载)的重试宽限:失败滚动顺延,整段连续失败最多 5 分钟
+    this.retryUntil = now() + 60000;
+    this.retryStreakStart = 0;
   }
   get id() { return this.cfg.id; }
   spawn(cmd, args) {
@@ -710,8 +712,11 @@ class RemoteCliExecutor {
         this.engineStatus = {};
       } finally {
         this.probing = null;
-        if (!this.stopped && !this.readiness?.ok && (this.probeAgain || this.readiness?.pending))
-          this.probeTimer = setTimeout(() => this.probeAlive(), this.probeAgain ? 0 : 2000);
+        if (!this.stopped && !this.readiness?.ok && (this.probeAgain || this.readiness?.pending)) {
+          // 重试中:前 30 秒每 2 秒复查,之后退到 10 秒,避免长时间 SSH 轮询
+          const slow = this.readiness?.pending && this.retryStreakStart && now() - this.retryStreakStart > 30000;
+          this.probeTimer = setTimeout(() => this.probeAlive(), this.probeAgain ? 0 : slow ? 10000 : 2000);
+        }
         this.probeAgain = false;
         sseSend({ type: 'refresh' }); pump();
       }
@@ -2071,7 +2076,7 @@ const modelKey = model => JSON.stringify([model.providerId, model.modelId, model
 const modelSelection = model => ({ providerId: model.providerId, modelId: model.modelId, options: { reasoningLevel: model.reasoningLevel || 'high' } });
 const currentReadiness = ex => zc.down
   ? { ok: false, msg: zc.error || 'zcode 桌面未连接，请恢复连接后重新检查。', code: 'PROC_DOWN', checkedAt: ex?.readiness?.checkedAt,
-    ...(ex?.startupUntil > now() ? { pending: true } : {}) }
+    ...(ex?.retryUntil > now() ? { pending: true } : {}) }
   : ex?.readiness;
 async function checkNativeReadiness(c = { executor: 'local' }, workspace) {
   const ex = executorIdOf(c) === 'local' ? zc : remoteExecutors.get(executorIdOf(c));
@@ -2087,9 +2092,22 @@ async function checkNativeReadiness(c = { executor: 'local' }, workspace) {
   } catch (error) { result = { ok: false, checkedAt: now(), msg: error.message || String(error), code: error.code }; }
   if (store.config !== checkedConfig || zc.desktop !== checkedDesktop) return { ok: false, msg: '配置或桌面连接已改变，请重新检查。',
     code: result.code || (zc.down ? 'PROC_DOWN' : undefined) };
-  // Card overrides and older workspaces must not change the diagnostic for the saved defaults.
-  if (!result.ok && ex?.startupUntil > now() && ['PROC_DOWN', 'REMOTE_PROJECT_NOT_READY', 'ZCODE_REMOTE_WORKSPACE_DISCONNECTED'].includes(result.code)) result.pending = true;
-  if (ex && !c.id) ex.readiness = result;
+  // 暂时性失败(桌面未连、远程项目还在加载)按"重试中"处理:每次失败把宽限滚动顺延,
+  // 直到成功或整段连续失败用满 5 分钟;成功后宽限刷新,之后的短暂抖动同样自动恢复
+  if (ex) {
+    if (!c.id) {
+      if (result.ok) { ex.retryUntil = now() + 300000; ex.retryStreakStart = 0; }
+      else if (['PROC_DOWN', 'REMOTE_PROJECT_NOT_READY', 'ZCODE_REMOTE_WORKSPACE_DISCONNECTED'].includes(result.code)) {
+        ex.retryStreakStart ||= now();
+        if (now() < Math.min(ex.retryUntil, ex.retryStreakStart + 300000)) {
+          ex.retryUntil = Math.min(now() + 60000, ex.retryStreakStart + 300000);
+          result.pending = true;
+        }
+      }
+    }
+    // Card overrides and older workspaces must not change the diagnostic for the saved defaults.
+    if (!c.id) ex.readiness = result;
+  }
   sseSend({ type: 'refresh' });
   return result;
 }
