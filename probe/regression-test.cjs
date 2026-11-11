@@ -14,6 +14,7 @@ const { DatabaseSync } = require('node:sqlite');
 function harness(t, options = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ctf-console-test-'));
   fs.cpSync(path.join(__dirname, '..', 'remote'), path.join(root, 'remote'), { recursive: true });
+  fs.copyFileSync(path.join(__dirname, '..', 'upload-hash.js'), path.join(root, 'upload-hash.js'));
   const timers = new Set();
   const intervals = new Map();
   const output = [];     // console.log/error 输出,按调用顺序记录
@@ -47,7 +48,7 @@ function harness(t, options = {}) {
     __dirname: root, Buffer, URL,
     console: { log: (...args) => output.push(['log', ...args]), error: (...args) => output.push(['error', ...args]) },
     process: proc,
-    require: name => name === 'os' ? { ...os, homedir: () => root }
+    require: name => name === './upload-store.cjs' ? require('../upload-store.cjs') : name === 'os' ? { ...os, homedir: () => root }
       : name === 'crypto' && options.crypto ? options.crypto
       : name === 'fs' && options.fs ? options.fs
       : name === 'child_process' && (options.spawn || options.exec) ? { ...require(name),
@@ -55,7 +56,10 @@ function harness(t, options = {}) {
     setTimeout: (fn, ms) => { const timer = setTimeout(fn, ms); timers.add(timer); return timer; },
     clearTimeout, setInterval: (fn, ms) => { intervals.set(ms, fn); return 0; }, clearInterval,
   });
-  const app = vm.runInContext(source.slice(0, boundary) + '\n({store, zc, ZcClient, RingBuf, sessions, queue, pump, indexer, server, INDEX_REQUIRED_COLS, T_GLOBAL, SEARCH_POLICY, DEFAULT_TEMPLATES, renderPrompt, precheckModel, makeFlagWindow, newChallenge, mirrorMeta, dispatchChallenge, stopChallenge, feedChallenge, turnStarted, turnCompleted, appendDelta, flushAllLogs, setStatus, reconcile, correctStaleRunning, sseClients, sseSend, autoWriteup, nativeWorkspace, pauseNativeSessions, killOrphanAppServer, sidIndex, challengeBySession, RemoteCliExecutor, remoteExecutors, executorIdOf, startupRemoteExecutors})', context);
+  // Baseline comparisons (performance-check, load-check) evaluate older sources that predate some of these names.
+  const exported = 'store zc ZcClient RingBuf sessions queue pump indexer server INDEX_REQUIRED_COLS T_GLOBAL SEARCH_POLICY DEFAULT_TEMPLATES renderPrompt precheckModel makeFlagWindow newChallenge mirrorMeta dispatchChallenge stopChallenge feedChallenge turnStarted turnCompleted appendDelta flushAllLogs setStatus reconcile correctStaleRunning sseClients sseSend autoWriteup nativeWorkspace pauseNativeSessions killOrphanAppServer sidIndex challengeBySession RemoteCliExecutor remoteExecutors executorIdOf startupRemoteExecutors cleanupCancelledUploads'.split(' ');
+  const app = vm.runInContext(source.slice(0, boundary)
+    + `\n({${exported.map(name => `${name}: typeof ${name} === 'undefined' ? undefined : ${name}`).join(', ')}})`, context);
   app.store.load();
   app.indexer.ok = false;
   app.zc.down = false;
@@ -74,7 +78,7 @@ function harness(t, options = {}) {
   app.handlers = handlers;
   app.process = proc;
   let next = 0;
-  app.zc.req = async method => ({ result: method === 'session/create' ? { session: { sessionId: 'sess_test_' + (++next) } } : {} });
+  app.zc.req = async method => ({ result: method === 'session/create' ? { session: { sessionId: 'sess_test_' + (++next) } } : method === 'workspace/check' ? { ok: true } : {} });
   app.add = title => {
     const c = app.newChallenge('web', title);
     fs.mkdirSync(path.join(root, 'tasks', c.dir));
@@ -514,6 +518,27 @@ test('native recovery preserves queued work and a newer turn that races the stat
   assert.equal(queued.status, 'queued'); assert.ok(app.queue.includes(queued.id));
 });
 
+for (const state of ['running', 'idle', 'unknown']) test('native recovery checks an existing queued session that is ' + state + ' before redispatch', async t => {
+  const app = harness(t), c = app.add('queued-old-' + state), gate = deferred();
+  Object.assign(c, { sessionId: 'sess_old', nativeSession: true, status: 'queued', queuedFrom: 'idle' });
+  app.zc.desktop = {}; app.store.config.maxConcurrent = 1;
+  let reads = 0, creates = 0;
+  const req = app.zc.req;
+  app.zc.req = async (method, params) => {
+    if (method === 'session/read') { reads++; return gate.promise; }
+    if (method === 'session/create') creates++;
+    return req(method, params);
+  };
+  const recovering = app.reconcile(); await tick();
+  app.pump(); await tick();
+  assert.equal(reads, 1); assert.equal(creates, 0, 'probes cannot admit new sessions while recovery is pending');
+  gate.resolve(state === 'unknown' ? { error: { code: 'TIMEOUT', message: 'fixture recovery uncertain' } } : { result: { session: { status: state } } });
+  await recovering; await tick(); await tick();
+  if (state === 'running') { assert.equal(c.sessionId, 'sess_old'); assert.equal(c.status, 'running'); assert.equal(creates, 0); }
+  else if (state === 'idle') { assert.equal(creates, 1); assert.notEqual(c.sessionId, 'sess_old'); }
+  else { assert.equal(creates, 0); assert.equal(c.sessionId, 'sess_old'); assert.ok(c.alert?.note.includes('原会话')); }
+});
+
 test('native creation and dispatch stay responsive while desktop title synchronization is pending', async t => {
   const app = harness(t), titleGate = deferred(), original = app.zc.req;
   app.zc.desktop = {};
@@ -695,6 +720,239 @@ test('native workspace identity matches SSH host, user, port and root without mo
   } finally { db.close(); }
 });
 
+test('native remote descriptors work when only the SSH host is stored locally', t => {
+  const app = harness(t), c = app.add('remote-host-only'); c.executor = 'srv1'; app.zc.desktop = {};
+  app.store.config.executors = [{ id: 'srv1', host: 'example.test', user: 'ctf', port: 2222, remoteRoot: '/srv/ctf', engines: ['zcode'] }];
+  const file = path.join(app.root, '.zcode/v2/tasks-index.sqlite'); fs.mkdirSync(path.dirname(file), { recursive: true });
+  const db = new DatabaseSync(file);
+  try {
+    db.exec('CREATE TABLE hosts(host_id TEXT,kind TEXT,target_json TEXT)');
+    db.prepare('INSERT INTO hosts VALUES (?,?,?)').run('remote:server:fixture', 'ssh', JSON.stringify({ host: 'example.test', username: 'ctf', port: 2222, passwordCredentialKey: 'must-not-leak' }));
+    const workspace = app.nativeWorkspace(c);
+    assert.deepEqual([...workspace.remoteHostIds], ['remote:server:fixture']);
+    assert.equal(workspace.workspacePath, '/srv/ctf');
+    assert.equal(workspace.workspaceIdentity, undefined, 'the desktop supplies the actual identity');
+    assert.ok(!JSON.stringify(workspace).includes('must-not-leak'));
+  } finally { db.close(); }
+});
+
+test('native readiness failure blocks even forced dispatch and remains visible with diagnostic details', async t => {
+  const app = harness(t), c = app.add('bad-native-model'); app.zc.desktop = {};
+  app.zc.req = async method => {
+    assert.equal(method, 'workspace/check', 'must fail before creating a session');
+    return { error: { message: 'Fixture model unavailable' } };
+  };
+  const response = await api(app, 'POST', `/api/challenges/${c.id}/dispatch`, { force: true });
+  assert.equal(response.status, 409); assert.equal(c.status, 'draft');
+  assert.equal(c.alert.event, 'dispatch-failed'); assert.match(c.alert.note, /Fixture model/);
+  const state = await api(app, 'GET', '/api/state');
+  assert.equal(state.body.challenges[0].alert.event, 'dispatch-failed');
+  assert.match(fs.readFileSync(path.join(app.root, 'data/console-errors.log'), 'utf8'), /Fixture model unavailable/);
+});
+
+test('diagnostics distinguish SSH access from native remote project readiness without model generation', async t => {
+  const app = harness(t); app.zc.desktop = {};
+  const cfg = { id: 'srv1', host: 'example.test', user: 'ctf', port: 22, remoteRoot: '/srv/ctf', engines: ['zcode'], maxSlots: 1 };
+  app.store.config.executors = [cfg]; const ex = new app.RemoteCliExecutor(cfg); app.remoteExecutors.set(cfg.id, ex);
+  ex.exec = async () => '{"zcode":"ready"}';
+  let available = false;
+  app.zc.req = async (method, params) => {
+    assert.equal(method, 'workspace/check');
+    return params.workspace.remote && !available ? { error: { message: 'Native project closed' } } : { result: { ok: true } };
+  };
+  let response = await api(app, 'POST', '/api/diagnostics', {});
+  assert.equal(response.body.ok, false);
+  let state = (await api(app, 'GET', '/api/state')).body;
+  assert.equal(state.executors[1].sshOk, true); assert.equal(state.executors[1].ok, false);
+  assert.match(state.executors[1].readiness.msg, /Native project/);
+  available = true;
+  response = await api(app, 'POST', '/api/diagnostics', {});
+  assert.equal(response.body.ok, true);
+});
+
+test('shortcut configuration validates conflicts and persists recorded combinations', async t => {
+  const app = harness(t);
+  for (const shortcuts of [null, [], { dispatch: 'A' }, { dispatch: 'Shift+A' }, { dispatch: 'Shift+Enter' }, { dispatch: 'Alt+1' }, { dispatch: 'Ctrl+S' }, { unknown: 'F8' }]) {
+    assert.equal((await api(app, 'PUT', '/api/config', { shortcuts })).status, 400, JSON.stringify(shortcuts));
+    assert.equal(app.store.config.shortcuts.dispatch, 'Enter');
+  }
+  assert.equal((await api(app, 'PUT', '/api/config', { shortcuts: { dispatch: 'Ctrl+Shift+D' } })).status, 200);
+  app.flushState(); app.store.load();
+  assert.equal(app.store.config.shortcuts.dispatch, 'Ctrl+Shift+D');
+  assert.equal((await api(app, 'GET', '/api/state')).body.config.shortcuts.dispatch, 'Ctrl+Shift+D');
+});
+
+test('disconnected desktop invalidates previously successful diagnostics in state', async t => {
+  const app = harness(t); app.zc.desktop = {};
+  await api(app, 'POST', '/api/diagnostics', {});
+  assert.equal(app.zc.readiness.ok, true);
+  app.zc.down = true; app.zc.desktop = null; app.zc.error = 'Fixture desktop disconnected';
+  const state = (await api(app, 'GET', '/api/state')).body;
+  assert.equal(state.executors[0].ok, false);
+  assert.equal(state.executors[0].readiness.ok, false);
+  assert.match(state.executors[0].readiness.msg, /disconnected/);
+});
+
+test('saved remote changes cannot pass diagnostics against the old running configuration', async t => {
+  const app = harness(t); app.zc.desktop = {};
+  const cfg = { id: 'srv1', type: 'ssh', host: 'old.example.test', user: 'ctf', port: 22, remoteRoot: '/srv/ctf', engines: ['zcode'], maxSlots: 1, keyPath: '' };
+  app.store.config.executors = [cfg]; const ex = new app.RemoteCliExecutor(cfg); app.remoteExecutors.set(cfg.id, ex);
+  ex.exec = async () => '{"zcode":"ready"}';
+  assert.equal((await api(app, 'POST', '/api/diagnostics', {})).body.ok, true);
+  assert.equal((await api(app, 'PUT', '/api/config', { executors: [{ ...cfg, host: 'new.example.test' }] })).status, 200);
+  assert.equal((await api(app, 'POST', '/api/diagnostics', {})).body.ok, false);
+  const remote = (await api(app, 'GET', '/api/state')).body.executors[1];
+  assert.equal(remote.restartRequired, true); assert.equal(remote.ok, false);
+  const c = app.add('pending-remote-config'); c.executor = cfg.id;
+  await assert.rejects(app.dispatchChallenge(c, true), /重启/);
+  assert.equal(c.status, 'draft'); assert.equal(c.alert.event, 'dispatch-failed');
+});
+
+test('saving unchanged model and remote settings preserves a valid diagnostic', async t => {
+  const app = harness(t); app.zc.desktop = {};
+  await api(app, 'POST', '/api/diagnostics', {});
+  const result = await api(app, 'PUT', '/api/config', { defaultModel: app.store.config.defaultModel, executors: [], shortcuts: { dispatch: 'F8' } });
+  assert.equal(result.status, 200); assert.equal(app.zc.readiness?.ok, true);
+});
+
+test('native model discovery exposes supported reasoning values without credentials', async t => {
+  const app = harness(t);
+  app.zc.desktop = { models: async () => ({ result: { providers: [{ providerId: 'fixture', models: [
+    { modelId: 'model', config: { optionSpecs: { reasoningLevel: { values: ['medium', 'high', 'xhigh'] } }, apiKey: 'private-fixture' } },
+  ] }] } }) };
+  const response = await api(app, 'GET', '/api/models');
+  assert.deepEqual(response.body.providers[0].reasoningLevels, { model: ['medium', 'high', 'xhigh'] });
+  assert.ok(!JSON.stringify(response.body).includes('private-fixture'));
+});
+
+test('background dispatch failures retain a diagnostic after two log rotations', async t => {
+  const app = harness(t); app.zc.desktop = {};
+  app.zc.req = async () => ({ error: { code: -32000, message: 'Fixture native model failure\n' + 'details '.repeat(100) } });
+  const file = path.join(app.root, 'data/console-errors.log');
+  fs.writeFileSync(file + '.previous', 'previous diagnostic');
+  for (let i = 0; i < 2; i++) {
+    fs.writeFileSync(file, 'x'.repeat(1024 * 1024 + 1));
+    const c = app.add('queued-log-' + i); c.status = 'queued'; c.queuedFrom = 'draft'; app.queue.push(c.id);
+    app.pump(); await tick(); await tick();
+    assert.equal(c.status, 'draft');
+    assert.match(fs.readFileSync(file, 'utf8'), /Fixture native model failure/);
+    assert.equal(fs.statSync(file + '.previous').size, 1024 * 1024 + 1);
+  }
+  assert.ok(app.output.filter(row => row[0] === 'error').every(row => row.join(' ').length < 400), 'terminal errors stay concise while the file retains detail');
+});
+
+test('native remote sessions persist their resolved route and reject changed transfer destinations', async t => {
+  const app = harness(t); app.zc.desktop = {};
+  const cfg = { id: 'srv1', host: 'original.test', user: 'ctf', port: 22, remoteRoot: '/srv/original', engines: ['zcode'], maxSlots: 1 };
+  app.store.config.executors = [cfg]; const ex = new app.RemoteCliExecutor(cfg); app.remoteExecutors.set(cfg.id, ex);
+  let transfers = 0, reads = 0, createdWorkspace;
+  ex.prepareWorkspace = async () => { transfers++; };
+  const req = app.zc.req;
+  app.zc.req = async (method, params) => {
+    if (method === 'session/create') { createdWorkspace = params.workspace; return { result: {
+      session: { sessionId: 'sess_route_' + transfers }, workspace: { workspacePath: cfg.remoteRoot, workspaceIdentity: 'ssh:original:' + cfg.remoteRoot },
+    } }; }
+    if (method === 'session/read') reads++;
+    return req(method, params);
+  };
+  const c = app.add('pinned-remote'); c.executor = cfg.id;
+  await app.dispatchChallenge(c, true); app.turnCompleted(c);
+  assert.equal(c.remoteSession.workspace?.workspaceIdentity, 'ssh:original:/srv/original');
+  app.flushState();
+  assert.equal(JSON.parse(fs.readFileSync(path.join(app.root, 'data/challenges.json'), 'utf8'))[0].remoteSession.workspace.remoteTarget.host, 'original.test');
+  ex.cfg = { ...cfg, host: 'replacement.test', remoteRoot: '/srv/replacement' }; app.store.config.executors = [ex.cfg];
+  assert.equal(app.nativeWorkspace(c).workspacePath, '/srv/original', 'reconnect must retain the session project');
+  assert.equal(app.nativeWorkspace(c).workspaceIdentity, 'ssh:original:/srv/original');
+  await assert.rejects(app.feedChallenge(c, 'fixture'), /远程.*变更|原项目/);
+  assert.equal(transfers, 1, 'reject before writing files to a different host or root');
+  assert.equal(reads, 0, 'the old session must not be resumed against the new route');
+  await app.dispatchChallenge(c, true);
+  assert.equal(createdWorkspace.workspacePath, '/srv/replacement', 'explicit redispatch uses the current project');
+  assert.equal(createdWorkspace.remoteTarget.host, 'replacement.test');
+});
+
+test('artifact recovery does not read from a replacement remote destination', async t => {
+  const app = harness(t), c = app.add('old-artifacts');
+  const cfg = { id: 'srv1', host: 'old.test', user: 'ctf', port: 22, remoteRoot: '/srv/old', engines: ['zcode'], maxSlots: 1 };
+  app.store.config.executors = [cfg]; const ex = new app.RemoteCliExecutor(cfg); app.remoteExecutors.set(cfg.id, ex);
+  app.zc.desktop = {}; ex.prepareWorkspace = async () => {}; c.executor = cfg.id;
+  await app.dispatchChallenge(c, true);
+  ex.cfg = { ...cfg, host: 'new.test', remoteRoot: '/srv/new' }; app.store.config.executors = [ex.cfg];
+  let pulls = 0; ex.pullArtifacts = async () => { pulls++; };
+  app.turnCompleted(c); await tick(); await tick();
+  assert.equal(pulls, 0);
+  assert.ok(c.timeline.some(item => item.event === 'artifacts-pull-failed' && item.note.includes('原项目')));
+});
+
+test('remote creation pins the project identity returned by readiness before transferring files', async t => {
+  const app = harness(t), c = app.add('checked-identity'); app.zc.desktop = {};
+  const cfg = { id: 'srv1', host: 'fixture.test', user: 'ctf', port: 22, remoteRoot: '/srv/ctf/', engines: ['zcode'], maxSlots: 1 };
+  app.store.config.executors = [cfg]; const ex = new app.RemoteCliExecutor(cfg); app.remoteExecutors.set(cfg.id, ex);
+  ex.prepareWorkspace = async () => {}; c.executor = cfg.id;
+  const req = app.zc.req; let created;
+  app.zc.req = async (method, params) => {
+    if (method === 'workspace/check') return { result: { ok: true, workspacePath: '/srv/ctf', workspaceIdentity: 'ssh:checked:/srv/ctf' } };
+    if (method === 'session/create') created = params.workspace;
+    return req(method, params);
+  };
+  await app.dispatchChallenge(c, true);
+  assert.equal(created.workspaceIdentity, 'ssh:checked:/srv/ctf');
+  assert.equal(created.workspacePath, '/srv/ctf');
+});
+
+for (const change of ['model', 'desktop']) test('dispatch retains its checked selection across a ' + change + ' change during transfer', async t => {
+  const app = harness(t); app.zc.desktop = {};
+  const cfg = { id: 'srv1', host: 'fixture.test', user: 'ctf', port: 22, remoteRoot: '/srv/ctf', engines: ['zcode'], maxSlots: 1 };
+  app.store.config.executors = [cfg]; const ex = new app.RemoteCliExecutor(cfg); app.remoteExecutors.set(cfg.id, ex);
+  const checked = app.store.config.defaultModel;
+  ex.prepareWorkspace = async () => {
+    if (change === 'model') app.store.config = { ...app.store.config, defaultModel: { providerId: 'other', modelId: 'unchecked-model', reasoningLevel: 'max' } };
+    else app.zc.desktop = {};
+  };
+  const original = app.zc.req; let created;
+  app.zc.req = async (method, params) => { if (method === 'session/create') created = params.model; return original(method, params); };
+  const c = app.add('transfer-race-' + change); c.executor = cfg.id;
+  if (change === 'desktop') {
+    await assert.rejects(app.dispatchChallenge(c, true), /桌面.*改变|桌面.*变更/);
+    assert.equal(created, undefined, 'never create on an unchecked replacement connection');
+  } else {
+    await app.dispatchChallenge(c, true);
+    assert.equal(created.modelId, checked.modelId);
+    assert.equal(created.options.reasoningLevel, checked.reasoningLevel);
+  }
+});
+
+test('an unavailable remote default model does not park queued tasks with a valid model override', async t => {
+  const app = harness(t); app.zc.desktop = {};
+  const cfg = { id: 'srv1', host: 'example.test', user: 'ctf', port: 22, remoteRoot: '/srv/ctf', engines: ['zcode'], maxSlots: 1 };
+  app.store.config.executors = [cfg]; const ex = new app.RemoteCliExecutor(cfg); app.remoteExecutors.set(cfg.id, ex);
+  ex.exec = async () => '{"zcode":"ready"}'; ex.prepareWorkspace = async () => {};
+  const original = app.zc.req;
+  app.zc.req = async (method, params) => method === 'workspace/check'
+    ? params.model.modelId === 'valid-model' ? { result: { ok: true } } : { error: { message: 'Default model is unavailable' } }
+    : original(method, params);
+  await ex.probeAlive(); assert.equal(ex.readiness.ok, false); assert.equal(ex.down, false);
+  const active = app.add('remote-pool-active'); active.executor = cfg.id; active.status = 'running';
+  const queued = app.add('remote-pool-override'); queued.executor = cfg.id; queued.model = { providerId: 'fixture', modelId: 'valid-model', reasoningLevel: 'high' };
+  assert.equal((await app.dispatchChallenge(queued, true)).queued, true);
+  active.status = 'idle'; app.pump(); await tick(); await tick();
+  assert.equal(queued.status, 'running');
+  assert.equal(ex.readiness.ok, false, 'a task override must not overwrite diagnostics for the unavailable default model');
+});
+
+test('a desktop disconnect during a queued readiness check preserves the queue for reconnect', async t => {
+  const app = harness(t), c = app.add('queued-check-disconnect'); app.zc.desktop = {};
+  app.zc.req = async method => {
+    assert.equal(method, 'workspace/check');
+    app.zc.desktop = null; app.zc.down = true;
+    throw Object.assign(new Error('Desktop disconnected'), { code: 'PROC_DOWN' });
+  };
+  c.status = 'queued'; c.queuedFrom = 'draft'; app.queue.push(c.id);
+  app.pump(); await tick(); await tick();
+  assert.equal(c.status, 'queued'); assert.deepEqual([...app.queue], [c.id]);
+  assert.equal(c.alert?.event, undefined);
+});
+
 test('warm native continuations send directly with the applied model after one verified read', async t => {
   const app = harness(t), c = app.add('native-warm');
   await app.dispatchChallenge(c, true); app.turnCompleted(c);
@@ -765,6 +1023,7 @@ test('native dispatch creates the session with its model and mode and skips matc
   let created;
   app.zc.req = async (method, params) => {
     calls.push(method);
+    if (method === 'workspace/check') return { result: { ok: true } };
     if (method === 'session/create') {
       created = params;
       return { result: { session: { sessionId: 'sess_created' }, settings: {
@@ -773,7 +1032,7 @@ test('native dispatch creates the session with its model and mode and skips matc
     return { result: {} };
   };
   await app.dispatchChallenge(c, true);
-  assert.deepEqual(JSON.parse(JSON.stringify(created.model)), { providerId: m.providerId, modelId: m.modelId });
+  assert.deepEqual(JSON.parse(JSON.stringify(created.model)), { providerId: m.providerId, modelId: m.modelId, options: { reasoningLevel: level } });
   assert.equal(created.thoughtLevel, level); assert.equal(created.mode, c.mode || 'yolo');
   assert.ok(!calls.includes('session/setModel') && !calls.includes('session/setMode'));
   assert.equal(c.sessionId, 'sess_created'); assert.equal(c.status, 'running');
@@ -811,6 +1070,7 @@ test('a busy desktop keeps queued dispatches queued and retries after a short pa
   app.zc.desktop = { subscribed: new Set() }; app.store.config.maxConcurrent = 4;
   let creates = 0, busy = true;
   app.zc.req = async (method, params) => {
+    if (method === 'workspace/check') return { result: { ok: true } };
     if (method === 'session/create') { creates++; if (busy) throw Object.assign(new Error('desktop busy'), { code: 'BUSY', status: 503 }); }
     return { result: method === 'session/create' ? { session: { sessionId: 'sess_busy_' + creates } } : {} };
   };
@@ -820,6 +1080,22 @@ test('a busy desktop keeps queued dispatches queued and retries after a short pa
   assert.ok(creates >= 1 && creates <= 2);
   busy = false; await new Promise(resolve => setTimeout(resolve, 1100)); await tick(); await tick();
   assert.deepEqual(cards.map(c => c.status), ['running', 'running'], 'queued work starts once the desktop drains');
+});
+
+test('a busy retry timer releases its pause even when the wall clock lags', async t => {
+  const app = harness(t), c = app.add('busy-clock');
+  app.zc.desktop = { subscribed: new Set() };
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let busy = true;
+  app.zc.req = async method => {
+    if (method === 'session/create' && busy) throw Object.assign(new Error('desktop busy'), { code: 'BUSY' });
+    return { result: method === 'session/create' ? { session: { sessionId: 'sess_busy_clock' } } : { ok: true } };
+  };
+  c.status = 'queued'; c.queuedFrom = 'draft'; app.queue.push(c.id);
+  app.pump(); await tick(); await tick();
+  assert.equal(c.status, 'queued'); busy = false;
+  t.mock.timers.tick(1000); await tick(); await tick();
+  assert.equal(c.status, 'running', 'the elapsed retry timer must not leave the queue waiting for another event');
 });
 
 test('an approved continuation waits for a free slot instead of failing', async t => {
@@ -913,7 +1189,7 @@ test('native dispatch uses normal model validation without an extra connectivity
   assert.equal(probes, 0);
 });
 
-for (const phase of ['dispatch', 'feed']) for (const errorCode of ['TIMEOUT', 'PROC_DOWN', 'CDP_ERROR'])
+for (const phase of ['dispatch', 'feed']) for (const errorCode of ['TIMEOUT', 'PROC_DOWN', 'CDP_ERROR', 'ZCODE_REMOTE_WORKSPACE_DISCONNECTED'])
 test('native uncertain ' + phase + ' after ' + errorCode + ' retains tracking and blocks duplicate delivery', async t => {
   const app = harness(t), c = app.add('native-uncertain-' + phase), original = app.zc.req;
   if (phase === 'feed') { await app.dispatchChallenge(c, true); app.turnCompleted(c); }
@@ -923,6 +1199,7 @@ test('native uncertain ' + phase + ' after ' + errorCode + ' retains tracking an
     if (method === 'session/send') {
       sends++;
       if (errorCode === 'PROC_DOWN') { app.zc.desktop = null; app.zc.down = true; app.pauseNativeSessions(); }
+      if (errorCode === 'ZCODE_REMOTE_WORKSPACE_DISCONNECTED') return { error: { code: errorCode, message: errorCode } };
       throw { code: errorCode, message: 'acknowledgement lost' };
     }
     if (method === 'session/stop') throw { code: 'TIMEOUT', message: 'stop also unavailable' };
@@ -2238,6 +2515,68 @@ test('ring buffer offsets count discarded characters as well as retained charact
   assert.equal(ring.tail(4), 'tail');
 });
 
+test('public text parts keep message boundaries for explicit flags and snapshot recovery', async t => {
+  const app = harness(t), c = app.add('public-message-boundary');
+  await app.dispatchChallenge(c, true);
+  const events = [];
+  app.sseClients.add({ write(data) { events.push(JSON.parse(data.slice(6))); } });
+  const emit = (partId, delta) => app.zc.notifyHandler({ method: 'session/event', params: {
+    sessionId: c.sessionId, type: 'model.streaming', payload: { kind: 'text_delta', partId, delta },
+  } });
+  emit('part_intro', 'Checking the result:');
+  emit('part_final', 'FL'); emit('part_final', 'AG: zzuctf{message_boundary}\n\nShort path');
+  assert.equal(c.status, 'review');
+  assert.equal(c.candidates[0]?.value, 'zzuctf{message_boundary}');
+  assert.equal(c.flag, null, 'model output still requires the operator verdict');
+  const state = (await api(app, 'GET', '/api/state')).body.challenges[0];
+  assert.match(state.logTail, /Checking the result:\nFLAG:/);
+  const texts = events.filter(e => e.type === 'delta' && ['FL', 'Checking the result:'].includes(e.data));
+  assert.notEqual(texts[0].message.id, texts[1].message.id);
+  assert.equal(events.find(e => e.data?.startsWith('AG:')).message.id, texts[1].message.id);
+  assert.equal(state.logMessages.filter(m => m.kind === 'assistant').length, 2);
+  app.turnCompleted(c);
+  assert.equal(c.status, 'review'); assert.equal(c.alert, null);
+});
+
+test('a late continuation echo does not reset a partially streamed flag', async t => {
+  const app = harness(t), c = app.add('late-echo-boundary');
+  await app.dispatchChallenge(c, true); app.turnCompleted(c);
+  const original = app.zc.req;
+  app.zc.req = async (method, params) => {
+    if (method === 'session/send') app.appendDelta(c, 'FL', 'part_followup');
+    return original(method, params);
+  };
+  await app.feedChallenge(c, 'continue');
+  app.appendDelta(c, 'AG: zzuctf{late_echo}\n', 'part_followup');
+  assert.equal(c.candidates[0]?.value, 'zzuctf{late_echo}');
+});
+
+test('output history exposes only public text for the current session', async t => {
+  const app = harness(t), c = app.add('public-history');
+  await app.dispatchChallenge(c, true);
+  assert.equal((await api(app, 'GET', `/api/challenges/${c.id}/messages`)).status, 409, 'active output must keep its live message identity');
+  app.turnCompleted(c);
+  const original = app.zc.req;
+  app.zc.req = async (method, params) => method === 'session/messages' ? { result: { messages: [
+    { info: { id: 'input', role: 'user' }, parts: [{ type: 'text', text: 'private initial prompt' }] },
+    { info: { id: 'tool', role: 'assistant' }, parts: [{ type: 'tool', output: 'private tool result' }] },
+    { info: { id: 'reply', role: 'assistant' }, parts: [{ type: 'text', text: 'Public reply' }] },
+  ] } } : original(method, params);
+  const response = await api(app, 'GET', `/api/challenges/${c.id}/messages`);
+  assert.equal(response.status, 200);
+  assert.deepEqual(response.body.messages, [{ id: 'reply', text: 'Public reply' }]);
+  assert.equal(response.body.sessionId, c.sessionId);
+  assert.equal(response.body.streamId, app.sessions.get(c.sessionId).streamId);
+  assert.equal(response.body.logOffset, app.sessions.get(c.sessionId).rb.total);
+  app.flushAllLogs(); app.sessions.delete(c.sessionId);
+  const diskState = (await api(app, 'GET', '/api/state')).body.challenges[0];
+  const diskHistory = await api(app, 'GET', `/api/challenges/${c.id}/messages`);
+  assert.equal(diskHistory.body.streamId, diskState.streamId);
+  assert.equal(diskHistory.body.logOffset, diskState.logOffset, 'tracker-free history must use the same disk offset as state snapshots');
+  app.zc.req = async () => { c.sessionId = 'sess_replaced'; return { result: { messages: [] } }; };
+  assert.equal((await api(app, 'GET', `/api/challenges/${c.id}/messages`)).status, 409);
+});
+
 test('an aborted replacement upload preserves the previous attachment', async t => {
   const app = harness(t);
   const c = app.add('aborted-upload');
@@ -2377,7 +2716,7 @@ test('native remote project lookup failures reject instead of throwing synchrono
   const app = harness(t), c = app.add('native-unresolved');
   app.store.config.executors = [{ type: 'ssh', id: 'remote-ctf', user: 'ctf', host: 'fixture', port: 22, engines: ['zcode'], maxSlots: 1, remoteRoot: '/opt/remote-ctf' }];
   c.executor = 'remote-ctf'; c.sessionId = 'sess_native_unresolved';
-  app.zc.desktop = { workspaces: new Map(), request: async () => ({ result: {} }) };
+  app.zc.desktop = { workspaces: new Map(), request: async () => { throw Object.assign(new Error('unresolved live remote project'), { status: 409 }); } };
   let pending;
   assert.doesNotThrow(() => { pending = app.ZcClient.prototype.req.call(app.zc, 'session/rename', { sessionId: c.sessionId, title: 'x' }); });
   await assert.rejects(pending, error => error.status === 409);
@@ -4454,6 +4793,24 @@ test('restart backoff keeps growing while the child dies immediately', t => {
   assert.equal(app.zc._backoff, 8000, 'an immediate death must not reset the backoff to the base');
 });
 
+test('desktop reconnect retries once per failure, reports an unchanged failure once and never doubles a live client', async t => {
+  const app = harness(t), events = [];
+  let retries = 0;
+  app.sseClients.add({ writableLength: 0, write: raw => events.push(JSON.parse(raw.slice(6)).type) });
+  app.zc.wantUp = true; app.zc._retryDesktop = () => retries++;
+  // The fixture root has no desktop bridge module, so every attempt fails with the same reason.
+  for (let i = 0; i < 3; i++) await app.zc._spawn();
+  assert.equal(retries, 3, 'each failed attempt schedules exactly one retry');
+  assert.equal(app.zc._backoff, 2000, 'cheap desktop attempts must not grow the process respawn backoff');
+  assert.equal(app.zc.down, true); assert.match(app.zc.error, /无法连接 zcode 桌面/);
+  assert.equal(events.filter(type => type === 'refresh').length, 1, 'an unchanged failure is broadcast once');
+  assert.equal(fs.readFileSync(path.join(app.root, 'data', 'console-errors.log'), 'utf8').match(/桌面接入失败/g).length, 1);
+  const live = app.zc.desktop = {}; app.zc.down = false;
+  await app.zc._spawn();
+  assert.equal(app.zc.desktop, live, 'a stale retry timer must not replace a live client');
+  assert.equal(retries, 3); assert.equal(app.zc.down, false);
+});
+
 function rawGet(app, path) {
   return new Promise((resolve, reject) => {
     const request = http.get({ host: '127.0.0.1', port: app.server.address().port, path }, res => {
@@ -5544,6 +5901,7 @@ test('remote paths expand the home directory and codex can write in a non-git ta
 test('remote zcode uses its project root, streams output and resumes the native session', async t => {
   const app = remoteHarness(t);
   app.ex.cfg.engines = ['zcode']; app.ex.cfg.remoteRoot = '/opt/remote-ctf';
+  app.ex.syncAttachments = async () => {}; // Integrity and real transfer are covered by upload-test and attachment-check.
   const { c, dispatching, run } = await remoteDispatch(app, '远程题目');
   await dispatching;
   assert.equal(app.ex.remoteDir(c), '/opt/remote-ctf/tasks/远程题目');
@@ -5849,4 +6207,57 @@ assert p.exists()`);
     assert.deepEqual(JSON.parse((await checkStopped()).trim()), [], 'cancellation must force-kill a TERM-resistant engine even when prompt delivery is blocked');
     t.diagnostic('blocked stdin and TERM-resistant process cleanup verified');
   });
+});
+
+test('MCP cc-switch import hands a deep link to the registered protocol handler', async t => {
+  const children = []; const replies = [];
+  const app = harness(t, { spawn: (command, args) => {
+    const child = new EventEmitter();
+    child.stdout = new PassThrough(); child.stderr = new PassThrough(); child.kill = () => {};
+    children.push({ command, args });
+    queueMicrotask(() => child.emit('close', replies.length ? replies.shift() : 0));
+    return child;
+  } });
+  replies.push(1); // reg query: 系统里没有注册 ccswitch 协议
+  const missing = await api(app, 'POST', '/api/mcp/install', { client: 'cc-switch' });
+  assert.equal(missing.status, 503); assert.match(missing.body.error, /cc-switch/);
+  assert.equal(children.length, 1, 'a missing protocol handler must not launch anything');
+  replies.push(0, 0); // reg query 与协议处理器都成功
+  const result = await api(app, 'POST', '/api/mcp/install', { client: 'cc-switch' });
+  assert.equal(result.status, 200, JSON.stringify(result.body));
+  if (process.platform === 'win32') {
+    assert.equal(children[1].command.toLowerCase().endsWith(path.join('system32', 'reg.exe')), true);
+    assert.deepEqual(Array.from(children[1].args), ['query', 'HKCR\\ccswitch\\shell\\open\\command']);
+    assert.equal(children[2].command.toLowerCase().endsWith(path.join('system32', 'rundll32.exe')), true);
+    assert.equal(children[2].args[0], 'url.dll,FileProtocolHandler');
+  } else {
+    assert.equal(children[1].command, process.platform === 'darwin' ? 'open' : 'xdg-open');
+  }
+  const url = new URL(process.platform === 'win32' ? children[2].args[1] : children[1].args[0]);
+  assert.equal(url.protocol, 'ccswitch:'); assert.equal(url.host, 'v1'); assert.equal(url.pathname, '/import');
+  assert.equal(url.searchParams.get('resource'), 'mcp');
+  assert.equal(url.searchParams.get('apps'), 'claude,codex');
+  assert.equal(url.searchParams.get('enabled'), 'true');
+  const config = JSON.parse(Buffer.from(url.searchParams.get('config'), 'base64').toString('utf8'));
+  assert.deepEqual(config, { mcpServers: { 'ctf-ops': { type: 'stdio', command: app.process.execPath, args: [path.join(app.root, 'mcp-server.cjs')] } } });
+  assert.equal((await api(app, 'POST', '/api/mcp/install', { client: 'other' })).status, 400);
+});
+
+test('MCP CLI import drives the client binary with quoted argv and reports missing binaries', { skip: process.platform !== 'win32' }, async t => {
+  const app = harness(t);
+  const shim = path.join(app.root, 'shim'), empty = path.join(app.root, 'empty');
+  fs.mkdirSync(shim); fs.mkdirSync(empty);
+  const log = path.join(shim, 'args.txt');
+  fs.writeFileSync(path.join(shim, 'claude.cmd'), `@echo off\r\necho %* > "${log}"\r\n`);
+  const previous = process.env.PATH;
+  process.env.PATH = shim + ';' + previous; // 子进程继承的是真实环境,这里改的就是 spawn 看到的那份
+  t.after(() => { process.env.PATH = previous; });
+  const result = await api(app, 'POST', '/api/mcp/install', { client: 'claude' });
+  assert.equal(result.status, 200, JSON.stringify(result.body));
+  const logged = fs.readFileSync(log, 'utf8');
+  assert.match(logged, /"mcp" "add" "-s" "user" "ctf-ops" "--"/);
+  assert.ok(logged.includes(app.process.execPath) && logged.includes(path.join(app.root, 'mcp-server.cjs')), logged);
+  process.env.PATH = empty;
+  const notFound = await api(app, 'POST', '/api/mcp/install', { client: 'claude' });
+  assert.equal(notFound.status, 503); assert.match(notFound.body.error, /PATH/);
 });

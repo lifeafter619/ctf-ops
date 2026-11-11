@@ -63,7 +63,7 @@ test('public stream events forward only the fields the console reads', async () 
   listener({ type: 'session.event', event: { ...envelope, type: 'session.updated', payload: { mode: 'plan', previousMode: 'yolo' } } });
   listener({ type: 'session.event', event: { ...envelope, type: 'session.updated', payload: { usage: { input: 1 } } } });
   assert.deepEqual(events.map(e => e.params), [
-    { type: 'model.streaming', payload: { kind: 'text_delta', delta: 'hi' }, sessionId: 'sess_fixture' },
+    { type: 'model.streaming', payload: { kind: 'text_delta', delta: 'hi', partId: 'part_1' }, sessionId: 'sess_fixture' },
     { type: 'turn.completed', payload: { duration: 1200 }, sessionId: 'sess_fixture' },
     { type: 'settings', sessionId: 'sess_fixture' },
   ]);
@@ -186,7 +186,111 @@ test('close releases this client even when renderer disposal fails', async () =>
 
 const remoteFixture = (identity, id, workspacePath = '/srv/ctf') => ({
   workspaceIdentity: identity, workspacePath,
-  services: { zcodeAgentService: { createSession: async args => ({ session: { sessionId: id }, workspaceIdentity: args.workspaceIdentity }) } },
+  services: {
+    projectService: { readProjects: async () => [{ id: 'project_' + id, hostId: identity?.slice(0, -workspacePath.length - 1),
+      deleted: false, roots: [{ rootPath: workspacePath }] }] },
+    zcodeAgentService: { createSession: async args => {
+      if (!args.projectId) throw new Error('project.remote-project-required');
+      assert.equal(args.projectId, 'project_' + id);
+      return { session: { sessionId: id }, workspaceIdentity: args.workspaceIdentity };
+    } },
+  },
+});
+
+test('remote creation and readiness resolve a project on the connected host', async () => {
+  const project = remoteFixture('remote:server:fixture:/srv/ctf', 'right');
+  project.services.modelSelectionService = { getView: async () => ({ providers: [{ providerId: 'fixture', models: [
+    { modelId: 'model', config: { optionSpecs: { reasoningLevel: { values: ['high'] } } } },
+  ] }] }) };
+  const workspace = { workspacePath: '/srv/ctf', workspaceIdentity: project.workspaceIdentity, remote: true };
+  const bridge = await bridgeFixture({ project });
+  const model = { providerId: 'fixture', modelId: 'model', options: { reasoningLevel: 'high' } };
+  assert.equal((await bridge.request({ method: 'workspace/check', params: { model }, workspace })).result.ok, true);
+  const created = await bridge.request({ method: 'session/create', params: { model, projectId: 'untrusted' }, workspace });
+  assert.ok(!created.error, created.error?.message);
+  assert.equal(created.result.session.sessionId, 'right');
+  const valid = (await project.services.projectService.readProjects())[0];
+  for (const projects of [[], [{ ...valid, deleted: true }], [{ ...valid, hostId: 'other-host' }],
+    [{ ...valid, roots: [{ rootPath: '/srv' }] }], [valid, { ...valid, id: 'ambiguous' }]]) {
+    project.services.projectService.readProjects = async () => projects;
+    for (const method of ['workspace/check', 'session/create']) {
+      const result = await bridge.request({ method, params: { model }, workspace });
+      assert.match(result.error?.message || '', /远程项目/, method + ' must reject a missing or ambiguous project before creation');
+    }
+  }
+});
+
+test('native remote routing uses the live SSH target and its actual identity without a local project row', async () => {
+  const project = remoteFixture('remote:server:fixture:/srv/ctf', 'right');
+  project.target = { kind: 'ssh', host: 'example.test', username: 'ctf', port: 2222 };
+  const other = remoteFixture('remote:server:other:/srv/ctf', 'wrong');
+  other.target = { ...project.target, username: 'other' };
+  const bridge = await bridgeFixture({ project, other });
+  const workspace = { workspacePath: '/srv/ctf/', remote: true, remoteTarget: { host: 'EXAMPLE.test', username: 'ctf', port: 2222 } };
+  const response = await bridge.request({ method: 'session/create', params: {}, workspace });
+  assert.equal(response.result.session.sessionId, 'right');
+  assert.equal(response.result.workspaceIdentity, project.workspaceIdentity);
+  assert.match((await bridge.request({ method: 'session/create', params: {}, workspace: { ...workspace, workspaceIdentity: undefined, remoteTarget: { ...workspace.remoteTarget, port: 22 } } })).error.message, /远程项目/);
+});
+
+test('serialized native requests pin the resolved project identity for the session lifetime', async () => {
+  let sends = 0;
+  const original = 'ssh:original:/srv/ctf';
+  const projects = { first: { workspaceIdentity: original, workspacePath: '/srv/ctf',
+    target: { kind: 'ssh', host: 'fixture.test', username: 'ctf', port: 22 },
+    services: { projectService: remoteFixture(original, 'original').services.projectService, zcodeAgentService: {
+      createSession: async () => ({ session: { sessionId: 'sess_original', workspace: { workspacePath: '/srv/ctf', workspaceIdentity: original } } }),
+      sendPrompt: async () => { sends++; return {}; },
+    } },
+  } };
+  const bridge = await bridgeFixture(projects), client = new DesktopClient();
+  client.evaluate = expression => vm.runInNewContext(expression, { __ctfOpsDesktopClients: new Map([[client.binding, bridge]]) });
+  await client.request('session/create', {}, { workspacePath: '/srv/ctf/', remote: true, remoteTarget: { host: 'fixture.test', username: 'ctf', port: 22 } });
+  assert.equal(client.workspaces.get('sess_original').workspaceIdentity, original);
+  assert.equal(client.workspaces.get('sess_original').workspacePath, '/srv/ctf');
+  await client.request('session/send', { sessionId: 'sess_original', content: 'fixture' });
+  assert.equal(sends, 1);
+  projects.first = { ...projects.first, workspaceIdentity: 'ssh:replacement:/srv/ctf' };
+  assert.match((await client.request('session/send', { sessionId: 'sess_original', content: 'fixture' })).error.message, /远程项目/);
+  assert.equal(sends, 1, 'the old session must never be sent through a replacement identity');
+});
+
+test('native remote disconnects preserve their transport code after prompt admission', async () => {
+  let accepted = 0;
+  const bridge = await bridgeFixture({}, true, { sendPrompt: async () => {
+    accepted++;
+    throw Object.assign(new Error('ZCODE_REMOTE_WORKSPACE_DISCONNECTED'), { code: 'ZCODE_REMOTE_WORKSPACE_DISCONNECTED' });
+  } });
+  const response = await bridge.request({ method: 'session/send', params: { sessionId: 'sess_fixture', content: 'fixture' }, workspace: { workspacePath: '/srv/ctf' } });
+  assert.equal(accepted, 1);
+  assert.equal(response.error.code, 'ZCODE_REMOTE_WORKSPACE_DISCONNECTED', 'a transport loss is not an admission refusal');
+});
+
+test('resumed legacy aliases retain the resolved native workspace', async () => {
+  const identity = 'ssh:original:/srv/ctf';
+  const project = remoteFixture(identity, 'sess_native'); project.target = { kind: 'ssh', host: 'fixture.test', username: 'ctf', port: 22 };
+  project.services.zcodeAgentService.resumeSession = async () => ({ session: { sessionId: 'sess_native' } });
+  const bridge = await bridgeFixture({ project }), client = new DesktopClient();
+  client.evaluate = expression => vm.runInNewContext(expression, { __ctfOpsDesktopClients: new Map([[client.binding, bridge]]) });
+  await client.request('session/resume', { sessionId: 'r_legacy' }, { workspacePath: '/srv/ctf', remote: true, nativeSessionId: 'sess_native', remoteTarget: project.target });
+  assert.equal(client.workspaces.get('r_legacy').workspaceIdentity, identity);
+  assert.equal(client.workspaces.get('sess_native').workspaceIdentity, identity);
+});
+
+test('native readiness rejects unavailable models and unsupported reasoning without creating a session', async () => {
+  let creates = 0;
+  const bridge = await bridgeFixture({}, true, { createSession: async () => { creates++; return {}; } }, {
+    fixtureModule: { store: { getState: () => ({ sessionsById: {}, baseServices: {
+      zcodeAgentService: {}, modelSelectionService: { getView: async () => ({ providers: [{ providerId: 'fixture', models: [
+        { modelId: 'model', config: { optionSpecs: { reasoningLevel: { values: ['low', 'high'] } } } },
+      ] }] }) },
+    } }) } },
+  });
+  const check = model => bridge.request({ method: 'workspace/check', params: { model }, workspace: { workspacePath: 'C:/fixture' } });
+  assert.equal((await check({ providerId: 'fixture', modelId: 'model', options: { reasoningLevel: 'high' } })).result.ok, true);
+  assert.match((await check({ providerId: 'fixture', modelId: 'missing' })).error.message, /模型/);
+  assert.match((await check({ providerId: 'fixture', modelId: 'model', options: { reasoningLevel: 'max' } })).error.message, /推理/);
+  assert.equal(creates, 0);
 });
 
 test('desktop bridge finds its preloaded module after renderer resource timings are cleared', async () => {
@@ -196,7 +300,7 @@ test('desktop bridge finds its preloaded module after renderer resource timings 
 
 test('remote dispatch requires an identity and never chooses a local workspace with no identity', async () => {
   const bridge = await bridgeFixture({ local: remoteFixture(undefined, 'wrong-local', 'C:/local') });
-  await assert.rejects(bridge.request({ method: 'session/create', params: {}, workspace: { workspacePath: '/srv/ctf', remote: true } }), /identity|身份/);
+  assert.match((await bridge.request({ method: 'session/create', params: {}, workspace: { workspacePath: '/srv/ctf', remote: true } })).error.message, /identity|身份/);
   assert.equal((await bridge.request({ method: 'session/create', params: {}, workspace: { workspacePath: 'C:/local' } })).result.session.sessionId, 'local');
 });
 
@@ -206,16 +310,16 @@ test('remote dispatch matches the exact identity when different hosts share one 
   const result = await bridge.request({ method: 'session/create', params: {}, workspace });
   assert.equal(result.result.session.sessionId, 'right-host');
   assert.equal(result.result.workspaceIdentity, workspace.workspaceIdentity);
-  await assert.rejects(bridge.request({ method: 'session/create', params: {}, workspace: { ...workspace, workspaceIdentity: 'ssh:missing:/srv/ctf' } }), /项目|workspace/);
+  assert.match((await bridge.request({ method: 'session/create', params: {}, workspace: { ...workspace, workspaceIdentity: 'ssh:missing:/srv/ctf' } })).error.message, /项目|workspace/);
 });
 
 test('remote dispatch rejects an identity with a different root and ambiguous identities', async () => {
   const identity = 'ssh:right:/srv/ctf';
   const workspace = { workspacePath: '/srv/ctf', workspaceIdentity: identity, remote: true };
   const otherRoot = await bridgeFixture({ other: remoteFixture(identity, 'other-root', '/srv/other') });
-  await assert.rejects(otherRoot.request({ method: 'session/create', params: {}, workspace }), /项目|workspace/);
+  assert.match((await otherRoot.request({ method: 'session/create', params: {}, workspace })).error.message, /项目|workspace/);
   const ambiguous = await bridgeFixture({ one: remoteFixture(identity, 'one'), two: remoteFixture(identity, 'two') });
-  await assert.rejects(ambiguous.request({ method: 'session/create', params: {}, workspace }), /多个|ambiguous/);
+  assert.match((await ambiguous.request({ method: 'session/create', params: {}, workspace })).error.message, /多个|ambiguous/);
 });
 
 test('desktop requests require a local transport and workspace', async () => {
@@ -337,4 +441,44 @@ test('native history errors remain errors rather than empty receipts', async () 
   const bridge = await bridgeFixture({}, true, { conversationRowsRangeV4: async () => { throw new Error('History unavailable'); } });
   const response = await bridge.request({ method: 'session/messages', params: { sessionId: 'sess_fixture' }, workspace: { workspacePath: 'C:/fixture' } });
   assert.match(response.error.message, /History unavailable/);
+});
+
+test('subagent streams keep their identity and cannot finish their parent turn', async () => {
+  const listeners = new Map(), events = []; let disposed = 0;
+  const bridge = await bridgeFixture({}, true, { onDynamicSessionEvent: args => listener => {
+    listeners.set(args.sessionId, listener); return { dispose() { disposed++; } };
+  } }, { fixtureBinding: raw => events.push(JSON.parse(raw)) });
+  const request = { method: 'session/subscribe', params: { sessionId: 'sess_parent' }, workspace: { workspacePath: 'C:/fixture' } };
+  await bridge.request(request);
+  listeners.get('sess_parent')({ type: 'session.event', event: { type: 'tool.updated', payload: {
+    source: 'subagent', agentId: 'search-1', agentType: 'search', childSessionId: 'sess_child', kind: 'started', toolName: 'web_search', input: 'private args',
+  } } });
+  assert.ok(listeners.has('sess_child'), 'actual child session must be subscribed');
+  listeners.get('sess_child')({ type: 'session.event', event: { type: 'model.streaming', payload: { kind: 'text_delta', delta: 'public research', partId: 'part_1' } } });
+  listeners.get('sess_child')({ type: 'session.event', event: { type: 'turn.completed', payload: { response: 'private payload' } } });
+  const output = events.find(e => e.params.payload?.delta === 'public research');
+  assert.equal(output.params.sessionId, 'sess_parent');
+  assert.deepEqual(output.params.agent, { id: 'search-1', name: 'search', sessionId: 'sess_child' });
+  assert.equal(events.filter(e => e.params.type === 'turn.completed').length, 0);
+  assert.ok(!JSON.stringify(events).includes('private'));
+  await bridge.request({ ...request, method: 'session/unsubscribe' });
+  assert.equal(disposed, 2);
+});
+
+test('public history includes identified subagent summaries', async () => {
+  const bridge = await bridgeFixture({}, true, { conversationRowsRangeV4: async () => ({ rows: [
+    { kind: 'subagent', entityId: 'search-1', childSessionId: 'sess_child', subagentType: 'search', status: 'success', summaryText: 'Research result' },
+  ] }) });
+  const response = await bridge.request({ method: 'session/messages', params: { sessionId: 'sess_parent' }, workspace: { workspacePath: 'C:/fixture' } });
+  assert.equal(response.result.messages.length, 1);
+  assert.equal(response.result.messages[0].info.agent.name, 'search');
+  assert.equal(response.result.messages[0].parts[0].text, 'Research result');
+});
+
+test('remote workspace loading returns a retryable error through the actual bridge', async () => {
+  const bridge = await bridgeFixture({});
+  const response = await bridge.request({ method: 'workspace/check', params: {}, workspace: {
+    workspacePath: '/fixture', remote: true, remoteTarget: { host: 'fixture.invalid', username: 'fixture', port: 22 },
+  } });
+  assert.equal(response.error.code, 'REMOTE_PROJECT_NOT_READY');
 });

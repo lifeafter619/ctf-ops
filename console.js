@@ -15,6 +15,7 @@ const { DatabaseSync } = require('node:sqlite');
 const { pipeline } = require('node:stream/promises');
 const { Transform } = require('node:stream');
 const { setImmediate: yieldToIO } = require('node:timers/promises');
+const { UploadStore, CHUNK_SIZE } = require('./upload-store.cjs');
 
 const ROOT = __dirname;
 const DATA_DIR = path.join(ROOT, 'data');
@@ -29,6 +30,14 @@ const INDEX_DB = path.join(PROFILE_HOME, '.zcode', 'v2', 'tasks-index.sqlite');
 const now = () => Date.now();
 const rid = n => crypto.randomBytes(Math.ceil(n / 2)).toString('hex').slice(0, n);
 const log = (...a) => console.log(new Date().toISOString().slice(11, 19), ...a);
+function logFailure(context, error) {
+  console.error(`${context}: ${String(error.message || error).split(/\r?\n/)[0].slice(0, 240)}`);
+  try {
+    const file = path.join(DATA_DIR, 'console-errors.log');
+    if (fs.existsSync(file) && fs.statSync(file).size > 1024 * 1024) fs.renameSync(file, file + '.previous');
+    fs.appendFileSync(file, `${new Date().toISOString()} ${context}\n${error.stack || error.message || error}\n\n`, 'utf8');
+  } catch (failure) { console.error('诊断日志保存失败:', failure.message); }
+}
 
 // ---------------------------------------------------------------------------
 // 出厂默认值
@@ -129,6 +138,7 @@ function defaultConfig() {
     workspace: ROOT,
     defaultModel: { providerId: 'zai-api', modelId: 'GLM-5.3-Flash', reasoningLevel: 'high' },
     defaultMode: 'yolo',
+    shortcuts: { dispatch: 'Enter', save: 'Ctrl+S', nextField: 'Ctrl+Enter', search: 'Ctrl+K', feed: 'Enter', bulk: 'Ctrl+Enter' },
     maxConcurrent: 4,
     flagRegex: 'flag\\{[^}\\s]{1,64}\\}',
     flagFormats: [],
@@ -146,7 +156,7 @@ function defaultConfig() {
 // store:JSON 持久化(防抖+原子写)
 // ---------------------------------------------------------------------------
 const store = {
-  config: null, boards: [], challenges: [], templates: null,
+  config: null, boards: [], challenges: [], contests: [], templates: null,
   _timers: {}, _errors: {},
   load() {
     fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -162,6 +172,10 @@ const store = {
     this.config = Object.assign(defaultConfig(), readJson('config.json', {}));
     this.boards = readJson('boards.json', null) || JSON.parse(JSON.stringify(DEFAULT_BOARDS));
     this.challenges = readJson('challenges.json', []);
+    // Standalone competitions: names created before any challenge is assigned to them.
+    this.contests = readJson('contests.json', []);
+    if (!Array.isArray(this.contests) || this.contests.some(name => typeof name !== 'string' || !name))
+      throw new Error('data/contests.json 格式非法，请修复后重启');
     this._reconciledAt = 0; // 对账闸:重启后必须重新计时,correctStaleRunning 据此准入
     // `_` 前缀是运行时内部字段(如 _reconciledAt):跨重启残留会让 correctStaleRunning
     // 在 reconcile 完成前按上次运行的时间戳误判卡片停滞(重启后必须重新对账计时)
@@ -180,6 +194,8 @@ const store = {
       finally { db?.close(); }
     }
     for (const c of this.challenges) {
+      c.archived = c.archived === true;
+      c.contest ||= '';
       c.tasksRoot ||= TASKS_DIR;
       c.workspace ||= path.dirname(c.tasksRoot);
       // Existing local sessions are adopted by the native desktop; preserve history even before reconnecting.
@@ -339,6 +355,7 @@ function mirrorMeta(c) {
     const board = boardById(c.boardId);
     const meta = {
       title: c.title, board: board ? board.name : c.boardId, desc: c.desc || '',
+      contest: c.contest || '', archived: !!c.archived,
       url: c.url || '', extra: c.extra || {}, attachments: c.attachments,
       mode: c.mode, model: c.model, status: c.status, dispatchedAt: c.dispatchedAt || null,
     };
@@ -390,7 +407,8 @@ class ZcClient {
     this._spawn();
   }
   async _spawn() {
-    if (!this.wantUp || this.connecting) return;
+    // A stale retry timer must not attach a second client next to a live one: both would deliver every event.
+    if (!this.wantUp || this.connecting || (this.desktop && !this.down)) return;
     this.connecting = true;
     let desktop;
     try {
@@ -402,13 +420,15 @@ class ZcClient {
           this.desktop = null; this.down = true;
           pauseNativeSessions();
           this.error = 'zcode 桌面连接已断开；原生会话没有被终止';
-          sseSend({ type: 'refresh' }); this._scheduleRestart();
+          sseSend({ type: 'refresh' }); this._retryDesktop();
         },
       });
       await desktop.connect();
       if (!this.wantUp) { desktop.close(); return; }
       this.desktop = desktop; this.down = false; this.error = null; this._backoff = 2000;
       log('[zc] 已连接 zcode 桌面原生会话服务');
+      await checkNativeReadiness();
+      for (const ex of remoteExecutors.values()) ex.probeAlive();
       for (const c of store.challenges) if (c.sessionId && (executorIdOf(c) === 'local' || c.remoteSession?.native)) {
         try { desktop.workspaces.set(c.sessionId, nativeWorkspace(c)); }
         catch (error) { log('[zc] 原生项目待恢复:', c.id, error.message); }
@@ -417,10 +437,18 @@ class ZcClient {
       await reconcile(); pump();
     } catch (error) {
       desktop?.close(); this.down = true;
-      this.error = '原生桌面接入未就绪：结束 zcode 中的其他工作后，通过「启动控制台.cmd」重新打开 zcode。' + error.message;
-      sseSend({ type: 'refresh' }); this._scheduleRestart();
-    } finally { this.connecting = false; }
+      const message = '无法连接 zcode 桌面：请完成当前工作并正常退出 zcode，再双击「启动控制台.cmd」。原始原因：' + String(error.message).split(/\r?\n/)[0].slice(0, 240);
+      // A repeated identical failure changes nothing the page shows: log and broadcast only a new reason.
+      if (this.error !== message) {
+        logFailure('桌面接入失败（详情见 data/console-errors.log）', error);
+        this.error = message; sseSend({ type: 'refresh' });
+      }
+      this._retryDesktop();
+    } finally { this.connecting = false; if (!this.down) pump(); }
   }
+  // A refused local attempt costs about a millisecond, so the desktop is polled at a flat interval and
+  // attached within seconds of (re)starting; the growing backoff below only suits respawning a process.
+  _retryDesktop() { setTimeout(() => this._spawn(), 2000); }
   _spawnProc() {
     if (!this.wantUp) return;
     const cli = store.config.zcodeCli;
@@ -562,12 +590,12 @@ function killOrphanAppServer(done) {
 // ---------------------------------------------------------------------------
 const REMOTE_AGENTS_MD = `# CTF 远程解题 Agent 规则(本文件即全部规则,不要试图读取其他规则文件)
 
-你跑在远程 Linux 服务器上,当前工作目录就是本题目录。按实际安装和暴露的工具、MCP 与子 Agent 能力干活；不要预设 MCP 不可用，不为环境问题阻塞主线。
+你跑在远程 Linux 服务器上。原生会话从项目根目录启动，本题实际目录以派发提示词给出的绝对路径为准，不能用当前目录代替。按实际安装和暴露的工具、MCP 与子 Agent 能力干活；不要预设 MCP 不可用，不为环境问题阻塞主线。
 
 ${SEARCH_POLICY}
 
 ## 硬规则
-1. 隔离:只读写本题目录;脚本、payload、解包结果、扫描输出统一放 ./artifacts/(自建)。
+1. 隔离:只读写本题实际目录;脚本、payload、解包结果、扫描输出统一放本题实际目录的 artifacts/，使用绝对路径或明确设置命令工作目录。
 2. flag 协议:出现候选 flag 立即暂停其他动作做最小回源验证;验证达到可信后**独占一行**输出 \`FLAG: <值>\`;未验证只输出 \`CANDIDATE: <值>\` 并说明疑点。绝不输出未验证的 FLAG: 行。
 3. 联网检索先抽象技术机制,不搜索题名、比赛名、flag 或唯一题目字符串。
 4. 原始附件只读;新产物不覆盖、不搬动原始文件。
@@ -580,8 +608,8 @@ ${SEARCH_POLICY}
 - 有源码先审代码,无源码先看工件结构;一次一个主假设,最多两个低成本支线。
 
 ## 工作区
-- 本目录下 AGENTS.md 就是本文件;artifacts/ 放全部新产物。
-- 解题完成后简要总结路径,关键命令和证据路径写进 artifacts/notes.md。
+- 本文件由控制台在派发前上传并校验，包含远程环境全部规则，无需读取本机 brain/ 模块。
+- 解题完成后简要总结路径,关键命令和证据路径写进本题实际目录的 artifacts/notes.md。
 `;
 
 // 远程 shell 命令里的名字必须过白名单:题目录名虽经 sanitizeTitle,仍允许单引号等
@@ -607,6 +635,9 @@ class RemoteCliExecutor {
     this.children = new Set();
     this.engineStatus = {};
     this.error = '';
+    this.transfers = 0;
+    this.transferWaiters = [];
+    this.startupUntil = now() + 60000;
   }
   get id() { return this.cfg.id; }
   spawn(cmd, args) {
@@ -616,6 +647,9 @@ class RemoteCliExecutor {
     return proc;
   }
   stop() {
+    this.stopped = true;
+    clearTimeout(this.probeTimer);
+    for (const waiter of this.transferWaiters.splice(0)) waiter.reject(httpError(503, '远程执行器已停止'));
     this.runs.clear();
     for (const proc of this.children) try { proc.kill(); } catch {}
     this.children.clear();
@@ -637,23 +671,50 @@ class RemoteCliExecutor {
     if (!e) throw httpError(503, `执行器 ${this.id} 未配置任何引擎`);
     return e;
   }
+  async withTransferSlot(action) {
+    if (this.stopped) throw httpError(503, '远程执行器已停止');
+    if (this.transfers >= 2) {
+      if (this.transferWaiters.length >= 64) throw httpError(503, '远程文件传输繁忙，请稍后重试');
+      await new Promise((resolve, reject) => this.transferWaiters.push({ resolve, reject }));
+    } else this.transfers++;
+    try { return await action(); }
+    finally {
+      const waiter = this.transferWaiters.shift();
+      if (waiter) waiter.resolve(); else this.transfers--;
+    }
+  }
   // ssh 探活:通则 down=false;60s 定时巡检(设置页健康徽标共用)
   async probeAlive() {
     const engines = activeRemoteEngines(this.cfg);
     if (!engines.length) return;
-    if (this.probing) return this.probing;
+    if (this.stopped) return;
+    if (this.probing) { this.probeAgain = true; return this.probing; }
+    clearTimeout(this.probeTimer);
     this.probing = Promise.resolve().then(async () => {
       try {
         const script = fs.readFileSync(path.join(__dirname, 'remote', 'health.py'), 'utf8');
         const output = await this.exec('python3 -c ' + shellQuote(script) + ' ' + engines.map(shellQuote).join(' '), 30000);
         this.down = false; this.error = '';
+        this.sshOk = true;
         let status; try { status = JSON.parse(output.trim().split(/\r?\n/).at(-1)); } catch {}
         this.engineStatus = Object.fromEntries(engines.map(engine => [engine,
           ['ready', 'unauthenticated', 'missing', 'unknown'].includes(status?.[engine]) ? status[engine] : 'unknown']));
+        if (engines.includes('zcode')) {
+          const ready = await checkNativeReadiness({ executor: this.id });
+          this.error = ready.ok ? '' : ready.msg;
+          this.engineStatus.zcode = ready.ok ? 'ready' : 'unknown';
+        }
       } catch (e) {
         this.down = true; this.error = String(e.message || e.code || e).slice(0, 300);
+        this.sshOk = false; this.readiness = { ok: false, checkedAt: now(), msg: 'SSH 文件同步连接失败：' + this.error };
         this.engineStatus = {};
-      } finally { this.probing = null; sseSend({ type: 'refresh' }); pump(); }
+      } finally {
+        this.probing = null;
+        if (!this.stopped && !this.readiness?.ok && (this.probeAgain || this.readiness?.pending))
+          this.probeTimer = setTimeout(() => this.probeAlive(), this.probeAgain ? 0 : 2000);
+        this.probeAgain = false;
+        sseSend({ type: 'refresh' }); pump();
+      }
     });
     return this.probing;
   }
@@ -685,7 +746,7 @@ class RemoteCliExecutor {
       try { p.stdin.end(input); } catch (e) { fail(e); }
     });
   }
-  transfer(sourceCmd, sourceArgs, destCmd, destArgs) {
+  transfer(sourceCmd, sourceArgs, destCmd, destArgs, progress) {
     return new Promise((resolve, reject) => {
       const children = [];
       let err = '', closed = 0, settled = false;
@@ -695,7 +756,7 @@ class RemoteCliExecutor {
         for (const p of children) try { p.kill(); } catch {}
         reject(e);
       };
-      const timer = setTimeout(() => fail(new Error('附件传输超过 10 分钟')), 600000);
+      const timer = setTimeout(() => fail(new Error('附件传输连续 2 分钟没有进展')), 120000);
       try {
         for (const [cmd, args] of [[sourceCmd, sourceArgs], [destCmd, destArgs]]) {
           const p = this.spawn(cmd, args);
@@ -706,18 +767,22 @@ class RemoteCliExecutor {
           p.on('close', code => {
             if (settled) return;
             if (code !== 0) return fail(new Error(`${cmd} 传输失败(退出码 ${code}): ${err.trim().slice(-500)}`));
-            if (p === children[0]) children[1].stdin.end();
             if (++closed === 2) { settled = true; clearTimeout(timer); resolve(); }
           });
         }
         children[0].stdin.end();
         children[1].stdout.resume();
+        let bytes = 0;
+        children[0].stdout.on('data', chunk => { timer.refresh(); bytes += chunk.length; progress?.(bytes, false); });
+        children[0].stdout.on('end', () => progress?.(bytes, true));
+        children[1].stdout.on('data', () => timer.refresh());
         children[0].stdout.pipe(children[1].stdin);
       } catch (e) { fail(e); }
     });
   }
-  // 每次派发/续喂重新推附件；文件名和大小相同不代表内容相同。
-  async prepareWorkspace(c) {
+  // Native uploads and dispatch share the same verified, incremental synchronization.
+  async prepareWorkspace(c, selected, knownHash) {
+    if (this.engineOf(c) === 'zcode') return this.withTransferSlot(() => this.syncAttachments(c, selected, knownHash));
     const dir = this.remoteShellDir(c);
     const localDir = checkedTaskDir(c);
     if (c.attachments.some(a => ['agents.md', '.ctf-ops-owner'].includes(path.basename(a.diskPath).toLowerCase())))
@@ -737,8 +802,76 @@ class RemoteCliExecutor {
     await this.transfer('tar', ['-C', localDir, '-cf', '-', '--', ...files],
       'ssh', this.sshArgs(`tar -C ${dir} -xf -`));
   }
+  async syncAttachments(c, selected, knownHash) {
+    assertRemoteSessionRoute(c, this.cfg);
+    remoteSafeName(c.dir);
+    const localDir = checkedTaskDir(c), manifest = [];
+    for (const a of c.attachments) {
+      const name = remoteSafeName(path.basename(a.diskPath));
+      if (['agents.md', '.ctf-ops-owner'].includes(name.toLowerCase())) throw httpError(400, '附件名称与远程规则冲突');
+      checkedTaskFile(c, path.resolve(ROOT, a.diskPath));
+    }
+    fs.writeFileSync(checkedTaskWrite(c, 'AGENTS.md'), REMOTE_AGENTS_MD);
+    const names = ['AGENTS.md', ...(selected || c.attachments.map(a => path.basename(a.diskPath)))];
+    const progress = (stage, loaded = 0, total = 0) => updateUpload(c, stage, loaded, total, selected?.[0]);
+    const total = names.reduce((sum, name) => sum + fs.statSync(checkedTaskFile(c, path.join(localDir, name))).size, 0);
+    let hashed = 0;
+    progress('hashing', 0, total);
+    for (const name of names) {
+      const file = checkedTaskFile(c, path.join(localDir, name)), hash = crypto.createHash('sha256');
+      if (knownHash && selected?.length === 1 && name === selected[0]) {
+        manifest.push({ name, size: fs.statSync(file).size, sha256: knownHash }); continue;
+      }
+      let size = 0;
+      for await (const chunk of fs.createReadStream(file)) { hash.update(chunk); size += chunk.length; hashed += chunk.length; progress('hashing', hashed, total); }
+      manifest.push({ name, size, sha256: hash.digest('hex') });
+    }
+    const helper = fs.readFileSync(path.join(__dirname, 'remote', 'attachments.py'), 'utf8');
+    const command = mode => `python3 -I -c ${shellQuote(helper)} ${mode} ${shellQuote(this.cfg.remoteRoot)} ${shellQuote(c.dir)} ${shellQuote(c.id)}`;
+    progress('checking');
+    const mask = (await this.exec(command('--check'), 600000, JSON.stringify(manifest))).trim();
+    if (mask.length !== manifest.length || /[^01]/.test(mask)) throw new Error('远端附件校验响应不完整');
+    const changed = manifest.filter((_, i) => mask[i] === '1');
+    for (const item of changed) {
+      for (let attempt = 0; ; attempt++) {
+        try {
+          progress('checking');
+          const args = ' ' + shellQuote(JSON.stringify(item));
+          const state = JSON.parse(await this.exec(command('--resume-check') + args, 600000));
+          if (state.done) break;
+          let offset = state.offset;
+          if (!Number.isSafeInteger(offset) || offset < 0 || offset > item.size) throw new Error('远端续传位置无效');
+          const file = checkedTaskFile(c, path.join(localDir, item.name));
+          if (offset) {
+            const prefix = crypto.createHash('sha256');
+            for await (const chunk of fs.createReadStream(file, { end: offset - 1 })) prefix.update(chunk);
+            if (prefix.digest('hex') !== state.sha256) {
+              await this.exec(command('--resume-reset') + args, 30000); offset = 0;
+            }
+          }
+          progress('sending', offset, item.size);
+          await this.transfer(process.execPath, ['-e', "require('node:fs').createReadStream(process.argv[1],{start:Number(process.argv[2])}).on('error',e=>{console.error(e.message);process.exitCode=1}).pipe(process.stdout)", file, String(offset)],
+            'ssh', this.sshArgs(command('--resume-write') + args + ' ' + offset), (bytes, ended) => ended
+              ? progress('verifying', item.size, item.size) : progress('sending', Math.min(offset + bytes, item.size), item.size));
+          break;
+        } catch (e) {
+          if (attempt >= 2 || this.stopped) throw e;
+          progress('waiting'); await new Promise(resolve => setTimeout(resolve, 500 * 2 ** attempt));
+        }
+      }
+    }
+    if (c.attachmentSyncError) { delete c.attachmentSyncError; mirrorMeta(c); saveChallenges(); }
+  }
+  cancelUpload(c, s) {
+    return this.withTransferSlot(() => {
+      assertRemoteSessionRoute(c, this.cfg);
+      const helper = fs.readFileSync(path.join(__dirname, 'remote', 'attachments.py'), 'utf8');
+      return this.exec(`python3 -I -c ${shellQuote(helper)} --resume-cancel ${shellQuote(this.cfg.remoteRoot)} ${shellQuote(c.dir)} ${shellQuote(c.id)} ${shellQuote(JSON.stringify({ name: s.name, size: s.size, sha256: s.sha256 }))}`, 30000);
+    });
+  }
   // 回合结束后拉回产物(排除我们推上去的 AGENTS.md 与附件本体,只收新增现场)
-  async pullArtifacts(c) {
+  pullArtifacts(c) { return this.withTransferSlot(() => this.collectArtifacts(c)); }
+  async collectArtifacts(c) {
     const dir = this.remoteShellDir(c);
     let target = checkedTaskDir(c);
     for (const name of ['artifacts', 'remote-' + this.id]) {
@@ -755,7 +888,7 @@ class RemoteCliExecutor {
         throw httpError(403, '产物目录内部不能包含链接或特殊文件');
       if (entry.isDirectory()) for (const name of fs.readdirSync(disk)) pending.push(path.join(disk, name));
     }
-    const excludes = ['AGENTS.md', 'notes.md', '.ctf-ops-owner', ...c.attachments.map(a => remoteSafeName(path.basename(a.diskPath)))]
+    const excludes = ['AGENTS.md', 'notes.md', '.ctf-ops-owner', '.ctf-upload-*', ...c.attachments.map(a => remoteSafeName(path.basename(a.diskPath)))]
       .map(f => `--exclude='./${f.replace(/\[/g, '[[]')}'`).join(' ');
     // ssh tar -cf - | 本地 tar -xf -:拉回流必须双进程管道(exec 只看退出码拿不到 stdout)
     // GNU tar (Git Bash first in PATH) unescapes "\t" "\a" "\r" in an extract-mode -C path; "/" suits both tars.
@@ -1267,9 +1400,9 @@ function captureTurnGuard(c) {
 // Only a persisted operator verdict can schedule a continuation.
 function autoWriteup(c) {
   const action = c.pendingAction;
-  if (!action || action.status !== 'pending' || action.sessionId !== c.sessionId || action.revision !== c.verdictRevision
+  if (c.archived || !action || action.status !== 'pending' || action.sessionId !== c.sessionId || action.revision !== c.verdictRevision
     || !c.sessionId || ['failed', 'interrupted', 'draft', 'queued'].includes(c.status)
-    || ((executorIdOf(c) === 'local' || c.remoteSession?.native) && zc.down) || turnActive(c) || dispatches.has(c.id) || uploads.has(c.id)) return;
+    || ((executorIdOf(c) === 'local' || c.remoteSession?.native) && zc.down) || turnActive(c) || dispatches.has(c.id) || hasPendingUploads(c)) return;
   if (action.kind === 'writeup' && !store.config.autoWriteup) return;
   if (action.kind === 'writeup' && c.flag !== action.value) return;
   // A full pool leaves the action pending; pump() retries it as soon as a slot frees.
@@ -1363,24 +1496,49 @@ function bufferLog(c, s, text) {
     sseSend({ type: 'refresh' });
   }
 }
-function appendDelta(c, delta) {
+function publicAgent(agent) {
+  if (!agent || typeof agent.sessionId !== 'string' || !agent.sessionId) return undefined;
+  return { id: String(agent.id || agent.sessionId).slice(0, 200), name: String(agent.name || 'subagent').slice(0, 100), sessionId: agent.sessionId.slice(0, 200) };
+}
+function outputMessage(s, kind, partId, agent) {
+  if (s.outputMessage?.kind === kind && s.outputMessage?.agent?.sessionId === agent?.sessionId && (partId == null || s.outputPartId === partId)) return s.outputMessage;
+  const message = s.outputMessage = { id: s.rb.total, kind, t: now(), ...(agent ? { agent } : {}) };
+  s.outputPartId = partId;
+  const messages = s.outputMessages ||= [];
+  messages.push(message);
+  while (messages.length > 4000 || (messages.length > 1 && messages[1].id < s.rb.total - 8000)) messages.shift();
+  return message;
+}
+function appendDelta(c, delta, partId, origin, separator = false) {
   const s = sessions.get(c.sessionId); if (!s) return;
-  delete s.awaitingTurnStart;
+  if (!delta) return;
+  const agent = publicAgent(origin), changedAgent = s.outputMessage?.agent?.sessionId !== agent?.sessionId;
+  if ((partId != null && s.flagPartId !== partId) || changedAgent) {
+    // Public text parts are separate messages even when the preceding part has no trailing newline.
+    if (s.flagPartId != null && s.turnPurpose !== 'writeup') for (const hit of s.flagwin.feed('\n')) recordCandidate(c, hit);
+    if ((s.lastOutputChar || s.rb.total) && s.lastOutputChar !== '\n') appendDelta(c, '\n', s.flagPartId, s.outputMessage?.agent, true);
+    s.flagwin.reset(); s.flagPartId = partId;
+  }
+  const message = outputMessage(s, 'assistant', partId, agent);
+  // Only actual parent output can acknowledge the next parent prompt.
+  if (!agent && !separator) { delete s.awaitingTurnStart; s.eventCount = (s.eventCount || 0) + 1; }
   s.seenEventAt = now();
-  s.eventCount = (s.eventCount || 0) + 1;
   startSolve(c, s);
   s.rb.push(delta);
+  s.lastOutputChar = delta.slice(-1);
   bufferLog(c, s, delta);
-  sseSend({ type: 'delta', challengeId: c.id, sessionId: c.sessionId, streamId: s.streamId, offset: s.rb.total - delta.length, data: delta });
+  sseSend({ type: 'delta', challengeId: c.id, sessionId: c.sessionId, streamId: s.streamId, offset: s.rb.total - delta.length, data: delta, message });
   if (s.turnPurpose !== 'writeup') for (const hit of s.flagwin.feed(delta)) recordCandidate(c, hit);
 }
 
 // 回合边界/续喂等 UI 横幅:进内存环 + SSE,同时走日志缓冲持久化(重启后 diskLogTail 恢复时仍在)
-function pushLine(c, line) {
+function pushLine(c, line, kind = 'system', agent) {
   const s = sessions.get(c.sessionId); if (!s) return;
+  const message = outputMessage(s, kind, s.rb.total, publicAgent(agent));
   s.rb.push(line);
+  s.lastOutputChar = line.slice(-1);
   bufferLog(c, s, line);
-  sseSend({ type: 'delta', challengeId: c.id, sessionId: c.sessionId, streamId: s.streamId, offset: s.rb.total - line.length, data: line });
+  sseSend({ type: 'delta', challengeId: c.id, sessionId: c.sessionId, streamId: s.streamId, offset: s.rb.total - line.length, data: line, message });
 }
 
 // Failed batches stay buffered for the next flush; bufferLog bounds memory during prolonged disk failures.
@@ -1468,7 +1626,7 @@ function setStatus(c, status, event, note) {
   if (event) addTimeline(c, event, note);
   if (status !== 'solved' && status !== 'running' && (ALERT_EVENTS.has(event) || (event === 'turn-completed' && status === 'idle')))
     c.alert = { event, note: note || '', t: lastAlertAt = Math.max(now(), lastAlertAt + 1, (c.alert?.t || 0) + 1) };
-  else if (['running', 'queued', 'solved'].includes(status) || event === 'stopped') c.alert = null;
+  else if (['running', 'queued', 'solved', 'review'].includes(status) || event === 'stopped') c.alert = null;
   indexer.updateTask(c);
   sseSend({ type: 'status', challengeId: c.id, sessionId: c.sessionId, data: status, active: c.status === 'running' || !!sessions.get(c.sessionId)?.turnOpen, alert: c.alert || null });
   markReleasable(c);
@@ -1559,11 +1717,14 @@ zc.notifyHandler = j => {
   if (j.method === 'session/event') {
     const c = challengeBySession(p.sessionId); if (!c) return;
     if (p.type === 'settings') { if (s) delete s.nativeSettings; return; } // Changed elsewhere: the next send re-reads.
-    touchSession(p.sessionId); // 任何事件都算活跃:长工具执行期没有文本增量也不被误判停滞
+    if (!publicAgent(p.agent)) touchSession(p.sessionId);
     if (p.type === 'model.streaming') {
       const pl = p.payload || {};
-      if (pl.kind === 'text_delta' && typeof pl.delta === 'string') appendDelta(c, pl.delta);
+      if (pl.kind === 'text_delta' && typeof pl.delta === 'string') appendDelta(c, pl.delta, pl.partId, p.agent);
       else if (typeof pl.delta === 'string') { const s = sessions.get(c.sessionId); if (s) delete s.awaitingTurnStart; }
+    } else if (p.type === 'agent.status' && publicAgent(p.agent)) {
+      const status = { started: '开始执行', completed: '本轮完成', failed: '本轮失败', unavailable: '实时订阅不可用，可在结束后查看历史摘要' }[p.payload?.status];
+      if (status) pushLine(c, '\n' + status + '\n', 'subagent', p.agent);
     } else if (p.type === 'turn.started') turnStarted(c);
     else if (p.type === 'turn.completed') turnCompleted(c, p.payload);
     else if (p.type === 'turn.failed') turnFailed(c, p.payload);
@@ -1604,6 +1765,29 @@ const dispatches = new Set();
 const starting = new Set();
 const stopping = new Set();
 const uploads = new Map();
+const resumableGroups = new Map(), resumableActive = new Set(), uploadCleanups = new Set();
+const uploadStore = new UploadStore(path.join(DATA_DIR, 'uploads'), id => resumableActive.has(id));
+const hasPendingUploads = c => uploads.has(c.id) || uploadCleanups.has(c.id) || uploadStore.pending(c.id).length > 0;
+const uploadProgress = new Map();
+function updateUpload(c, stage, loaded = 0, total = 0, name) {
+  const progress = uploadProgress.get(c.id); if (!progress) return;
+  if (progress.items) {
+    const item = progress.items.get(name); if (!item) return;
+    const changed = item.stage !== stage;
+    Object.assign(item, { stage, loaded, total });
+    progress.data = { items: [...progress.items.values()] };
+    if (changed || now() - progress.sentAt >= 250) {
+      progress.sentAt = now(); sseSend({ type: 'upload', challengeId: c.id, data: progress.data });
+    }
+    return;
+  }
+  const changed = progress.data.stage !== stage;
+  Object.assign(progress.data, { stage, loaded, total });
+  if (changed || now() - progress.sentAt >= 250) {
+    progress.sentAt = now();
+    sseSend({ type: 'upload', challengeId: c.id, data: progress.data });
+  }
+}
 const artifactPulls = new Map();
 const turnActive = c => starting.has(c.id) || stopping.has(c.id) || c.status === 'running' || !!sessions.get(c.sessionId)?.turnOpen;
 
@@ -1616,6 +1800,11 @@ const executorConfigs = () => [...new Map([
   ...[...remoteExecutors].map(([id, ex]) => [id, ex.cfg]),
 ]).values()].map(e => ({ ...e, engines: activeRemoteEngines(e) })).filter(e => e.engines.length);
 const executorConfig = id => remoteExecutors.get(id)?.cfg || (store.config.executors || []).find(e => e.id === id);
+function executorRestartRequired(id) {
+  const saved = (store.config.executors || []).find(e => e.id === id), live = remoteExecutors.get(id)?.cfg;
+  const key = e => e && JSON.stringify([e.host, e.user, e.port ?? 22, e.keyPath || '', e.remoteRoot, e.maxSlots || 1, activeRemoteEngines(e)]);
+  return !saved || !live || key(saved) !== key(live);
+}
 function challengeLocation(c) {
   const remote = executorConfig(executorIdOf(c));
   return { executionPaused: executionPauseReason(c), projectPath: remote
@@ -1634,7 +1823,7 @@ function validateExecutorSelection(c, body) {
     : body.engine == null || body.engine === '' ? null : String(body.engine);
   if (engine && !executorConfig(executor)?.engines.includes(engine)) throw httpError(400, `引擎 ${engine} 不在执行器 ${executor} 的引擎列表内`);
   const changed = changedExecutor || engine !== (c.engine || null);
-  if (changed && (turnActive(c) || dispatches.has(c.id) || artifactPulls.has(c.id) || c.status === 'queued'))
+  if (changed && (turnActive(c) || dispatches.has(c.id) || hasPendingUploads(c) || artifactPulls.has(c.id) || c.status === 'queued'))
     throw httpError(409, '回合、派发、产物回收或排队进行中，请结束后切换执行器或引擎');
   const paused = executionPauseReason({ executor, engine, remoteSession: changed ? null : c.remoteSession });
   if (changed && paused) throw httpError(503, paused);
@@ -1669,8 +1858,24 @@ function resolveExecutor(c) {
   return ex;
 }
 function nativeWorkspace(c) {
+  if (c.remoteSession?.native && c.remoteSession.workspace) return { ...c.remoteSession.workspace, nativeSessionId: c.remoteSession.id };
   const remote = executorConfig(executorIdOf(c));
   if (!remote) return { workspacePath: c.workspace || store.config.workspace, workspaceKey: c.workspace || store.config.workspace };
+  assertRemoteSessionRoute(c, remote);
+  if (zc.desktop) {
+    // Remote projects live on the remote server; the local database only supplies optional host identities.
+    let db, remoteHostIds = [];
+    try {
+      db = new DatabaseSync(INDEX_DB, { readOnly: true });
+      remoteHostIds = db.prepare("SELECT host_id,target_json FROM hosts WHERE kind='ssh'").all().filter(row => {
+        let target; try { target = JSON.parse(row.target_json); } catch { return false; }
+        return target?.host?.toLowerCase() === remote.host.toLowerCase() && target.username === remote.user
+          && Number(target.port || 22) === Number(remote.port || 22);
+      }).map(row => row.host_id);
+    } catch {} finally { db?.close(); }
+    return { workspacePath: remote.remoteRoot, remote: true, remoteHostIds,
+      remoteTarget: { host: remote.host, username: remote.user, port: remote.port || 22 }, nativeSessionId: c.remoteSession?.id || undefined };
+  }
   let db;
   try {
     db = new DatabaseSync(INDEX_DB, { readOnly: true });
@@ -1687,6 +1892,13 @@ function nativeWorkspace(c) {
       remote: true, nativeSessionId: c.remoteSession?.id || undefined };
   } catch (error) { throw httpError(409, '无法确定原生远程项目；请在 zcode 打开对应项目，并配置相同绝对路径。' + error.message); }
   finally { db?.close(); }
+}
+function assertRemoteSessionRoute(c, remote) {
+  if (!c.remoteSession?.native) return;
+  const target = c.remoteSession.workspace?.remoteTarget;
+  if (c.remoteSession.root && c.remoteSession.root.replace(/\/+$/, '') !== remote.remoteRoot.replace(/\/+$/, '')
+    || target && (target.host.toLowerCase() !== remote.host.toLowerCase() || target.username !== remote.user || Number(target.port || 22) !== Number(remote.port || 22)))
+    throw httpError(409, '远程连接已变更，当前会话属于原项目；请恢复原连接配置后续喂，或重新派发。');
 }
 const slotsOf = c => {
   const id = executorIdOf(c);
@@ -1736,10 +1948,10 @@ function enqueue(c) {
   mirrorMeta(c);
   saveChallenges();
 }
-let pumping = false, desktopBusyUntil = 0;
+let pumping = false, desktopBusyUntil = 0, nativeRecoveries = 0;
 const slotWaiters = new Set(); // challenge ids whose approved continuation found the pool full
 function pump() {
-  if (pumping) return;
+  if (pumping || nativeRecoveries || zc.connecting) return;
   pumping = true;
   try {
   // Operator-approved continuations that found the pool full take freed slots before new dispatches.
@@ -1768,7 +1980,10 @@ function pump() {
     if ((active.get(exId) || 0) >= slotsOf(c)) continue;
     startSession(c).catch(e => {
       // BUSY keeps the card queued and retries shortly; reporting each refusal would only flood the page.
-      if (e?.code !== 'BUSY') sseSend({ type: 'error', challengeId: c.id, data: '派发失败: ' + (e.message || e.code || e) });
+      if (e?.code !== 'BUSY' && c.status !== 'queued') {
+        logFailure(`后台派发失败 ${c.id}`, e);
+        sseSend({ type: 'error', challengeId: c.id, data: '派发失败: ' + (e.message || e.code || e) });
+      }
     });
     // Initialization reserves synchronously; a synchronous failure has already released its slot.
     if (turnActive(c)) active.set(exId, (active.get(exId) || 0) + 1);
@@ -1840,17 +2055,48 @@ function renderPrompt(c, rctx) {
     const v = Object.hasOwn(map, key) ? map[key] : undefined;
     return v == null ? '' : String(v);
   });
-  let out = render(store.templates.global);
+  let global = store.templates.global;
+  if (rctx) global = String(global)
+    .replace('先读取 {{根规则}} 和 {{项目根目录}}/brain/prompt-modules/root/00-decision-quick.md。', '先读取已同步并校验的 {{根规则}}；该文件包含完整远程规则。')
+    .replace('按真实证据选择分类模块；不要全量加载知识库。', '按真实证据选择本题方法；不读取本机分类模块。')
+    .replace('优先 native Windows 工具；WSL 仅在操作员明确要求时使用。', '使用远端已安装的 Linux 工具；不套用本机 Windows 路径和命令。');
+  let out = render(global);
+  if (rctx) out = `远程 Linux 项目根目录：${rctx.root}\n本题规则绝对路径：${rctx.ruleFile}\n本题工件绝对路径：${rctx.dir}/artifacts/\n项目根目录与本题目录不同，所有文件操作明确指定本题绝对路径。\n\n` + out;
   if (!out.includes(SEARCH_POLICY)) out = SEARCH_POLICY + '\n\n' + out;
-  if (v && v.body && String(v.body).trim()) out += '\n\n---\n\n' + render(v.body);
+  if (v && v.body && String(v.body).trim()) out += '\n\n---\n\n' + render(rctx ? v.body.replace('切对应分类模块', '按对应题型方法分析') : v.body);
   return out;
 }
 
 const modelKey = model => JSON.stringify([model.providerId, model.modelId, model.reasoningLevel || 'high']);
+const modelSelection = model => ({ providerId: model.providerId, modelId: model.modelId, options: { reasoningLevel: model.reasoningLevel || 'high' } });
+const currentReadiness = ex => zc.down
+  ? { ok: false, msg: zc.error || 'zcode 桌面未连接，请恢复连接后重新检查。', code: 'PROC_DOWN', checkedAt: ex?.readiness?.checkedAt,
+    ...(ex?.startupUntil > now() ? { pending: true } : {}) }
+  : ex?.readiness;
+async function checkNativeReadiness(c = { executor: 'local' }, workspace) {
+  const ex = executorIdOf(c) === 'local' ? zc : remoteExecutors.get(executorIdOf(c));
+  const checkedConfig = store.config, checkedDesktop = zc.desktop;
+  let result;
+  try {
+    if (executorIdOf(c) !== 'local' && executorRestartRequired(executorIdOf(c))) throw new Error('远程连接配置已保存但尚未生效，请重启控制台后重新检查。');
+    if (!zc.desktop || zc.down) throw Object.assign(new Error(zc.error || '尚未连接 zcode 桌面；请通过启动控制台.cmd 启动，已有 zcode 需退出后再打开。'), { code: 'PROC_DOWN' });
+    const response = await zc.req('workspace/check', { workspace: workspace || nativeWorkspace(c), model: modelSelection(c.model || store.config.defaultModel) }, 15000);
+    if (response.error) throw Object.assign(new Error(response.error.message), { code: response.error.code });
+    if (response.result?.ok !== true) throw new Error('桌面未返回有效的检查结果，请更新并重启控制台。');
+    result = { ...response.result, checkedAt: now(), msg: '项目和模型设置已核对；尚未测试模型实际回复。' };
+  } catch (error) { result = { ok: false, checkedAt: now(), msg: error.message || String(error), code: error.code }; }
+  if (store.config !== checkedConfig || zc.desktop !== checkedDesktop) return { ok: false, msg: '配置或桌面连接已改变，请重新检查。',
+    code: result.code || (zc.down ? 'PROC_DOWN' : undefined) };
+  // Card overrides and older workspaces must not change the diagnostic for the saved defaults.
+  if (!result.ok && ex?.startupUntil > now() && ['PROC_DOWN', 'REMOTE_PROJECT_NOT_READY', 'ZCODE_REMOTE_WORKSPACE_DISCONNECTED'].includes(result.code)) result.pending = true;
+  if (ex && !c.id) ex.readiness = result;
+  sseSend({ type: 'refresh' });
+  return result;
+}
 // Returns the settings the runtime accepted; warm native continuations reuse them instead of reading before each send.
 async function configureSession(sessionId, model, mode, current, settings) {
   const plain = { providerId: model.providerId, modelId: model.modelId };
-  let selection = { ...plain, options: { reasoningLevel: model.reasoningLevel || 'high' } };
+  let selection = modelSelection(model);
   const actual = settings?.model?.current;
   const sameModel = actual?.providerId === model.providerId && actual?.modelId === model.modelId
     && actual?.options?.reasoningLevel === selection.options.reasoningLevel;
@@ -1859,7 +2105,7 @@ async function configureSession(sessionId, model, mode, current, settings) {
     (async () => {
       if (sameModel) return;
       let r = await zc.req('session/setModel', { sessionId, model: selection });
-      if (r.error && current()) { selection = plain; r = await zc.req('session/setModel', { sessionId, model: selection }); }
+      if (r.error && !zc.desktop && current()) { selection = plain; r = await zc.req('session/setModel', { sessionId, model: selection }); }
       if (r.error) throw Object.assign(new Error(r.error.message || String(r.error.code)), { code: r.error.code, rpcMethod: 'session/setModel' });
     })(),
     settings?.mode?.current === (mode || 'yolo') ? Promise.resolve() : zc.req('session/setMode', { sessionId, mode: mode || 'yolo' }).then(r => {
@@ -1874,8 +2120,9 @@ async function configureSession(sessionId, model, mode, current, settings) {
 
 async function startSession(c) {
   const ex = resolveExecutor(c);
+  if (ex !== zc && !zc.desktop && zc.down && ex.engineOf(c) === 'zcode') throw httpError(503, 'zcode 桌面未连接，请先恢复桌面连接再派发远程项目。');
   if (ex !== zc && !zc.desktop) return startRemoteSession(c, ex);
-  const native = !!zc.desktop;
+  const desktop = zc.desktop, native = !!desktop;
   const previous = { sessionId: c.sessionId, sessionDir: c.sessionDir, nativeSession: c.nativeSession, status: c.status, flag: c.flag, dispatchedAt: c.dispatchedAt, wpFed: c.wpFed,
     pendingAction: c.pendingAction, verdictRevision: c.verdictRevision, solveMs: c.solveMs, solveStartedAt: c.solveStartedAt, remoteSession: c.remoteSession };
   const unchanged = captureTurnGuard(c);
@@ -1885,13 +2132,20 @@ async function startSession(c) {
   let sid, sendAttempted = false;
   try {
     checkedTaskDir(c, true);
-    if (ex !== zc) { if (artifactPulls.has(c.id)) await artifactPulls.get(c.id); await ex.prepareWorkspace(c); }
-    const workspace = nativeWorkspace(c); delete workspace.nativeSessionId;
+    const workspace = nativeWorkspace({ ...c, remoteSession: null });
     const m = c.model || store.config.defaultModel;
+    if (native) {
+      const readiness = await checkNativeReadiness({ ...c, model: m }, workspace);
+      if (!readiness.ok) throw httpError(409, readiness.msg, { code: readiness.code });
+      if (readiness.workspaceIdentity) workspace.workspaceIdentity = readiness.workspaceIdentity;
+      if (readiness.workspacePath) workspace.workspacePath = readiness.workspacePath;
+    }
+    if (ex !== zc) { if (artifactPulls.has(c.id)) await artifactPulls.get(c.id); await ex.prepareWorkspace(c); }
+    if (native && (zc.desktop !== desktop || zc.down)) throw httpError(409, '桌面连接已改变，本次消息尚未发送，请重新派发。', { code: zc.down ? 'PROC_DOWN' : undefined });
     // Like the desktop's own creation, carry the initial model and mode so the snapshot usually needs no setter round trips.
-    const initial = native ? { model: { providerId: m.providerId, modelId: m.modelId }, thoughtLevel: m.reasoningLevel || 'high', mode: c.mode || 'yolo' } : {};
+    const initial = native ? { model: modelSelection(m), thoughtLevel: m.reasoningLevel || 'high', mode: c.mode || 'yolo' } : {};
     const r = await zc.req('session/create', { workspace, ...initial }, 30000);
-    if (r.error) throw new Error('session/create: ' + (r.error.message || r.error.code));
+    if (r.error) throw Object.assign(new Error('session/create: ' + (r.error.message || r.error.code)), { code: r.error.code });
     sid = r.result && r.result.session && r.result.session.sessionId;
     const traceId = (r.result && r.result.session && r.result.session.traceId) || '';
     if (!sid) throw new Error('session/create 未返回 sessionId');
@@ -1905,7 +2159,8 @@ async function startSession(c) {
     const prompt = ex === zc ? renderPrompt(c) : renderPrompt(c, remotePromptCtx(ex, c)) + REMOTE_PROMPT_APPENDIX;
     resetWorkflow(c);
     c.sessionId = sid; c.sessionDir = c.dir; c.nativeSession = native;
-    if (ex !== zc) c.remoteSession = { id: sid, executor: ex.id, engine: 'zcode', dir: c.dir, root: ex.cfg.remoteRoot, native: true };
+    if (ex !== zc) c.remoteSession = { id: sid, executor: ex.id, engine: 'zcode', dir: c.dir, root: ex.cfg.remoteRoot, native: true,
+      workspace: { ...workspace, ...r.result.workspace } };
     const s = trackSession(sid, c);
     if (native) s.nativeSettings = applied;
     s.turnGeneration = (s.turnGeneration || 0) + 1;
@@ -1927,7 +2182,7 @@ async function startSession(c) {
         addTimeline(c, 'dispatch-send-timeout', '发送确认超时，已收到本轮事件，保留会话');
       }
     }
-    if (se?.error) throw new Error('session/send: ' + (se.error.message || se.error.code));
+    if (se?.error) throw Object.assign(new Error('session/send: ' + (se.error.message || se.error.code)), { code: se.error.code });
 
     const old = previous.sessionId;
     // 旧会话重派后不会再发事件,热路径索引必须即时清,否则每个会话泄漏一条
@@ -1944,11 +2199,11 @@ async function startSession(c) {
     log(`[dispatch] ${c.title} → ${sid} (${modelLabel})`);
     if (sendError) throw sendError;
   } catch (e) {
-    if (native && sendAttempted && sid === c.sessionId && ['TIMEOUT', 'PROC_DOWN', 'PROC_DEAD', 'WRITE', 'CDP_ERROR'].includes(e.code)) {
+    if (native && sendAttempted && sid === c.sessionId && ['TIMEOUT', 'PROC_DOWN', 'PROC_DEAD', 'WRITE', 'CDP_ERROR', 'ZCODE_REMOTE_WORKSPACE_DISCONNECTED'].includes(e.code)) {
       // Native work survives transport loss. Keep its identity until the runtime confirms the outcome.
       const s = sessions.get(sid);
-      if (s) s.connectionLost = zc.down;
-      if (zc.down) pauseSolve(c);
+      if (s) s.connectionLost = zc.down || e.code === 'ZCODE_REMOTE_WORKSPACE_DISCONNECTED';
+      if (s?.connectionLost) pauseSolve(c);
       c.dispatchedAt = now();
       if (previous.sessionId && previous.sessionId !== sid) {
         sidIndex.delete(previous.sessionId); indexer.forgetNativeTitle(previous.sessionId);
@@ -1978,7 +2233,14 @@ async function startSession(c) {
     const busy = e?.code === 'BUSY' && !sendAttempted;
     const retryQueued = previous.status === 'queued' && !sendAttempted && !keepExternal && (busy || zc.down
       && (e?.code === 'PROC_DEAD' || e?.code === 'PROC_DOWN' || e?.code === 'WRITE'));
-    if (busy) { desktopBusyUntil = now() + 1000; setTimeout(pump, 1000); }
+    if (busy) {
+      const until = desktopBusyUntil = now() + 1000;
+      setTimeout(() => {
+        // The elapsed timer releases its own pause even if the wall clock lags behind it.
+        if (desktopBusyUntil === until) desktopBusyUntil = 0;
+        pump();
+      }, 1000);
+    }
     if (!keepExternal) Object.assign(c, previous);
     if (c.status === 'queued' && !retryQueued) c.status = queuedReturnStatus(c);
     if (zc.down && (c.status === 'running' || c.status === 'idle')) c.status = 'interrupted';
@@ -2009,7 +2271,7 @@ function parseCliStreamLine(run, c, line) {
     if (j.type === 'system' && j.subtype === 'init' && typeof j.session_id === 'string') run.remoteSid = j.session_id;
     if (j.type === 'assistant' && j.message && Array.isArray(j.message.content)) {
       for (const part of j.message.content) {
-        if (part && part.type === 'text' && typeof part.text === 'string' && part.text) appendDelta(c, part.text + '\n');
+        if (part && part.type === 'text' && typeof part.text === 'string' && part.text) appendDelta(c, part.text + '\n', j.message.id || rid(6));
       }
     }
     // result 事件的 result 字段是末条 assistant 的重复,不追加;session_id 兜底捕获
@@ -2018,7 +2280,7 @@ function parseCliStreamLine(run, c, line) {
     if (j.type === 'thread.started' && typeof j.thread_id === 'string') run.remoteSid = j.thread_id;
     // 事件形状以 M3 探针实测为准,先按公开形状兜底:item.completed(agent_message)
     if (j.type === 'item.completed' && j.item && j.item.type === 'agent_message' && typeof j.item.text === 'string' && j.item.text)
-      appendDelta(c, j.item.text + '\n');
+      appendDelta(c, j.item.text + '\n', j.item.id || rid(6));
     if (typeof j.session_id === 'string') run.remoteSid = j.session_id;
   } else if (run.engine === 'zcode') {
     if (j.type === 'session' && typeof j.session_id === 'string' && /^sess_[A-Za-z0-9_-]+$/.test(j.session_id)) run.remoteSid = j.session_id;
@@ -2087,7 +2349,7 @@ function pullRemoteArtifacts(c, ex) {
   if (!ex || artifactPulls.has(c.id)) return artifactPulls.get(c.id);
   const sid = c.sessionId;
   const current = () => challengeById(c.id) === c && c.sessionId === sid;
-  const pulling = Promise.resolve().then(() => ex.pullArtifacts(c))
+  const pulling = Promise.resolve(uploads.get(c.id)).then(() => { assertRemoteSessionRoute(c, ex.cfg); return ex.pullArtifacts(c); })
     .then(() => { if (current()) { addTimeline(c, 'artifacts-pulled', ex.id); saveChallenges(); } })
     .catch(e => { if (current()) { addTimeline(c, 'artifacts-pull-failed', String(e.message || e.code || e).slice(0, 160)); saveChallenges(); } })
     .finally(() => { if (artifactPulls.get(c.id) === pulling) artifactPulls.delete(c.id); });
@@ -2098,9 +2360,9 @@ function pullRemoteArtifacts(c, ex) {
 const REMOTE_PROMPT_APPENDIX = `
 
 ---
-远程执行环境说明:本回合跑在 Linux 执行器上,当前工作目录就是题目录。
-上面提到的 brain/prompt-modules 等本机路径在远程不存在,不要尝试读取;
-工作区内的 AGENTS.md 已包含全部规则(隔离边界、FLAG:/CANDIDATE: 协议、静态题方法论),按它执行。
+远程执行环境说明:本回合跑在 Linux 执行器上；原生项目根目录不是题目录。
+使用开头给出的本题规则和工件绝对路径；本题 AGENTS.md 已在发送提示词前同步校验，包含完整规则。
+本机 brain 模块不属于远端依赖，不尝试探测这些本机路径。
 缺工具时优先换已有工具或 pip install --user,不为环境问题阻塞主线。`;
 
 async function startRemoteSession(c, ex) {
@@ -2189,7 +2451,7 @@ async function feedRemote(c, ex, text, options = {}) {
     watchRemoteRun(c, ex, { ...spawned, remoteSid: s.remoteSid });
     turnStarted(c);
     addTimeline(c, 'manual-message', text.slice(0, 120));
-    pushLine(c, `\n▶ 续喂(远程 ${ex.id}): ${text}\n`);
+    pushLine(c, `\n▶ 续喂(远程 ${ex.id}): ${text}\n`, 'user');
     mirrorMeta(c); sseSend({ type: 'refresh' }); saveChallenges();
   } catch (e) {
     if (!sameTurn()) throw e;
@@ -2204,9 +2466,11 @@ async function feedRemote(c, ex, text, options = {}) {
 }
 
 async function dispatchChallenge(c, force) {
+  if (c.archived) throw httpError(409, '题目已归档，请恢复后再派发');
+  if (nativeRecoveries || zc.connecting) throw httpError(503, '正在恢复桌面会话，请稍后派发。');
   if (turnActive(c) || dispatches.has(c.id)) throw { status: 409, message: '正在派发或回合进行中，先停止再重新派发' };
   if (c.status === 'queued') throw { status: 409, message: '已在队列中' };
-  if (uploads.has(c.id)) throw httpError(409, '附件仍在上传，请上传完成后派发');
+  if (hasPendingUploads(c)) throw httpError(409, '附件仍在上传，请上传完成后派发');
   resolveExecutor(c); // 提前失败:执行器不可用时排队只会反复失败,不入队
   const sid = c.sessionId, unchanged = captureTurnGuard(c);
   dispatches.add(c.id);
@@ -2241,14 +2505,16 @@ function markSessionDead(c) {
 }
 
 async function feedChallenge(c, text, options = {}) {
+  if (c.archived) throw httpError(409, '题目已归档，请恢复后再续喂');
   if (turnActive(c) || dispatches.has(c.id)) throw httpError(409, '回合进行中，等本轮结束后再续喂');
-  if (uploads.has(c.id)) throw httpError(409, '附件仍在上传，请上传完成后续喂');
+  if (hasPendingUploads(c)) throw httpError(409, '附件仍在上传，请上传完成后续喂');
   if (!c.sessionId) throw { status: 409, message: '尚未派发过' };
   if (c.remoteSession?.native && (!zc.desktop || zc.down)) throw httpError(503, '原生桌面连接不可用，请恢复连接后继续');
   if (c.status === 'interrupted' && !zc.desktop && !(executorIdOf(c) !== 'local' && c.remoteSession?.id))
     throw { status: 409, message: '原会话已中断，请重新派发' };
   if (c.status === 'draft' || c.status === 'queued') throw { status: 409, message: '卡片未在会话中' };
   const ex = resolveExecutor(c);
+  if (ex !== zc) assertRemoteSessionRoute(c, ex.cfg);
   if (poolFull(c)) throw httpError(429, '执行器并发已满，本次消息尚未发送；请等回合结束后重试');
   if (ex !== zc && !zc.desktop) return feedRemote(c, ex, text, options);
   const native = !!zc.desktop;
@@ -2327,7 +2593,7 @@ async function feedChallenge(c, text, options = {}) {
     if (!sameTurn()) return;
     addTimeline(c, 'manual-message', text.slice(0, 120));
     const echo = `\n▶ 续喂: ${text}\n`;
-    pushLine(c, echo);
+    pushLine(c, echo, 'user');
     indexer.updateTask(c);
     mirrorMeta(c);
     sseSend({ type: 'refresh' });
@@ -2335,7 +2601,8 @@ async function feedChallenge(c, text, options = {}) {
   } catch (e) {
     const code = e.code, msg = e.message || '';
     const turnObserved = sendAttempted && (s.eventCount || 0) > eventCount;
-    const deliveryUncertain = sendAttempted && !e.rpcMethod && ['TIMEOUT', 'PROC_DOWN', 'PROC_DEAD', 'WRITE', 'CDP_ERROR'].includes(code);
+    const deliveryUncertain = sendAttempted && (code === 'ZCODE_REMOTE_WORKSPACE_DISCONNECTED'
+      || !e.rpcMethod && ['TIMEOUT', 'PROC_DOWN', 'PROC_DEAD', 'WRITE', 'CDP_ERROR'].includes(code));
     const externalTurn = code === -32010 || /already running/i.test(msg);
     // Configuration can discover expired sessions before session/send does.
     if (isDeadSessionError(e, e.rpcMethod)) {
@@ -2348,8 +2615,8 @@ async function feedChallenge(c, text, options = {}) {
     e.deliveryUncertain = deliveryUncertain;
     if (!sameTurn()) throw e;
     if (native && deliveryUncertain) {
-      s.connectionLost = zc.down;
-      if (zc.down) pauseSolve(c);
+      s.connectionLost = zc.down || code === 'ZCODE_REMOTE_WORKSPACE_DISCONNECTED';
+      if (s.connectionLost) pauseSolve(c);
       addTimeline(c, 'message-uncertain', '发送确认丢失，等待原生会话核对，不会自动重发');
       saveChallenges(); sseSend({ type: 'refresh' });
       e.message = '发送确认丢失，已保留原生回合；请先核对或停止，避免重复发送';
@@ -2448,9 +2715,11 @@ async function reconcile() {
   // 重启时运行中的回合标 interrupted(已验旗保留 solved);远程引擎支持 resume,续喂即可带着上下文恢复
   reconcileRemote();
   if (zc.desktop) {
+    nativeRecoveries++;
+    try {
     for (const c of store.challenges) if (c.status === 'queued' && !queue.includes(c.id)) queue.push(c.id);
     const jobs = store.challenges.filter(c => c.sessionId && (executorIdOf(c) === 'local' || c.remoteSession?.native)
-      && c.status !== 'draft' && c.status !== 'queued' && !starting.has(c.id));
+      && c.status !== 'draft' && !starting.has(c.id));
     let next = 0;
     await Promise.all(Array.from({ length: Math.min(4, jobs.length) }, async () => {
       while (next < jobs.length) {
@@ -2493,9 +2762,10 @@ async function reconcile() {
           delete s.connectionLost; delete s.awaitingTurnStart;
           const unfinishedWriteup = sameAction() && action.kind === 'writeup' && action.status === 'sent' && !action.completedAt;
           const wasOpen = s.turnOpen || unfinishedWriteup;
+          if (c.status === 'queued' && active) turnStarted(c);
           s.turnOpen = active; s.seenEventAt = now(); c._reconciledAt = now();
           if (!active) { s.turnPurpose = null; if (unfinishedWriteup) action.completedAt = now(); }
-          setStatus(c, c.flag ? 'solved' : active && idleStatus(c) !== 'review' ? 'running' : idleStatus(c));
+          if (c.status !== 'queued') setStatus(c, c.flag ? 'solved' : active && idleStatus(c) !== 'review' ? 'running' : idleStatus(c));
           if (wasOpen && !active && c.remoteSession?.native) pullRemoteArtifacts(c, remoteExecutors.get(executorIdOf(c)));
           if (active) startSolve(c, s);
           autoWriteup(c);
@@ -2503,11 +2773,14 @@ async function reconcile() {
           if (!same() || s.turnGeneration !== generation || s.eventCount !== eventCount) continue;
           pauseSolve(c); s.connectionLost = true;
           addTimeline(c, 'native-recovery-failed', error.message || String(error));
+          if (c.status === 'queued') setStatus(c, queuedReturnStatus(c), 'dispatch-failed', '无法确认原会话状态，已暂停重新派发；请先在 zcode 核对原会话。' + (error.message || ''));
           saveChallenges();
         }
       }
     }));
-    store._reconciledAt = now(); pump(); return;
+    store._reconciledAt = now();
+    } finally { nativeRecoveries--; pump(); }
+    return;
   }
   const jobs = store.challenges.filter(c => (c.status === 'running' || c.status === 'idle') && c.sessionId && executorIdOf(c) === 'local');
   // 对账开始即计时:死会话最坏 3×15s 重试,任务多时单卡对账开始可能晚于 correctStaleRunning
@@ -2537,7 +2810,6 @@ async function reconcile() {
       if (!stillCurrent()) continue;
       if (alive) {
         c._reconciledAt = now();
-        log('[reconcile] 恢复跟踪:', c.title, c.sessionId);
       } else {
         s.turnOpen = false;
         setStatus(c, c.flag ? 'solved' : 'interrupted', 'reconcile-dead', '会话已不存在');
@@ -2732,6 +3004,7 @@ function newChallenge(boardId, title) {
   const dirBase = sanitizeTitle(title);
   return {
     id: uniqueId('c_', store.challenges), boardId, title: String(title).trim(), dir: dirBase,
+    contest: '', archived: false,
     workspace: store.config.workspace, tasksRoot: path.join(store.config.workspace, 'tasks'),
     desc: '', url: '', attachments: [], mode: store.config.defaultMode || 'yolo',
     model: null, extra: {}, variantId: null, status: 'draft', executor: 'local',
@@ -2739,6 +3012,11 @@ function newChallenge(boardId, title) {
     solveMs: 0, solveStartedAt: null, createdAt: now(), dispatchedAt: 0, engine: null,
     timeline: [{ t: now(), event: 'created', note: '' }],
   };
+}
+function validateContest(value) {
+  if (typeof value !== 'string' || value.length > 120 || /[\x00-\x1f\x7f]/.test(value))
+    throw httpError(400, '比赛名称需为不超过 120 字的单行文本');
+  return value.trim();
 }
 // onlySubmitted:编辑时只校验本次提交的字段。板块新增多个必填字段后,旧卡片逐个补填不能互相卡住
 function validateExtra(board, extra, onlySubmitted = false) {
@@ -2766,6 +3044,10 @@ route('GET', /^\/$/, async (req, res) => {
   res.end(pageCache.html);
 });
 route('GET', /^\/favicon\.ico$/, async (req, res) => { res.writeHead(204); res.end(); });
+route('GET', /^\/upload-hash\.js$/, (req, res) => {
+  res.writeHead(200, { 'Content-Type': 'text/javascript; charset=utf-8', 'Cache-Control': 'no-cache' });
+  res.end(fs.readFileSync(path.join(ROOT, 'upload-hash.js')));
+});
 
 route('GET', /^\/api\/stream$/, async (req, res, m, urlObj) => {
   res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store', Connection: 'keep-alive', 'X-Accel-Buffering': 'no' });
@@ -2805,9 +3087,13 @@ async function stateResponse(req, res, m, urlObj) {
   }
   const queuePositions = new Map(queue.map((id, i) => [id, i + 1]));
   const cards = [...store.challenges];
+  // logs=0:只要状态不要日志尾(MCP 轮询),省掉每卡 8KB 的读取与传输
+  const wantLogs = urlObj.searchParams.get('logs') !== '0';
   const snapshot = c => {
     // timeline 只发 UI 实际消费的尾 8 条(console.html 的变更签名也按尾 8 条算),整场大题能省上千条 JSON 序列化
     const o = { ...c, ...challengeLocation(c),
+      uploadProgress: uploadProgress.get(c.id)?.data || null,
+      pendingUploads: uploadStore.pending(c.id),
       _reconciledAt: undefined, turnActive: turnActive(c), timeline: (c.timeline || []).slice(-8) };
     const s = c.sessionId && sessions.get(c.sessionId);
     if (s?.logError) {
@@ -2816,11 +3102,13 @@ async function stateResponse(req, res, m, urlObj) {
     }
     const known = have.get(c.id);
     try {
-      const disk = s ? null : diskLogTailCached(c);
-      o.streamId = s ? s.streamId : disk.streamId;
-      o.logOffset = s ? s.rb.total : disk.logOffset ?? disk.tail.length;
-      const synced = !s?.logError && known?.streamId === o.streamId && known.offset >= o.logOffset;
+      const disk = s || !wantLogs ? null : diskLogTailCached(c);
+      o.streamId = s ? s.streamId : disk?.streamId ?? 'logs-skipped';
+      o.logOffset = s ? s.rb.total : disk ? disk.logOffset ?? disk.tail.length : 0;
+      const synced = !wantLogs || (!s?.logError && known?.streamId === o.streamId && known.offset >= o.logOffset);
       o.logTail = synced ? '' : s ? s.rb.tail(8000) : disk.tail;
+      o.logMessages = synced ? [] : (s?.outputMessages || []).filter((message, index, messages) =>
+        index === messages.length - 1 || messages[index + 1].id > o.logOffset - o.logTail.length);
     } catch (e) { o.logTail = ''; o.logError = '日志读取失败: ' + e.message; }
     o.stall = (s?.turnOpen && s.stall) || null; // 显式 null:错过 SSE 清除事件的浏览器也能在刷新时清掉
     if (s?.logError) o.logError = s.logError;
@@ -2836,15 +3124,17 @@ async function stateResponse(req, res, m, urlObj) {
   }
   const cfg = store.config;
   const metadata = JSON.stringify({
-    boards: store.boards, variants,
+    boards: store.boards, variants, contests: store.contests,
     config: { port: cfg.port, zcodeCli: cfg.zcodeCli, workspace: cfg.workspace, defaultModel: cfg.defaultModel,
       defaultMode: cfg.defaultMode, maxConcurrent: cfg.maxConcurrent, flagRegex: cfg.flagRegex, flagFormats: cfg.flagFormats, ringBufferKB: cfg.ringBufferKB,
-      autoWriteup: cfg.autoWriteup, executors: executorConfigs(), savedExecutors: cfg.executors || [],
+      autoWriteup: cfg.autoWriteup, maxUploadMB: cfg.maxUploadMB, resumableUploads: true, shortcuts: cfg.shortcuts, executors: executorConfigs(), savedExecutors: cfg.executors || [],
+      mcp: { node: process.execPath, server: MCP_SERVER },
       tokenMasked: cfg.token.slice(0, 4) + '…' + cfg.token.slice(-4) },
     executors: [
-      { id: 'local', name: '本机 zcode', ok: !zc.down, slots: cfg.maxConcurrent },
-      ...executorConfigs().map(e => { const ex = remoteExecutors.get(e.id); return { id: e.id, name: `${e.user}@${e.host}:${e.port ?? 22}`, engines: e.engines,
-        ok: !!ex && !ex.down, engineStatus: ex?.engineStatus || {}, error: ex?.error || '', slots: Math.max(1, Number(e.maxSlots) || 1) }; }),
+      { id: 'local', name: '本机 zcode', ok: !zc.down && zc.readiness?.ok === true, readiness: currentReadiness(zc), slots: cfg.maxConcurrent },
+      ...executorConfigs().map(e => { const ex = remoteExecutors.get(e.id), restartRequired = executorRestartRequired(e.id); return { id: e.id, name: `${e.user}@${e.host}:${e.port ?? 22}`, engines: e.engines,
+        ok: !!ex && !ex.down && !restartRequired && (!e.engines.includes('zcode') || (!zc.down && ex.readiness?.ok === true)), restartRequired,
+        sshOk: ex?.sshOk, readiness: currentReadiness(ex), engineStatus: ex?.engineStatus || {}, error: ex?.error || '', slots: Math.max(1, Number(e.maxSlots) || 1) }; }),
     ],
     serverOk: !zc.down, linkToken: linkToken(),
     serverError: zc.error || null,
@@ -2883,13 +3173,23 @@ async function stateResponse(req, res, m, urlObj) {
 }
 route('GET', /^\/api\/state$/, stateResponse);
 route('POST', /^\/api\/state$/, stateResponse);
+route('POST', /^\/api\/diagnostics$/, async (req, res) => {
+  const local = await checkNativeReadiness();
+  await Promise.all([...remoteExecutors.values()].map(ex => ex.probeAlive()));
+  json(res, 200, { ok: !zc.down && local.ok && executorConfigs().every(e => {
+    const ex = remoteExecutors.get(e.id);
+    return ex && !ex.down && !executorRestartRequired(e.id) && (!e.engines.includes('zcode') || ex.readiness?.ok === true);
+  }), local });
+});
 
 route('POST', /^\/api\/executors\/([A-Za-z0-9_-]{1,32})\/probe$/, async (req, res, m) => {
   const cfg = executorConfig(m[1]);
   if (cfg && !activeRemoteEngines(cfg).length) throw httpError(503, '自建 SSH Claude/Codex 已暂停，不执行探活');
   const ex = remoteExecutors.get(m[1]); if (!ex) throw httpError(404, '执行器未启用，请保存配置并重启后检测');
   await ex.probeAlive();
-  json(res, 200, { ok: !ex.down, engineStatus: ex.engineStatus, error: ex.error });
+  const restartRequired = executorRestartRequired(ex.id);
+  json(res, 200, { ok: !ex.down && !restartRequired && (!ex.cfg.engines.includes('zcode') || (!zc.down && ex.readiness?.ok === true)), restartRequired,
+    sshOk: ex.sshOk, readiness: currentReadiness(ex), engineStatus: ex.engineStatus, error: ex.error });
 });
 
 route('POST', /^\/api\/challenges$/, async (req, res) => {
@@ -2900,6 +3200,7 @@ route('POST', /^\/api\/challenges$/, async (req, res) => {
   if (!title) throw httpError(400, '题名必填');
   const dir = sanitizeTitle(title);
   const c = newChallenge(board.id, title);
+  c.contest = body.contest === undefined ? '' : validateContest(body.contest);
   const selection = validateExecutorSelection(c, body);
   const dirPath = challengeDir(c);
   if (store.challenges.some(x => x.dir.toLowerCase() === dir.toLowerCase())) throw httpError(409, '题目录名已被其他题目使用，请换一个题名');
@@ -2923,6 +3224,60 @@ route('POST', /^\/api\/challenges$/, async (req, res) => {
   json(res, 200, { ok: true, challenge: c });
 });
 
+// 单独创建比赛:名称先入目录,之后新建题目即可归入;重复创建是幂等的
+route('POST', /^\/api\/contests$/, async (req, res) => {
+  const name = validateContest((await readJsonBody(req)).name);
+  if (!name) throw httpError(400, '比赛名称必填');
+  if (!store.contests.includes(name)) {
+    store.contests.push(name);
+    if (!store._save('contests.json', store.contests)) {
+      store.contests.pop();
+      throw httpError(507, '比赛保存失败，未创建；请检查磁盘后重试');
+    }
+    sseSend({ type: 'refresh' });
+  }
+  json(res, 200, { ok: true, name });
+});
+
+route('POST', /^\/api\/challenges\/archive$/, async (req, res) => {
+  const body = await readJsonBody(req);
+  if (typeof body.archived !== 'boolean' || (body.id !== undefined) === (body.contest !== undefined))
+    throw httpError(400, '需指定题目 id 或比赛名称，并提供 archived 布尔值');
+  let selected;
+  if (body.id !== undefined) {
+    if (typeof body.id !== 'string') throw httpError(400, '题目 id 非法');
+    const c = challengeById(body.id);
+    selected = c ? [c] : [];
+  } else {
+    const contest = validateContest(body.contest);
+    if (!contest) throw httpError(400, '请选择一个比赛');
+    selected = store.challenges.filter(c => c.contest === contest);
+  }
+  if (!selected.length) throw httpError(404, '题目或比赛不存在');
+  const changed = selected.filter(c => !!c.archived !== body.archived);
+  if (body.archived) for (const c of changed) {
+    if (turnActive(c) || c.status === 'queued' || dispatches.has(c.id) || hasPendingUploads(c) || artifactPulls.has(c.id))
+      throw httpError(409, `「${c.title}」有派发、回合、排队、上传或产物回收进行中，本次归档未执行`);
+  }
+  const previous = changed.map(c => ({ archived: c.archived, timeline: c.timeline.slice() }));
+  for (const c of changed) {
+    c.archived = body.archived;
+    addTimeline(c, body.archived ? 'archived' : 'restored', c.contest || '');
+  }
+  if (changed.length && !store._save('challenges.json', store.challenges)) {
+    changed.forEach((c, i) => Object.assign(c, previous[i]));
+    throw httpError(507, '归档状态保存失败，所有题目已保持原状；请检查磁盘后重试');
+  }
+  for (const c of changed) {
+    mirrorMeta(c);
+    if (body.archived) slotWaiters.delete(c.id);
+    else if (c.pendingAction?.status === 'pending') slotWaiters.add(c.id);
+  }
+  if (changed.length) sseSend({ type: 'refresh' });
+  json(res, 200, { ok: true, changed: changed.length });
+  if (!body.archived) pump();
+});
+
 // 拖动排序:ids 是某板块内的新顺序,只在这些题原本占的位置之间重排,其他题位置不动
 route('POST', /^\/api\/challenges\/reorder$/, async (req, res) => {
   const ids = (await readJsonBody(req)).ids;
@@ -2934,6 +3289,33 @@ route('POST', /^\/api\/challenges\/reorder$/, async (req, res) => {
   saveChallenges();
   sseSend({ type: 'refresh' });
   json(res, 200, { ok: true });
+});
+
+route('GET', /^\/api\/challenges\/(c_[0-9a-f]+)\/messages$/, async (req, res, m) => {
+  const c = challengeById(m[1]); if (!c) throw httpError(404, '题目不存在');
+  if (!c.sessionId) throw httpError(409, '题目尚未建立会话');
+  if (turnActive(c)) throw httpError(409, '回合运行中，保留实时内容');
+  const sid = c.sessionId, stream = sessions.get(sid);
+  const log = stream ? { streamId: stream.streamId, logOffset: stream.rb.total } : diskLogTailCached(c);
+  const response = await zc.req('session/messages', { sessionId: sid, limit: 200 });
+  if (response.error) throw httpError(502, response.error.message || '无法读取消息历史');
+  const currentLog = stream ? { streamId: stream.streamId, logOffset: stream.rb.total } : diskLogTailCached(c);
+  if (turnActive(c) || c.sessionId !== sid || challengeById(c.id) !== c || sessions.get(sid) !== stream
+    || currentLog.streamId !== log.streamId || currentLog.logOffset !== log.logOffset)
+    throw httpError(409, '输出已更新，保留实时内容');
+  if (!Array.isArray(response.result?.messages)) throw httpError(502, '消息历史格式不兼容');
+  const messages = [];
+  let remaining = 256 * 1024;
+  for (const message of response.result.messages.toReversed()) {
+    if (message?.info?.role !== 'assistant' || !Array.isArray(message.parts)) continue;
+    const text = message.parts.filter(p => p.type === 'text' && typeof p.text === 'string').map(p => p.text).join('');
+    if (!text) continue;
+    const agent = publicAgent(message.info.agent);
+    messages.unshift({ id: String(message.info.id), text: text.slice(-remaining), ...(agent ? { agent } : {}) });
+    remaining -= Math.min(text.length, remaining);
+    if (!remaining) break;
+  }
+  json(res, 200, { sessionId: sid, streamId: log.streamId, logOffset: log.logOffset ?? log.tail.length, messages });
 });
 
 route('POST', /^\/api\/challenges\/(c_[0-9a-f]+)\/verdict$/, async (req, res, m) => {
@@ -2955,7 +3337,7 @@ route('POST', /^\/api\/challenges\/(c_[0-9a-f]+)\/action$/, async (req, res, m) 
   if (body.action === 'retry' && !delivered) {
     if (c.pendingAction !== action || action.revision !== c.verdictRevision) throw httpError(409, '判定已改变，请刷新');
     if (!['failed', 'uncertain'].includes(action.status)) throw httpError(409, '该指令已处理或正在发送');
-    if (turnActive(c) || dispatches.has(c.id) || uploads.has(c.id)) throw httpError(409, '当前回合或附件操作尚未结束');
+    if (turnActive(c) || dispatches.has(c.id) || hasPendingUploads(c)) throw httpError(409, '当前回合或附件操作尚未结束');
     const prior = { ...action };
     action.status = 'pending'; delete action.error;
     if (!store._save('challenges.json', store.challenges)) { Object.assign(action, prior); throw httpError(500, '重试状态保存失败，未发送'); }
@@ -2972,7 +3354,7 @@ route('PUT', /^\/api\/challenges\/(c_[0-9a-f]+)$/, async (req, res, m) => {
   const board = boardById(body.boardId ?? c.boardId);
   if (!board) throw httpError(400, '板块不存在');
   const moving = board.id !== c.boardId;
-  if (moving && (turnActive(c) || c.status === 'queued' || uploads.has(c.id))) throw httpError(409, '回合、排队或上传进行中，请结束后转移');
+  if (moving && (turnActive(c) || c.status === 'queued' || hasPendingUploads(c))) throw httpError(409, '回合、排队或上传进行中，请结束后转移');
   if (dispatches.has(c.id)) throw httpError(409, '派发初始化中，请稍后修改题目');
   const extra = moving ? { ...c.extra, ...validateExtra(board, { ...c.extra, ...(body.extra || {}) }) }
     : body.extra !== undefined ? { ...c.extra, ...validateExtra(board, body.extra, true) } : c.extra;
@@ -2983,13 +3365,14 @@ route('PUT', /^\/api\/challenges\/(c_[0-9a-f]+)$/, async (req, res, m) => {
   // 所有取值先完成转换,再做目录改名等副作用,避免改名后才抛错留下半更新状态
   const desc = body.desc !== undefined ? String(body.desc) : undefined;
   const url = body.url !== undefined ? String(body.url) : undefined;
+  const contest = body.contest !== undefined ? validateContest(body.contest) : undefined;
   let renamedFrom, previous;
   if (body.title !== undefined) {
     const title = String(body.title).trim();
     if (!title) throw httpError(400, '题名不能为空');
     const newDir = sanitizeTitle(title);
     if (newDir !== c.dir && !(process.platform === 'win32' && newDir.toLowerCase() === c.dir.toLowerCase())) {
-      if (turnActive(c) || uploads.has(c.id) || artifactPulls.has(c.id)) throw httpError(409, '回合、上传或产物回收进行中，请结束后改名');
+      if (turnActive(c) || hasPendingUploads(c) || artifactPulls.has(c.id)) throw httpError(409, '回合、上传或产物回收进行中，请结束后改名');
       const newPath = path.join(taskRoot(c), newDir);
       if (store.challenges.some(x => x !== c && x.dir.toLowerCase() === newDir.toLowerCase())) throw httpError(409, '题目录名已被其他题目使用，请换一个题名');
       if (fs.existsSync(newPath)) throw httpError(409, `目录 tasks/${newDir}/ 已存在`);
@@ -3007,6 +3390,7 @@ route('PUT', /^\/api\/challenges\/(c_[0-9a-f]+)$/, async (req, res, m) => {
   }
   if (desc !== undefined) c.desc = desc;
   if (url !== undefined) c.url = url;
+  if (contest !== undefined) c.contest = contest;
   c.extra = extra;
   if (moving) { c.boardId = board.id; c.variantId = null; addTimeline(c, 'moved', board.name); }
   if (body.mode !== undefined) c.mode = body.mode;
@@ -3030,6 +3414,34 @@ route('PUT', /^\/api\/challenges\/(c_[0-9a-f]+)$/, async (req, res, m) => {
   mirrorMeta(c); saveChallenges();
   sseSend({ type: 'refresh' });
   json(res, 200, { ok: true, challenge: { ...c, ...challengeLocation(c) } });
+});
+
+// 输出分段读取:外部 Agent 按 offset 增量拉取解题输出,避免每次拉整个日志
+// 分块读取解题日志(字节偏移)。offset 省略或为负读末尾;返回 next 作为下次调用的 offset 增量拉取。
+// 分块边界不切坏多字节字符;limit 下限 4 字节保证读取始终前进,调用方不会空转
+route('GET', /^\/api\/challenges\/(c_[0-9a-f]+)\/output$/, (req, res, m, urlObj) => {
+  const c = challengeById(m[1]); if (!c) throw httpError(404, '题目不存在');
+  const limit = Math.min(200000, Math.max(4, Math.trunc(Number(urlObj.searchParams.get('limit'))) || 20000));
+  const rawOffset = Math.trunc(Number(urlObj.searchParams.get('offset'))) || 0;
+  const stat = fs.statSync(sessionLogPath(c), { throwIfNoEntry: false });
+  const size = stat ? stat.size : 0;
+  const from = Math.max(0, Math.min(size, rawOffset < 0 ? size - Math.min(-rawOffset, limit) : rawOffset));
+  if (!stat || from >= size) return json(res, 200, { size, offset: from, next: size, text: '', eof: true });
+  const buf = Buffer.alloc(Math.min(limit, size - from));
+  const fd = fs.openSync(checkedTaskFile(c, sessionLogPath(c)), 'r');
+  try { fs.readSync(fd, buf, 0, buf.length, from); } finally { fs.closeSync(fd); }
+  let start = 0; while (start < buf.length && (buf[start] & 0xc0) === 0x80) start++; // 偏移落在字符中间时跳过续字节
+  let end = buf.length;
+  if (from + end < size) { // 只有未到文件末尾才可能切在字符中间
+    let lead = end - 1;
+    while (lead > start && (buf[lead] & 0xc0) === 0x80) lead--;
+    const first = buf[lead];
+    const need = first >= 0xf0 ? 4 : first >= 0xe0 ? 3 : first >= 0xc0 ? 2 : 1;
+    // 尾部字符完整则整个保留;不完整则连首字节一起留给下一次读取,下次从它开头解码
+    if (lead + need > end) end = lead;
+  }
+  const next = from + end;
+  json(res, 200, { size, offset: next, next, text: buf.subarray(start, end).toString('utf8'), eof: next >= size });
 });
 
 route('GET', /^\/api\/challenges\/(c_[0-9a-f]+)\/log$/, async (req, res, m) => {
@@ -3058,7 +3470,7 @@ function purgeTaskDir(c) {
 }
 route('DELETE', /^\/api\/challenges\/(c_[0-9a-f]+)$/, async (req, res, m, urlObj) => {
   const c = challengeById(m[1]); if (!c) throw httpError(404, '题目不存在');
-  if (turnActive(c) || dispatches.has(c.id) || uploads.has(c.id) || artifactPulls.has(c.id)) throw httpError(409, '派发、回合、上传或产物回收进行中，请结束后删除');
+  if (turnActive(c) || dispatches.has(c.id) || hasPendingUploads(c) || artifactPulls.has(c.id)) throw httpError(409, '派发、回合、上传或产物回收进行中，请结束后删除');
   for (const [sid, s] of sessions) if (s.challengeId === c.id) {
     flushLogBuf(c, sid);
     if (s.logBuf) throw httpError(503, '日志尚未保存，请修复磁盘写入后再删除');
@@ -3077,10 +3489,156 @@ route('DELETE', /^\/api\/challenges\/(c_[0-9a-f]+)$/, async (req, res, m, urlObj
   json(res, 200, { ok: true });
 });
 
-// 附件上传(流式落盘)
+function uploadDestination(c, rawName) {
+  let name = sanitizeFileName(rawName);
+  name = c.attachments.find(a => a.origName.toLowerCase() === name.toLowerCase())?.origName || name;
+  if (/^(meta\.json|session\.log|agents\.md|\.?ctf-ops-owner)$/i.test(name) || /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(name))
+    throw httpError(400, '文件名为系统保留名称，请改名后上传');
+  if (executorIdOf(c) !== 'local') remoteSafeName(name);
+  checkedTaskDir(c, true);
+  const disk = checkedTaskWrite(c, name);
+  const onDisk = fs.existsSync(disk) && path.basename(fs.realpathSync.native(disk));
+  if (onDisk && onDisk.toLowerCase() !== name.toLowerCase()) throw httpError(400, '文件名指向已有的其他文件，请改名后上传');
+  return { name, disk };
+}
+function uploadAllowed(c) {
+  if (uploadCleanups.has(c.id)) throw httpError(409, '正在清理已取消的远端附件，请稍后重试');
+  if (dispatches.has(c.id) || starting.has(c.id) || c.status === 'queued') throw httpError(409, '派发或排队中，请初始化完成后上传');
+  if (artifactPulls.has(c.id)) throw httpError(409, '正在回收远程产物，请稍后重试上传');
+  if (uploads.has(c.id) && !resumableGroups.has(c.id)) throw httpError(409, '旧版附件上传进行中，请稍后重试');
+}
+const cleanupRoute = ex => JSON.stringify([ex.cfg.host, ex.cfg.user, ex.cfg.port ?? 22, ex.cfg.remoteRoot, ex.cfg.keyPath || '']);
+let cleaningUploads = false;
+async function cleanupCancelledUploads() {
+  if (cleaningUploads) return;
+  cleaningUploads = true;
+  try {
+    uploadStore.load();
+    for (const s of uploadStore.sessions.values()) {
+      if (!s.cancelled || !s.cleanup) continue;
+      if (uploads.has(s.owner) || uploadStore.pending(s.owner).length) continue;
+      const c = challengeById(s.owner);
+      if (dispatches.has(s.owner) || artifactPulls.has(s.owner) || (c && (turnActive(c) || c.status === 'queued'))) continue;
+      const ex = remoteExecutors.get(s.cleanup.executor);
+      if (!ex || ex.down || ex.stopped || cleanupRoute(ex) !== s.cleanup.route) continue;
+      uploadCleanups.add(s.owner);
+      try {
+        await ex.cancelUpload({ id: s.owner, dir: s.cleanup.dir, executor: ex.id, engine: 'zcode' }, s);
+        uploadStore.cancel(s);
+      } catch (e) { logFailure('远端临时附件清理待重试', e); }
+      finally { uploadCleanups.delete(s.owner); }
+    }
+  } finally { cleaningUploads = false; }
+}
+setInterval(() => cleanupCancelledUploads().catch(e => logFailure('临时附件清理失败', e)), 60000);
+const uploadReply = s => ({ id: s.id, name: s.name, size: s.size, offset: s.offset, chunkSize: CHUNK_SIZE, done: !!s.done });
+async function withResumableUpload(c, s, action) {
+  uploadAllowed(c);
+  if (s.dir !== checkedTaskDir(c)) throw httpError(409, '附件目录已变化');
+  if (resumableActive.has(s.id)) throw httpError(409, '该附件正在处理，请稍后重试');
+  if (resumableActive.size + uploads.size - resumableGroups.size >= 16) throw httpError(503, '附件上传繁忙，请稍后重试');
+  let group = resumableGroups.get(c.id);
+  if (!group) {
+    group = { count: 0 };
+    uploads.set(c.id, new Promise(resolve => group.release = resolve));
+    resumableGroups.set(c.id, group);
+    uploadProgress.set(c.id, { data: { items: [] }, items: new Map(), sentAt: 0 });
+  }
+  group.count++; resumableActive.add(s.id);
+  const progress = uploadProgress.get(c.id);
+  progress.items.set(s.name, { name: s.name });
+  try { return await action(); }
+  finally {
+    resumableActive.delete(s.id); progress.items.delete(s.name);
+    if (--group.count === 0) {
+      resumableGroups.delete(c.id); uploads.delete(c.id); group.release(); uploadProgress.delete(c.id);
+      sseSend({ type: 'upload', challengeId: c.id, data: null });
+      Promise.resolve().then(() => autoWriteup(c));
+    } else {
+      progress.data = { items: [...progress.items.values()] };
+      sseSend({ type: 'upload', challengeId: c.id, data: progress.data });
+    }
+  }
+}
+route('POST', /^\/api\/challenges\/(c_[0-9a-f]+)\/uploads$/, async (req, res, m) => {
+  const input = await readJsonBody(req);
+  const c = challengeById(m[1]); if (!c) throw httpError(404, '题目不存在');
+  uploadAllowed(c);
+  const { name } = uploadDestination(c, input.name);
+  const s = uploadStore.init(c.id, { ...input, name }, checkedTaskDir(c), maxUploadBytes());
+  sseSend({ type: 'refresh' }); json(res, 200, { upload: uploadReply(s) });
+});
+route('GET', /^\/api\/challenges\/(c_[0-9a-f]+)\/uploads\/([0-9a-f]{64})$/, (req, res, m) => {
+  json(res, 200, { upload: uploadReply(uploadStore.get(m[1], m[2])) });
+});
+route('PUT', /^\/api\/challenges\/(c_[0-9a-f]+)\/uploads\/([0-9a-f]{64})$/, async (req, res, m, urlObj) => {
+  const c = challengeById(m[1]); if (!c) throw httpError(404, '题目不存在');
+  const s = uploadStore.get(c.id, m[2]), offset = Number(urlObj.searchParams.get('offset'));
+  if (Number(req.headers['content-length']) > CHUNK_SIZE) throw httpError(413, '附件分块超过上限');
+  await withResumableUpload(c, s, async () => {
+    updateUpload(c, 'receiving', s.offset, s.size, s.name);
+    req.setTimeout(120000, () => req.destroy(new Error('附件上传连续 2 分钟没有进展')));
+    try { await uploadStore.chunk(s, offset, req); } finally { req.setTimeout(0); }
+    if (!checkToken(req, urlObj)) throw httpError(401, '未授权：token 已失效');
+    json(res, 200, { upload: uploadReply(s) });
+  });
+});
+route('POST', /^\/api\/challenges\/(c_[0-9a-f]+)\/uploads\/([0-9a-f]{64})\/complete$/, async (req, res, m) => {
+  await readJsonBody(req);
+  const c = challengeById(m[1]); if (!c) throw httpError(404, '题目不存在');
+  const s = uploadStore.get(c.id, m[2]);
+  await withResumableUpload(c, s, async () => {
+    const { disk } = uploadDestination(c, s.name);
+    updateUpload(c, 'hashing', 0, s.size, s.name);
+    await uploadStore.install(s, disk, executorIdOf(c) !== 'local');
+    const entry = { origName: s.name, diskPath: path.relative(ROOT, disk), size: s.size };
+    const prior = c.attachments.find(a => a.origName.toLowerCase() === s.name.toLowerCase());
+    if (prior) Object.assign(prior, entry); else c.attachments.push(entry);
+    mirrorMeta(c);
+    if (!store._save('challenges.json', store.challenges)) throw httpError(507, '附件已保存，清单保存失败，请重试');
+    const ex = executorIdOf(c) === 'local' ? null : resolveExecutor(c);
+    if (ex?.engineOf(c) === 'zcode') {
+      try {
+        updateUpload(c, 'waiting', 0, 0, s.name);
+        await ex.prepareWorkspace(c, [s.name], s.sha256);
+        delete c.attachmentSyncError;
+      } catch (e) {
+        c.attachmentSyncError = String(e.message || e).slice(0, 500);
+        throw httpError(502, '附件已保存在本机，可继续同步远端：' + c.attachmentSyncError);
+      } finally { mirrorMeta(c); saveChallenges(); }
+    }
+    uploadStore.finish(s);
+    json(res, 200, { ok: true, remote: !!ex, attachments: c.attachments });
+  });
+  sseSend({ type: 'refresh' });
+});
+route('DELETE', /^\/api\/challenges\/(c_[0-9a-f]+)\/uploads\/([0-9a-f]{64})$/, async (req, res, m) => {
+  const c = challengeById(m[1]); if (!c) throw httpError(404, '题目不存在');
+  const s = uploadStore.get(c.id, m[2]);
+  await withResumableUpload(c, s, async () => {
+    const ex = executorIdOf(c) === 'local' ? null : resolveExecutor(c);
+    let remoteCleanupPending = false;
+    if (s.sha256 && !s.done && ex?.cancelUpload) {
+      try { await ex.cancelUpload(c, s); }
+      catch {
+        uploadStore.deferCancel(s, { executor: ex.id, dir: c.dir, route: cleanupRoute(ex) });
+        remoteCleanupPending = true;
+      }
+    }
+    if (!remoteCleanupPending) uploadStore.cancel(s);
+    json(res, 200, { ok: true, remoteCleanupPending });
+  });
+  sseSend({ type: 'refresh' });
+});
+
+// 附件上传(流式落盘，保留旧客户端兼容)
 route('PUT', /^\/api\/challenges\/(c_[0-9a-f]+)\/attachments$/, async (req, res, m, urlObj) => {
   const c = challengeById(m[1]); if (!c) throw httpError(404, '题目不存在');
   if (dispatches.has(c.id) || starting.has(c.id) || c.status === 'queued') throw httpError(409, '派发、附件同步或排队中，请初始化完成后上传');
+  if (hasPendingUploads(c)) throw httpError(409, '本题附件仍在上传，请等待完成');
+  if (resumableActive.size + uploads.size - resumableGroups.size >= 16) { res.setHeader('Connection', 'close'); throw httpError(503, '附件上传繁忙，请稍后重试'); }
+  const ex = executorIdOf(c) === 'local' ? null : resolveExecutor(c);
+  if (ex) assertRemoteSessionRoute(c, ex.cfg);
   const queryName = urlObj.searchParams.get('name');
   let rawName = queryName;
   if (rawName == null) {
@@ -3088,54 +3646,67 @@ route('PUT', /^\/api\/challenges\/(c_[0-9a-f]+)\/attachments$/, async (req, res,
     catch { throw httpError(400, '文件名编码非法'); }
   }
   if (!rawName) throw httpError(400, '文件名必填');
-  const name = sanitizeFileName(rawName);
-  if (/^(meta\.json|session\.log|agents\.md|\.?ctf-ops-owner)$/i.test(name) || /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(name))
-    throw httpError(400, '文件名为系统保留名称，请改名后上传');
+  const { name, disk } = uploadDestination(c, rawName);
+  const limit = maxUploadBytes();
+  if (Number(req.headers['content-length']) > limit) { res.setHeader('Connection', 'close'); throw httpError(413, `附件超过上限 ${Math.round(limit / 1048576)}MB`); }
   const dir = checkedTaskDir(c, true);
-  const disk = checkedTaskWrite(c, name);
-  // A Windows 8.3 alias (META~1.JSO) names a different existing file; renaming onto it would overwrite that file.
-  const onDisk = fs.existsSync(disk) && path.basename(fs.realpathSync.native(disk));
-  if (onDisk && onDisk.toLowerCase() !== name.toLowerCase()) throw httpError(400, '文件名指向已有的其他文件，请改名后上传');
   const temporary = path.join(dir, '.upload-' + rid(12) + '.tmp');
-  uploads.set(c.id, (uploads.get(c.id) || 0) + 1);
+  const priorPull = artifactPulls.get(c.id);
+  let releaseUpload;
+  uploads.set(c.id, new Promise(resolve => releaseUpload = resolve));
+  const contentLength = Number(req.headers['content-length']) || 0;
+  uploadProgress.set(c.id, { data: { name }, sentAt: 0 });
+  updateUpload(c, 'receiving', 0, contentLength);
   // JSON 请求体有 2MB 上限,附件走流式落盘必须单独计量,否则持有 token 者能把磁盘写满。
   // 超限后停止落盘但把请求体读干净:直接 destroy 会让 413 送不到客户端
-  const limit = maxUploadBytes();
   let received = 0, over = false;
   const meter = new Transform({
     transform(chunk, encoding, callback) {
       received += chunk.length;
       if (received > limit) { over = true; callback(null, Buffer.alloc(0)); return; }
+      updateUpload(c, 'receiving', received, contentLength);
       callback(null, chunk);
     },
   });
   try {
-    await pipeline(req, meter, fs.createWriteStream(temporary, { flags: 'wx' }));
+    req.setTimeout(120000, () => req.destroy(new Error('附件上传连续 2 分钟没有进展')));
+    try { await pipeline(req, meter, fs.createWriteStream(temporary, { flags: 'wx' })); }
+    finally { req.setTimeout(0); }
     if (over) throw httpError(413, `附件超过上限 ${Math.round(limit / 1048576)}MB`);
     if (!checkToken(req, urlObj)) throw httpError(401, '未授权：token 已失效');
+    checkedTaskWrite(c, name);
     fs.renameSync(temporary, disk);
+    const existing = c.attachments.find(a => a.origName.toLowerCase() === name.toLowerCase());
+    if (existing) existing.size = received;
+    else c.attachments.push({ origName: name, diskPath: path.relative(ROOT, disk), size: received });
+    mirrorMeta(c);
+    if (!store._save('challenges.json', store.challenges)) { saveChallenges(); throw httpError(507, '附件已保存，清单保存失败，请重试'); }
+    if (ex?.engineOf(c) === 'zcode') {
+      try {
+        updateUpload(c, 'waiting');
+        if (priorPull) await priorPull;
+        await ex.prepareWorkspace(c, [name]);
+        delete c.attachmentSyncError;
+      } catch (error) {
+        c.attachmentSyncError = String(error.message || error).slice(0, 500);
+        throw httpError(502, '附件已保存在本机，远程同步失败：' + c.attachmentSyncError);
+      } finally { mirrorMeta(c); saveChallenges(); }
+    }
+    json(res, 200, { ok: true, remote: ex?.engineOf(c) === 'zcode', attachments: c.attachments });
   } finally {
     try { fs.unlinkSync(temporary); } catch {}
-    const remaining = uploads.get(c.id) - 1;
-    if (remaining) uploads.set(c.id, remaining);
-    else {
-      uploads.delete(c.id);
-      Promise.resolve().then(() => autoWriteup(c)); // Run after a successful upload updates the attachment list.
-    }
+    uploads.delete(c.id); releaseUpload();
+    uploadProgress.delete(c.id);
+    sseSend({ type: 'upload', challengeId: c.id, data: null });
+    Promise.resolve().then(() => autoWriteup(c)); // Run after a successful upload updates the attachment list.
+    sseSend({ type: 'refresh' });
   }
-  const existing = c.attachments.find(a => a.origName.toLowerCase() === name.toLowerCase());
-  let size = 0; try { size = fs.statSync(disk).size; } catch {}
-  if (existing) { existing.size = size; }
-  else c.attachments.push({ origName: name, diskPath: path.relative(ROOT, disk), size });
-  mirrorMeta(c); saveChallenges();
-  sseSend({ type: 'refresh' });
-  json(res, 200, { ok: true, attachments: c.attachments });
 });
 
 route('DELETE', /^\/api\/challenges\/(c_[0-9a-f]+)\/attachments\/(\d+)$/, async (req, res, m, urlObj) => {
   const c = challengeById(m[1]); if (!c) throw httpError(404, '题目不存在');
   const idx = Number(m[2]);
-  if (uploads.has(c.id)) throw httpError(409, '附件上传进行中，请稍后删除');
+  if (hasPendingUploads(c)) throw httpError(409, '附件上传进行中，请稍后删除');
   if (dispatches.has(c.id) || starting.has(c.id) || c.status === 'queued') throw httpError(409, '派发、附件同步或排队中，请结束后删除附件');
   const a = c.attachments[idx];
   if (!a) throw httpError(404, '附件不存在');
@@ -3281,6 +3852,23 @@ route('PUT', /^\/api\/config$/, async (req, res) => {
   if (body.defaultMode !== undefined) { if (!['yolo', 'build', 'plan'].includes(body.defaultMode)) throw httpError(400, 'defaultMode 非法'); cfg.defaultMode = body.defaultMode; }
   if (body.autoWriteup !== undefined) { if (typeof body.autoWriteup !== 'boolean') throw httpError(400, 'autoWriteup 必须为布尔值'); cfg.autoWriteup = body.autoWriteup; }
   if (body.executors !== undefined) cfg.executors = validateExecutors(body.executors);
+  if (body.shortcuts !== undefined) {
+    const keys = defaultConfig().shortcuts;
+    if (!body.shortcuts || typeof body.shortcuts !== 'object' || Array.isArray(body.shortcuts)) throw httpError(400, '快捷键格式无效');
+    for (const [action, shortcut] of Object.entries(body.shortcuts)) {
+      if (!Object.hasOwn(keys, action) || typeof shortcut !== 'string'
+        || !/^(Ctrl\+)?(Alt\+)?(Shift\+)?(Meta\+)?(Enter|F([1-9]|1\d|2[0-4])|[A-Z0-9])$/.test(shortcut)
+        || (/^(Shift\+)?[A-Z0-9]$/.test(shortcut)) || shortcut === 'Shift+Enter' || /^Alt\+[1-9]$/.test(shortcut)) throw httpError(400, '快捷键需为 Enter、功能键或修饰键组合；Shift+Enter 和 Alt+数字为保留按键');
+    }
+    cfg.shortcuts = { ...keys, ...cfg.shortcuts, ...body.shortcuts };
+    const shared = ['dispatch', 'save', 'nextField', 'search'].map(key => cfg.shortcuts[key]);
+    if (new Set(shared).size !== shared.length || cfg.shortcuts.feed === cfg.shortcuts.search || cfg.shortcuts.bulk === cfg.shortcuts.search)
+      throw httpError(400, '同一区域的快捷键不能重复，请重新录制');
+  }
+  if (['defaultModel', 'executors', 'workspace'].some(key => JSON.stringify(cfg[key]) !== JSON.stringify(store.config[key]))) {
+    zc.readiness = null;
+    for (const ex of remoteExecutors.values()) ex.readiness = null;
+  }
   const flagRegexChanged = cfg.flagRegex !== store.config.flagRegex || JSON.stringify(cfg.flagFormats) !== JSON.stringify(store.config.flagFormats);
   store.config = cfg;
   if (flagRegexChanged) {
@@ -3303,6 +3891,68 @@ route('POST', /^\/api\/config\/reset-token$/, async (req, res) => {
   stateReaders.clear();
 });
 
+// --- MCP 接入 ---
+// 一键把本仓库的 MCP 服务登记到本机 Agent 工具。命令与参数都是固定值加本机路径,不含请求输入
+const MCP_SERVER = path.join(ROOT, 'mcp-server.cjs');
+const MCP_CLIENTS = {
+  claude: { bin: 'claude', add: ['mcp', 'add', '-s', 'user', 'ctf-ops', '--'], remove: ['mcp', 'remove', '-s', 'user', 'ctf-ops'] },
+  codex: { bin: 'codex', add: ['mcp', 'add', 'ctf-ops', '--'], remove: ['mcp', 'remove', 'ctf-ops'] },
+};
+const SYSTEM32 = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32');
+function runProcess(file, args, options, timeout = 30000) {
+  return new Promise(resolve => {
+    let child;
+    try { child = spawn(file, args, { windowsHide: true, ...options }); }
+    catch (error) { return resolve({ code: -1, output: error.message }); }
+    let output = '', done = false;
+    const finish = code => { if (done) return; done = true; clearTimeout(timer); resolve({ code, output: output.trim() }); };
+    const timer = setTimeout(() => {
+      // Windows 上经 shell 启动时 kill 只结束 cmd 包装,真正的子进程会成孤儿继续写配置;整棵结束
+      try { if (process.platform === 'win32') runProcess(path.join(SYSTEM32, 'taskkill.exe'), ['/pid', String(child.pid), '/T', '/F'], {}, 10000); else child.kill('SIGKILL'); }
+      catch {}
+      finish(-1);
+    }, timeout);
+    child.stdout?.on('data', d => output += d);
+    child.stderr?.on('data', d => output += d);
+    child.on('error', error => { output += error.message; finish(-1); });
+    child.on('close', code => finish(code));
+  });
+}
+// npm 安装的 CLI 在 Windows 上是 .cmd,直接 spawn 会 EINVAL,只能经 cmd 执行;路径里有 cmd 会当成命令的字符就拒绝
+const winQuoted = arg => /["%^&|<>\r\n]/.test(arg) ? null : `"${arg}"`;
+function runCli(bin, args) {
+  if (process.platform !== 'win32') return runProcess(bin, args);
+  const parts = [bin, ...args].map(winQuoted);
+  if (parts.includes(null)) return Promise.resolve({ code: -1, output: '路径含命令特殊字符，无法安全执行；请按页面提示手动添加。' });
+  return runProcess(parts.join(' '), [], { shell: true });
+}
+// cmd 找不到命令时的退出码和提示随系统语言变化,先让系统查找工具确认 CLI 是否装好
+const cliExists = async bin => (await (process.platform === 'win32'
+  ? runProcess(path.join(SYSTEM32, 'where.exe'), [bin]) : runProcess('/bin/sh', ['-c', 'command -v ' + bin]))).code === 0;
+// cc-switch 没有 CLI,但注册了 ccswitch:// 深链接:把配置交给它自己的导入确认框,由它写库并同步到 Claude / Codex。
+// 不经 shell 启动系统的协议处理器;已有同名条目时 cc-switch 只合并启用的应用,不覆盖原配置
+async function openCcSwitchImport() {
+  const missing = () => httpError(503, '没有找到 cc-switch：请先安装并启动一次，或改用 Claude Code / Codex 导入。');
+  const win = process.platform === 'win32';
+  if (win && (await runProcess(path.join(SYSTEM32, 'reg.exe'), ['query', 'HKCR\\ccswitch\\shell\\open\\command'])).code !== 0) throw missing();
+  const config = Buffer.from(JSON.stringify({ mcpServers: { 'ctf-ops': { type: 'stdio', command: process.execPath, args: [MCP_SERVER] } } })).toString('base64');
+  const url = 'ccswitch://v1/import?resource=mcp&apps=claude,codex&enabled=true&config=' + encodeURIComponent(config);
+  const [file, args] = win ? [path.join(SYSTEM32, 'rundll32.exe'), ['url.dll,FileProtocolHandler', url]]
+    : process.platform === 'darwin' ? ['open', [url]] : ['xdg-open', [url]];
+  if ((await runProcess(file, args)).code !== 0) throw missing();
+}
+route('POST', /^\/api\/mcp\/install$/, async (req, res) => {
+  const client = String((await readJsonBody(req)).client || '');
+  if (client === 'cc-switch') { await openCcSwitchImport(); return json(res, 200, { ok: true, client }); }
+  const cli = MCP_CLIENTS[client];
+  if (!cli) throw httpError(400, 'client 需为 claude、codex 或 cc-switch');
+  if (!(await cliExists(cli.bin))) throw httpError(503, `没有找到 ${cli.bin} 命令：请先安装并确认它在 PATH 中，或按页面提示手动添加。`);
+  await runCli(cli.bin, cli.remove); // 先删同名旧配置,重复导入不会冲突
+  const result = await runCli(cli.bin, [...cli.add, process.execPath, MCP_SERVER]);
+  if (result.code !== 0) throw httpError(502, `${cli.bin} 导入失败：` + result.output.slice(-500));
+  json(res, 200, { ok: true, client });
+});
+
 // --- 渠道/模型清单(读 provider_config.json,不含密钥) ---
 route('GET', /^\/api\/models$/, async (req, res) => {
   try {
@@ -3313,6 +3963,7 @@ route('GET', /^\/api\/models$/, async (req, res) => {
         providerId: p.providerId, providerName: p.providerName || p.name || p.providerId,
         models: (p.models || []).map(m => typeof m === 'string' ? m : m.modelId),
         modelNames: Object.fromEntries((p.models || []).filter(m => typeof m === 'object').map(m => [m.modelId, m.modelName || m.name || m.modelId])),
+        reasoningLevels: Object.fromEntries((p.models || []).filter(m => typeof m === 'object').map(m => [m.modelId, m.config?.optionSpecs?.reasoningLevel?.values || []])),
       }));
       return json(res, 200, { providers });
     }
@@ -3366,7 +4017,7 @@ const server = http.createServer(async (req, res) => {
     for (const r of routes) {
       const m = pathname.match(r.pattern);
       if (m && (r.method === req.method || (r.method === 'GET' && req.method === 'HEAD'))) {
-        const isPublic = pathname === '/' || pathname === '/favicon.ico';
+        const isPublic = pathname === '/' || pathname === '/favicon.ico' || pathname === '/upload-hash.js';
         // Close unauthenticated connections instead of reading an unsent body indefinitely (requestTimeout is off for uploads).
         if (!isPublic && !checkToken(req, urlObj)) { res.setHeader('Connection', 'close'); return json(res, 401, { error: '未授权：token 缺失或错误' }); }
         await r.handler(req, res, m, urlObj);
@@ -3376,20 +4027,13 @@ const server = http.createServer(async (req, res) => {
     json(res, 404, { error: 'not found' });
   } catch (e) {
     const status = e.status || 500;
-    if (status >= 500) console.error('[http]', pathname, e);
+    if (status >= 500 || /\/dispatch$/.test(pathname)) {
+      logFailure(`请求失败 (${status}) ${pathname}`, e);
+    }
     if (!res.headersSent) json(res, status, { error: e.message || String(e), precheck: e.precheck || undefined });
     else try { res.end(); } catch {}
   }
 });
-
-function lanAddresses(port) {
-  const out = [];
-  const ifs = os.networkInterfaces();
-  for (const name of Object.keys(ifs)) for (const it of ifs[name] || []) {
-    if (it.family === 'IPv4' && !it.internal) out.push(`http://${it.address}:${port}/?token=${store.config.token}`);
-  }
-  return out;
-}
 
 // 附件上限 4GB:Node 默认 300s 的整请求时限会在局域网慢速上传大镜像时中途断开;头部时限(60s)仍防慢速攻击
 server.requestTimeout = 0;
@@ -3404,7 +4048,7 @@ server.on('error', e => {
 });
 server.listen(store.config.port, '0.0.0.0', () => {
   log(`CTF 控制台已启动: http://localhost:${store.config.port}/?token=${store.config.token}`);
-  for (const u of lanAddresses(store.config.port)) log('局域网:', u);
+  log('在页面「设置 → 派发」检查连接；错误详情保存在 data/console-errors.log。关闭此窗口将停止控制台。');
   zc.start();
 });
 function flushState() {

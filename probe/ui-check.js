@@ -62,7 +62,7 @@ async (page) => {
     if (request.method() === 'PUT') await page.evaluate(() => handleSSE({ type: 'refresh' }));
   });
   await page.addInitScript(() => {
-    localStorage.setItem('ops-token', 'fixture-token');
+    sessionStorage.setItem('ops-contest-asked', '1'); localStorage.setItem('ops-token', 'fixture-token');
     localStorage.setItem('ops-theme', 'light');
     window.EventSource = class { close() {} };
   });
@@ -169,6 +169,7 @@ async (page) => {
     return body.textContent.length <= TERM_CAP_CHARS && !body.textContent.includes('疑似 0:xxx') && body.textContent.includes('1799:xxx');
   });
   check(boundedTerminalDOM, 'terminal trimming must remove old DOM as well as stored markers');
+  await page.evaluate(() => { const c = ST.challenges[1]; if (ensureTerm(c).open) toggleTerm(c); });
   const hasFilters = await page.locator('#task-search').count();
   check(hasFilters === 1, 'task search and status controls must exist');
   if (hasFilters) {
@@ -180,7 +181,7 @@ async (page) => {
     await page.evaluate(() => handleSSE({ type: 'delta', challengeId: 'c_000001', data: '\nfiltered output' }));
     await page.locator('#filter-clear').click();
     check(await page.locator('.card:visible').count() === 6, 'clear must restore all task cards');
-    check(await page.locator('.card[data-cid="c_000001"] .term-body').textContent().then(x => x.includes('filtered output')), 'hidden cards must retain live output');
+    check(await page.evaluate(() => ensureTerm(ST.challenges[1]).items.some(item => item.s?.includes('filtered output'))), 'hidden cards must retain live output');
     await page.locator('#task-status').selectOption('solved');
     check(await page.locator('.card:visible').count() === 1, 'status filter must select solved tasks');
     await page.locator('#filter-clear').click();
@@ -343,7 +344,7 @@ async (page) => {
     handleSSE(message); handleSSE(message);
     await fetchState(); await fetchState();
     await new Promise(resolve => requestAnimationFrame(resolve));
-    return { text: els.get(c.id).querySelector('.term-body').textContent, offset: t.offset };
+    return { text: [...els.get(c.id).querySelectorAll('.message-content')].map(n => n.textContent).join(''), offset: t.offset };
   });
   check(streamRecovery.text === 'alphabeta' && streamRecovery.offset === 9, 'snapshot recovery must fill a nonempty terminal without duplicate chunks');
   Object.assign(streamTask, { logOffset: 18, logTail: 'alphabeta-gap-tail' });
@@ -352,7 +353,7 @@ async (page) => {
     handleSSE({ type: 'delta', challengeId: c.id, streamId: 'fixture-stream', offset: 14, data: 'tail' });
     await fetchState();
     await new Promise(resolve => requestAnimationFrame(resolve));
-    return els.get(c.id).querySelector('.term-body').textContent;
+    return [...els.get(c.id).querySelectorAll('.message-content')].map(n => n.textContent).join('');
   });
   check(gapRecovery === 'alphabeta-gap-tail', 'a stream gap must recover missed output from the snapshot');
   const continuousRecovery = await page.evaluate(async () => {
@@ -374,6 +375,7 @@ async (page) => {
     } finally { window.fetch = original; }
   });
   check(continuousRecovery, 'fresh snapshots must heal gaps while further output continues arriving');
+  await page.evaluate(() => { const c = ST.challenges[1]; if (ensureTerm(c).open) toggleTerm(c); });
   delete streamTask.streamId; delete streamTask.logOffset; Object.assign(streamTask, originalStream);
   state.persistenceErrors = ['fixture state write failed']; streamTask.logWriteError = 'fixture log write failed';
   await page.evaluate(() => fetchState());

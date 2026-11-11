@@ -1,6 +1,7 @@
 @echo off
-cd /d %~dp0
-echo CTF OPS - zcode 调度台
-echo.
+setlocal
+cd /d "%~dp0"
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0start-console.ps1"
-pause
+set "console_exit=%errorlevel%"
+if not "%console_exit%"=="0" pause
+exit /b %console_exit%

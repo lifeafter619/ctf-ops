@@ -19,7 +19,7 @@ module.exports = async page => {
     const current = await context.newPage();
     current.on('pageerror', error => errors.push(error.message));
     current.on('worker', () => workers++);
-    await current.addInitScript(() => { localStorage.setItem('ops-token', 'fixture'); window.EventSource = class { close() {} }; });
+    await current.addInitScript(() => { sessionStorage.setItem('ops-contest-asked', '1'); localStorage.setItem('ops-token', 'fixture'); window.EventSource = class { close() {} }; });
     await current.goto('http://regex.fixture/');
     await current.waitForFunction(() => !!ST);
     const normal = await current.evaluate(async () => {

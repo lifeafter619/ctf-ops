@@ -64,7 +64,19 @@ async function run() {
 
   let result = null, thrown = null;
   try {
-    if (process.argv.includes('--workspace-only')) {
+    if (process.argv.includes('--contest-only')) {
+      result = await require('./ui-contest-check.cjs')(page);
+    } else if (process.argv.includes('--archive-only')) {
+      result = await require('./ui-archive-check.cjs')(page);
+    } else if (process.argv.includes('--layout-only')) {
+      result = await require('./ui-layout-check.cjs')(page);
+    } else if (process.argv.includes('--output-only')) {
+      result = await require('./ui-output-check.cjs')(page);
+    } else if (process.argv.includes('--dispatch-only')) {
+      result = await require('./ui-dispatch-check.cjs')(page);
+    } else if (process.argv.includes('--mcp-only')) {
+      result = await require('./ui-mcp-check.cjs')(page);
+    } else if (process.argv.includes('--workspace-only')) {
       result = await require('./ui-workspace-check.cjs')(page);
     } else {
       result = await runChecks(page);
@@ -74,12 +86,24 @@ async function run() {
       result.checks += projects.checks; result.failures.push(...projects.failures);
       const maintenance = await require('./ui-maintenance-check.cjs')(page);
       result.checks += maintenance.checks; result.failures.push(...maintenance.failures);
+      const dispatch = await require('./ui-dispatch-check.cjs')(page);
+      result.checks += dispatch.checks; result.failures.push(...dispatch.failures);
+      const mcp = await require('./ui-mcp-check.cjs')(page);
+      result.checks += mcp.checks; result.failures.push(...mcp.failures);
       const regex = await require('./ui-regex-check.cjs')(page);
       result.checks += regex.checks; result.failures.push(...regex.failures);
       const workspace = await require('./ui-workspace-check.cjs')(page);
       result.checks += workspace.checks; result.failures.push(...workspace.failures);
       const alerts = await require('./ui-alert-check.cjs')(page);
       result.checks += alerts.checks; result.failures.push(...alerts.failures);
+      const output = await require('./ui-output-check.cjs')(page);
+      result.checks += output.checks; result.failures.push(...output.failures);
+      const layout = await require('./ui-layout-check.cjs')(page);
+      result.checks += layout.checks; result.failures.push(...layout.failures);
+      const archive = await require('./ui-archive-check.cjs')(page);
+      result.checks += archive.checks; result.failures.push(...archive.failures);
+      const contest = await require('./ui-contest-check.cjs')(page);
+      result.checks += contest.checks; result.failures.push(...contest.failures);
     }
   }
   catch (error) { thrown = error; }

@@ -87,6 +87,7 @@ class DesktopClient {
     return result.result?.value;
   }
   async request(method, params = {}, workspace, timeout = 30000) {
+    const requestedSessionId = params.sessionId;
     workspace ||= params.workspace || this.workspaces.get(params.sessionId);
     if (!workspace?.workspacePath) throw new Error('Native request has no workspace');
     if (params.sessionId) this.workspaces.set(params.sessionId, workspace);
@@ -96,7 +97,11 @@ class DesktopClient {
       this.workspaces.set(params.sessionId, workspace);
     }
     const result = await this.evaluate(`globalThis.__ctfOpsDesktopClients.get(${JSON.stringify(this.binding)}).request(${JSON.stringify({ method, params, workspace })})`, timeout);
-    if (result?.result?.session?.sessionId) this.workspaces.set(result.result.session.sessionId, workspace);
+    if (result?.result?.session?.sessionId) {
+      const resolved = result.result.workspace ? { ...workspace, ...result.result.workspace } : workspace;
+      this.workspaces.set(result.result.session.sessionId, resolved);
+      if (requestedSessionId) this.workspaces.set(requestedSessionId, resolved);
+    }
     if (!result?.error && method === 'session/subscribe') this.subscribed.add(params.sessionId);
     if (!result?.error && method === 'session/unsubscribe') this.subscribed.delete(params.sessionId);
     return result;
@@ -136,11 +141,21 @@ async function installDesktopBridge(binding) {
   const servicesFor = workspace => {
     const state = store.getState();
     if (!workspace.workspaceIdentity && !workspace.remote) return state.baseServices;
-    if (typeof workspace.workspaceIdentity !== 'string' || !workspace.workspaceIdentity) throw new Error('远程项目缺少原生 workspace identity');
-    const matches = Object.values(state.sessionsById).filter(s => s.workspaceIdentity === workspace.workspaceIdentity && s.workspacePath === workspace.workspacePath);
+    if (!workspace.workspaceIdentity && !workspace.remoteTarget) throw new Error('远程项目缺少原生 workspace identity');
+    const root = value => typeof value === 'string' ? value.replace(/\/+$/, '') || '/' : '';
+    const matches = Object.values(state.sessionsById).filter(s => {
+      if (!s.workspaceIdentity || root(s.workspacePath) !== root(workspace.workspacePath)) return false;
+      if (workspace.workspaceIdentity) return s.workspaceIdentity === workspace.workspaceIdentity;
+      const target = s.target, wanted = workspace.remoteTarget;
+      if (target?.kind === 'ssh') return target.host?.toLowerCase() === wanted.host.toLowerCase()
+        && target.username === wanted.username && Number(target.port || 22) === Number(wanted.port || 22);
+      return (workspace.remoteHostIds || []).some(id => s.workspaceIdentity === id + ':' + s.workspacePath);
+    });
     if (matches.length > 1) throw new Error('多个原生项目具有相同身份，无法确定远程项目');
     const remote = matches[0];
-    if (!remote?.services?.zcodeAgentService) throw new Error('请先在 zcode 打开对应远程项目');
+    if (!remote?.services?.zcodeAgentService) throw Object.assign(new Error('未找到已连接的远程项目：' + workspace.workspacePath + '。请在 zcode 中打开此目录，并核对 SSH 主机、账号和端口。'), { code: 'REMOTE_PROJECT_NOT_READY' });
+    workspace.workspacePath = remote.workspacePath;
+    workspace.workspaceIdentity = remote.workspaceIdentity;
     return remote.services;
   };
   const methods = {
@@ -159,18 +174,40 @@ async function installDesktopBridge(binding) {
         subscriptions.get(params.sessionId)?.listener.dispose(); subscriptions.delete(params.sessionId);
         return { result: {} };
       }
-      const services = servicesFor(workspace), agent = services.zcodeAgentService;
-      const args = { ...workspace, ...params }; delete args.workspace; delete args.workspaceKey;
-      delete args.remote; delete args.nativeSessionId;
       try {
+        const services = servicesFor(workspace), agent = services.zcodeAgentService;
+        const args = { ...workspace, ...params }; delete args.workspace; delete args.workspaceKey;
+        delete args.remote; delete args.nativeSessionId; delete args.remoteTarget; delete args.remoteHostIds;
+        if (workspace.workspaceIdentity && ['workspace/check', 'session/create'].includes(method)) {
+          const projects = await services.projectService.readProjects();
+          const matches = projects.filter(p => !p.deleted && p.roots.length === 1 && p.roots[0].rootPath === workspace.workspacePath
+            && workspace.workspaceIdentity === p.hostId + ':' + workspace.workspacePath);
+          if (matches.length !== 1) throw new Error('无法唯一确定远程项目：' + workspace.workspacePath + '。请在 zcode 中检查该目录所属的项目。');
+          // The remote host requires its project ID as well as the workspace identity when reserving a new task.
+          args.projectId = matches[0].id;
+        }
         if (method === 'provider/models') return { result: await services.modelSelectionService.getView() };
+        if (method === 'workspace/check') {
+          const view = await services.modelSelectionService.getView();
+          const selection = params.model;
+          const provider = view.providers?.find(p => p.providerId === selection.providerId);
+          const model = provider?.models?.find(m => m.modelId === selection.modelId);
+          if (!model) throw new Error(`当前项目不可用模型 ${selection.providerId}/${selection.modelId}；请在 zcode 模型设置中启用该渠道和模型。`);
+          const levels = model.config?.optionSpecs?.reasoningLevel?.values;
+          const level = selection.options?.reasoningLevel;
+          if (!Array.isArray(levels) || !levels.length) throw new Error('无法读取该模型支持的推理等级，检查未完成；请确认 zcode 版本和模型配置。');
+          if (!levels.includes(level)) throw new Error(`推理等级 ${level || '未设置'} 不可用；该模型支持：${levels.join('、')}。`);
+          return { result: { ok: true, workspaceIdentity: workspace.workspaceIdentity, workspacePath: workspace.workspacePath,
+            model: selection, generationTested: false } };
+        }
         if (method === 'session/rename') return { result: await services.zcodeTaskService.renameTask({ ...workspace, taskId: params.sessionId, title: params.title }) };
         if (method === 'session/messages') {
           // The installed host's legacy message schema rejects current CLI records; use its desktop history projection.
           const history = await agent.conversationRowsRangeV4({ ...args, limit: args.limit || 200 });
-          const messages = history.rows.filter(row => ['userInput', 'assistantText', 'toolCall'].includes(row.kind)).map(row => ({
-            info: { id: row.entityId, role: row.kind === 'userInput' ? 'user' : 'assistant' },
-            parts: [row.kind === 'toolCall' ? { ...row, type: 'tool' } : { type: 'text', text: row.text }],
+          const messages = history.rows.filter(row => ['userInput', 'assistantText', 'toolCall', 'subagent'].includes(row.kind)).map(row => ({
+            info: { id: row.entityId, role: row.kind === 'userInput' ? 'user' : 'assistant',
+              ...(row.kind === 'subagent' ? { agent: { id: row.entityId, name: row.subagentType, sessionId: row.childSessionId, status: row.status } } : {}) },
+            parts: [row.kind === 'toolCall' ? { ...row, type: 'tool' } : { type: 'text', text: row.kind === 'subagent' ? row.summaryText : row.text }],
           }));
           return { result: { messages, hasMore: history.hasMore } };
         }
@@ -180,9 +217,31 @@ async function installDesktopBridge(binding) {
           if (prior?.agent === agent && !refresh) return { result: { sessionId: args.sessionId } };
           prior?.listener.dispose();
           let activityAt = 0;
+          const children = new Map();
+          const forward = (type, payload, child) => globalThis[binding](JSON.stringify({ method: 'session/event', params: {
+            type, payload, sessionId: args.sessionId, ...(child ? { agent: child } : {}),
+          } }));
+          const watchChild = payload => {
+            const id = payload.childSessionId;
+            if (payload.source !== 'subagent' || typeof id !== 'string' || !id || id === args.sessionId || children.has(id) || children.size >= 32) return;
+            const child = { id: String(payload.agentId || id).slice(0, 200), name: String(payload.agentType || 'subagent').slice(0, 100), sessionId: id };
+            try {
+              const listener = agent.onDynamicSessionEvent({ ...args, sessionId: id, deliveryKind: 'desktop-continuous' })(message => {
+                if (message.type !== 'session.event') return;
+                const event = message.event, part = event.payload;
+                if (event.type === 'model.streaming' && part?.kind === 'text_delta')
+                  forward('model.streaming', { kind: 'text_delta', delta: part.delta, partId: part.partId }, child);
+                else if (['turn.started', 'turn.completed', 'turn.failed'].includes(event.type))
+                  forward('agent.status', { status: event.type.slice(5) }, child);
+              });
+              children.set(id, listener);
+              forward('agent.status', { status: 'started' }, child);
+            } catch { forward('agent.status', { status: 'unavailable' }, child); }
+          };
           const listener = agent.onDynamicSessionEvent({ ...args, deliveryKind: 'desktop-continuous' })(message => {
             if (message.type !== 'session.event') return;
             const event = message.event;
+            if (event.type === 'tool.updated' && event.payload) watchChild(event.payload);
             // Mode/model changes from any client invalidate the console's cached settings for this session.
             if (event.type === 'session.updated' && event.payload && ('mode' in event.payload || 'modelSelection' in event.payload)) {
               globalThis[binding](JSON.stringify({ method: 'session/event', params: { type: 'settings', sessionId: args.sessionId } }));
@@ -198,10 +257,13 @@ async function installDesktopBridge(binding) {
               return;
             }
             // Forward only fields the console reads; envelope metadata would be serialized for every text delta.
-            const payload = event.type === 'model.streaming' ? { kind: 'text_delta', delta: event.payload.delta } : event.payload;
+            const payload = event.type === 'model.streaming'
+              ? { kind: 'text_delta', delta: event.payload.delta, partId: event.payload.partId } : event.payload;
             globalThis[binding](JSON.stringify({ method: 'session/event', params: { type: event.type, payload, sessionId: args.sessionId } }));
           });
-          subscriptions.set(args.sessionId, { agent, listener });
+          subscriptions.set(args.sessionId, { agent, listener: { dispose() {
+            listener.dispose(); for (const child of children.values()) child.dispose(); children.clear();
+          } } });
           return { result: { sessionId: args.sessionId } };
         }
         const name = methods[method];
@@ -209,7 +271,8 @@ async function installDesktopBridge(binding) {
         const result = await agent[name](args);
         // These callers need settings/status only; serializing history blocks the desktop renderer on long sessions.
         if (['session/create', 'session/resume'].includes(method) || (method === 'session/read' && args.contentProfile === 'index')) {
-          return { result: { session: result?.session, workspaceIdentity: result?.workspaceIdentity,
+          return { result: { session: result?.session, workspaceIdentity: workspace.workspaceIdentity,
+            workspace: { workspacePath: workspace.workspacePath, workspaceIdentity: workspace.workspaceIdentity },
             settings: { model: { current: result?.settings?.model?.current }, mode: result?.settings?.mode }, runtime: result?.runtime,
             projection: { activeToolCalls: result?.projection?.activeToolCalls, pendingPermissions: result?.projection?.pendingPermissions } } };
         }
@@ -217,7 +280,7 @@ async function installDesktopBridge(binding) {
         if (method === 'session/events') return { result: { events: result } };
         if (method === 'session/list') return { result: { sessions: result } };
         return { result: result ?? {} };
-      } catch (error) { return { error: { code: typeof error.code === 'number' ? error.code : -32000, message: error.message || String(error) } }; }
+      } catch (error) { return { error: { code: typeof error.code === 'number' || ['ZCODE_REMOTE_WORKSPACE_DISCONNECTED', 'REMOTE_PROJECT_NOT_READY'].includes(error.code) ? error.code : -32000, message: error.message || String(error) } }; }
     },
   });
   clients.get(binding).touch();

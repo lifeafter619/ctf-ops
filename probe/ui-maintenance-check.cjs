@@ -33,7 +33,7 @@ module.exports = async page => {
   try {
     const current = await context.newPage();
     current.on('pageerror', error => errors.push(error.message));
-    await current.addInitScript(() => { localStorage.setItem('ops-token', 'fixture'); window.EventSource = class { close() {} }; });
+    await current.addInitScript(() => { sessionStorage.setItem('ops-contest-asked', '1'); localStorage.setItem('ops-token', 'fixture'); window.EventSource = class { close() {} }; });
     await current.goto('http://maintenance.fixture/');
     await current.waitForFunction(() => !!ST);
     const form = current.locator('#composer');

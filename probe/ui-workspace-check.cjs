@@ -50,7 +50,7 @@ module.exports = async page => {
   try {
     const current = await context.newPage(); current.setDefaultTimeout(5000);
     current.on('pageerror', error => errors.push(error.message));
-    await current.addInitScript(() => { localStorage.setItem('ops-token', 'fixture'); window.EventSource = class { close() {} }; });
+    await current.addInitScript(() => { sessionStorage.setItem('ops-contest-asked', '1'); localStorage.setItem('ops-token', 'fixture'); window.EventSource = class { close() {} }; });
     await current.setViewportSize({ width: 1440, height: 900 });
     await current.goto('http://workspace.fixture/');
     await current.waitForFunction(() => !!ST);
@@ -69,14 +69,14 @@ module.exports = async page => {
         target.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertFromPaste' }));
       };
       const at = name => document.activeElement === form.querySelector(`[name=${name}]`);
-      const enter = target => target.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+      const enter = target => target.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', ctrlKey: true, bubbles: true, cancelable: true }));
       paste(form.querySelector('[name=title]'), 'pasted title'); const toDesc = at('desc');
       paste(form.querySelector('[name=desc]'), 'pasted description'); const toHint = at('hint');
-      const hintEnter = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true });
+      const hintEnter = new KeyboardEvent('keydown', { key: 'Enter', ctrlKey: true, bubbles: true, cancelable: true });
       form.querySelector('[name=hint]').dispatchEvent(hintEnter);
       const emptySkips = hintEnter.defaultPrevented && at('qf_target');
       form.querySelector('[name=desc]').focus();
-      const descEnter = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true });
+      const descEnter = new KeyboardEvent('keydown', { key: 'Enter', shiftKey: true, bubbles: true, cancelable: true });
       form.querySelector('[name=desc]').dispatchEvent(descEnter);
       const newlineKept = !descEnter.defaultPrevented && at('desc');
       paste(form.querySelector('[name=qf_target]'), 'nc 127.0.0.1 9999');
@@ -94,9 +94,9 @@ module.exports = async page => {
       return { toDesc, toHint, emptySkips, newlineKept, toDrop, appendStays, enterNext, routed };
     });
     check(advanced.toDesc && advanced.toHint && advanced.toDrop, 'pasting into an empty field must advance title → description → hint → target → attachments');
-    check(advanced.emptySkips && advanced.newlineKept, 'Enter must skip an empty multi-line field but keep newlines in one with text');
+    check(advanced.emptySkips && advanced.newlineKept, 'Ctrl+Enter advances fields and Shift+Enter preserves newlines');
     check(advanced.appendStays, 'pasting into a field that already has text must not move focus');
-    check(advanced.enterNext, 'Enter in a single-line composer field must move to the next field instead of submitting');
+    check(advanced.enterNext, 'Ctrl+Enter in a composer field must move to the next field');
     check(advanced.routed, 'pasting while no field is focused must fill the first empty composer field');
 
     await composer.locator('[name=title]').fill('first');
@@ -145,7 +145,7 @@ module.exports = async page => {
     await current.locator('#filter-clear').click();
     queue = false;
     await composer.locator('[name=title]').fill('start-now');
-    await composer.locator('[name=title]').press('Control+Enter');
+    await composer.locator('[name=title]').press('Enter');
     await current.waitForFunction(() => ST.challenges[2]?.status === 'running');
     check(await composer.locator('[name=title]').evaluate(input => input === document.activeElement && !input.value), 'focus must return to an empty title for the next challenge');
     check(await current.locator('.card').last().isVisible(), 'a started task must appear in the task list without leaving the composer');
@@ -251,7 +251,7 @@ module.exports = async page => {
     await clearToasts(); precheckFail = true;
     await current.evaluate(() => { window.__confirms = 0; window.confirm = () => { window.__confirms++; return true; }; });
     await composer.locator('[name=title]').fill('precheck-bg');
-    await composer.locator('[name=title]').press('Control+Enter');
+    await composer.locator('[name=title]').press('Enter');
     await current.waitForFunction(() => document.querySelector('#toasts').textContent.includes('fixture precheck failed'));
     const precheck = state.challenges.find(c => c.title === 'precheck-bg');
     check(await current.evaluate(() => window.__confirms) === 0 && !requests.includes('force-dispatch'),
@@ -262,12 +262,14 @@ module.exports = async page => {
     check(await current.evaluate(() => window.__confirms) === 1 && requests.includes('force-dispatch'), 'the card button must still offer the explicit forced start');
     precheckFail = false;
 
-    // P3: Ctrl+Enter on the focused dropzone only submits
+    // Unrelated controls retain their native keyboard behavior.
     await composer.locator('[name=title]').fill('dropzone-submit');
     await composer.locator('.dropzone').focus();
     const chooser = current.waitForEvent('filechooser', { timeout: 600 }).then(() => true, () => false);
     await current.keyboard.press('Control+Enter');
     check(!await chooser, 'Ctrl+Enter on the attachment dropzone must not open the file picker');
+    check(!state.challenges.some(c => c.title === 'dropzone-submit'), 'field shortcuts must not submit from the attachment control');
+    await composer.locator('[name=start]').click();
     await current.waitForFunction(() => ST.challenges.find(c => c.title === 'dropzone-submit')?.status === 'running');
 
     // P3: finishing a slow submission must not steal focus from where the operator is now typing
@@ -287,7 +289,7 @@ module.exports = async page => {
     // gap: a background start under an active filter reveals the new task
     await current.locator('#task-search').fill('zzz-no-match');
     await composer.locator('[name=title]').fill('filtered-start');
-    await composer.locator('[name=title]').press('Control+Enter');
+    await composer.locator('[name=title]').press('Enter');
     await current.waitForFunction(() => ST.challenges.find(c => c.title === 'filtered-start')?.status === 'running');
     const filteredId = state.challenges.find(c => c.title === 'filtered-start').id;
     check(await current.locator('#task-search').inputValue() === '' && await current.locator(`.card[data-cid="${filteredId}"]`).isVisible(),

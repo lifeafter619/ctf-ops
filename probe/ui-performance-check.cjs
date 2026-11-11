@@ -37,7 +37,7 @@ async function measurePage(browser, version, cards) {
     const page = await context.newPage();
     page.on('pageerror', error => errors.push(error.message));
     page.on('console', message => { if (message.type() === 'error') errors.push(message.text()); });
-    await page.addInitScript(() => { localStorage.setItem('ops-token', 'fixture'); window.EventSource = class { close() {} }; });
+    await page.addInitScript(() => { sessionStorage.setItem('ops-contest-asked', '1'); localStorage.setItem('ops-token', 'fixture'); window.EventSource = class { close() {} }; });
     await page.goto('http://performance.fixture/');
     await page.waitForFunction(count => ST?.challenges.length === count && modelsVersion > 0, cards);
     await page.evaluate(() => { fetchStateSoon = () => {}; });

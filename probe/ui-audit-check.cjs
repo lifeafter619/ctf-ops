@@ -31,7 +31,7 @@ module.exports = async page => {
   context.on('page', current => current.on('pageerror', error => errors.push(error.message)));
   try {
     const linked = await context.newPage();
-    await linked.addInitScript(() => { localStorage.setItem('ops-token', 'previous-valid'); window.EventSource = class { close() {} }; });
+    await linked.addInitScript(() => { sessionStorage.setItem('ops-contest-asked', '1'); localStorage.setItem('ops-token', 'previous-valid'); window.EventSource = class { close() {} }; });
     await linked.goto('http://fixture.local/?token=invalid-link');
     await linked.locator('#boot.show').waitFor();
     check(await linked.evaluate(() => localStorage.getItem('ops-token')) === 'previous-valid', 'a rejected URL token must preserve the previously accepted token');
@@ -40,7 +40,7 @@ module.exports = async page => {
 
     const current = await context.newPage();
     await current.addInitScript(() => {
-      localStorage.removeItem('ops-token'); window.fixtureStreams = [];
+      sessionStorage.setItem('ops-contest-asked', '1'); localStorage.removeItem('ops-token'); window.fixtureStreams = [];
       window.EventSource = class { constructor(url) { window.fixtureStreams.push(url); } close() {} };
     });
     await current.goto('http://fixture.local/');
@@ -212,6 +212,32 @@ module.exports = async page => {
     check(attachmentFlow.failedVisible && attachmentFlow.failedGuarded, 'failed card uploads must retain files for retry and prevent dispatch with missing attachments');
     check(attachmentFlow.retried && attachmentFlow.enabled, 'attachment retry must resend only failed files and restore dispatch after success');
     check(attachmentFlow.retryFocus, 'background state refreshes must preserve keyboard focus on attachment retry controls');
+
+    const removalOrder = await current.evaluate(async () => {
+      const c = ST.challenges[0], original = window.fetch, originalRefresh = fetchStateSoon;
+      const files = ['first.zip', 'second.zip', 'keep.zip'].map(name => new File(['fixture'], name));
+      const releases = new Map();
+      files.forEach((file, i) => fileUploadSessions.set(file, String(i + 1).repeat(64)));
+      window.fetch = (url, options) => options?.method === 'DELETE' && url.includes('/uploads/')
+        ? new Promise(resolve => releases.set(url.split('/').pop(), resolve)) : original(url, options);
+      fetchStateSoon = () => {};
+      try {
+        const results = [];
+        for (const order of [[0, 1], [1, 0]]) {
+          failedUploads.set(c.id, [...files]); refreshCardShell(c);
+          const removes = els.get(c.id).querySelectorAll('.upload-state .x');
+          const pending = [removes[0].onclick(), removes[1].onclick()];
+          for (const i of order) {
+            releases.get(String(i + 1).repeat(64))(new Response('{"ok":true}'));
+            await pending[i];
+          }
+          results.push((failedUploads.get(c.id) || []).map(file => file.name));
+        }
+        return results;
+      } finally { window.fetch = original; fetchStateSoon = originalRefresh; failedUploads.delete(c.id); refreshCardShell(c); }
+    });
+    check(removalOrder.every(files => files.join() === 'keep.zip'),
+      'concurrent failed-upload removal must preserve unrelated files in either response order: ' + JSON.stringify(removalOrder));
 
     const dropped = await current.evaluate(async () => {
       const c = ST.challenges[0], card = els.get(c.id), quick = document.querySelector('#composer');
@@ -436,7 +462,7 @@ module.exports = async page => {
     const sshSettings = await current.evaluate(async () => {
       const original = window.fetch, previousConfig = ST.config, previousHealth = ST.executors;
       const executor = { id: 'probe-fixture', type: 'ssh', host: '192.0.2.10', user: 'fixture', port: 22, keyPath: '', engines: ['zcode'], maxSlots: 1, remoteRoot: '/opt/ctf' };
-      let health = { id: executor.id, ok: true, slots: 1, engineStatus: { zcode: 'unauthenticated' } };
+      let health = { id: executor.id, ok: false, sshOk: true, readiness: { ok: false, msg: 'Fixture model is unavailable' }, slots: 1, engineStatus: { zcode: 'unknown' } };
       let saved, releaseProbe, probes = 0, probePath;
       const body = document.createElement('div'); body.style.width = '340px'; document.body.append(body);
       window.fetch = (url, options) => {
@@ -454,9 +480,9 @@ module.exports = async page => {
         const defaultPort = port?.value === '22' && port.type === 'number' && port.min === '1' && port.max === '65535';
         const legacyPort = !row.querySelector('[name=hth]').title.includes('重启');
         const text = row.textContent;
-        const independentStatus = /SSH.*可达/.test(text) && /zcode.*未配置认证/i.test(text)
-          && body.textContent.includes('~/.config/ctf-ops/env') && /修改后.*重新检查/.test(body.textContent)
-          && row.querySelector('[name=probeHint]').textContent.includes('未验证 API 调用');
+        const independentStatus = /SSH.*可达/.test(text) && /zcode.*检查失败/i.test(text)
+          && body.textContent.includes('SSH 文件同步')
+          && row.querySelector('[name=probeHint]').textContent.includes('不发送测试提示词');
         const fits = row.scrollWidth <= row.clientWidth + 1;
         if (port) port.value = '2222';
         row.querySelector('[name=keyPath]').value = '';
@@ -478,18 +504,18 @@ module.exports = async page => {
         if (probe) {
           const pending = probe.onclick(); probe.onclick();
           const busy = probe.disabled && probes === 1;
-          health = { ...health, engineStatus: { zcode: 'ready' } };
+          health = { ...health, ok: true, readiness: { ok: true }, engineStatus: { zcode: 'ready' } };
           releaseProbe(new Response(JSON.stringify({ ok: true, engineStatus: health.engineStatus }))); await pending;
           rechecked = busy && probePath === '/api/executors/probe-fixture/probe' && !probe.disabled
             && row.querySelector('[name=host]').value === 'unsaved-host.example' && row.querySelector('[name=id]').value === 'unsaved-id'
-            && /zcode.*认证已配置/i.test(row.textContent);
+            && /zcode.*已核对/i.test(row.textContent);
         }
         ST.config.savedExecutors = [{ ...executor, port: 2200 }];
         body.replaceChildren(); await renderDispTab(body);
         const changedPort = body.querySelector('[name=hth]').title.includes('重启');
-        health = { ...health, ok: false, error: 'Fixture SSH failure', engineStatus: { zcode: 'missing' } }; ST.executors = [health];
+        health = { ...health, ok: false, sshOk: false, readiness: { ok: false }, error: 'Fixture SSH failure', engineStatus: { zcode: 'unknown' } }; ST.executors = [health];
         body.replaceChildren(); await renderDispTab(body);
-        const failedStatus = /zcode.*未安装/i.test(body.textContent) && body.textContent.includes('Fixture SSH failure');
+        const failedStatus = /zcode.*检查失败/i.test(body.textContent) && body.textContent.includes('Fixture SSH failure');
         health.error = '<img src="/invalid-image" onerror="window.healthErrorExecuted = true">';
         body.replaceChildren(); await renderDispTab(body);
         await new Promise(resolve => setTimeout(resolve, 0));
@@ -500,7 +526,7 @@ module.exports = async page => {
     });
     check(sshSettings.defaultPort && sshSettings.numericPort && sshSettings.invalidPorts, 'SSH settings must default to numeric port 22, constrain its range, and save a custom port with an optional key');
     check(sshSettings.legacyPort && sshSettings.changedPort, 'pending restart comparison must normalize omitted port to 22 and detect custom port changes');
-    check(sshSettings.independentStatus && sshSettings.failedStatus, 'SSH reachability and zcode authentication state must be readable independently, with remote environment guidance and no claim of API validity');
+    check(sshSettings.independentStatus && sshSettings.failedStatus, 'SSH reachability and native project readiness must be readable independently without claiming model generation was tested');
     check(sshSettings.rechecked, 'executor recheck must run once, await refreshed health, and preserve unsaved settings');
     check(sshSettings.fits, 'executor settings must fit a narrow settings panel without horizontal overflow');
     check(sshSettings.escapedError, 'remote health errors must render as literal text without creating executable HTML');
@@ -954,9 +980,9 @@ module.exports = async page => {
       try {
         t.items = [{ k: 'text', s: 'row\n'.repeat(12000) + 'tail' }]; t.inited = false;
         renderTermInc(t, box);
-        const burst = { created, rows: box.children.length, tail: box.lastElementChild.textContent };
+        const burst = { created, rows: box.querySelectorAll('.ln').length, tail: box.querySelector('.message-content').lastElementChild.textContent };
         termAppend(c, '-continued'); renderTermInc(t, box);
-        const continued = box.lastElementChild.textContent === 'tail-continued';
+        const continued = box.querySelector('.message-content').lastElementChild.textContent === 'tail-continued';
         t.items = Array.from({ length: 5000 }, (_, i) => ({ k: 'mark', kind: 'sus', value: String(i) })); t.inited = false;
         renderTermInc(t, box);
         return { burst, continued, marks: box.children.length, lastMark: box.lastElementChild.textContent };
@@ -975,7 +1001,7 @@ module.exports = async page => {
 
     const startup = await context.newPage();
     await startup.addInitScript(() => {
-      localStorage.setItem('ops-token', 'initial-valid'); window.fixtureStreams = [];
+      sessionStorage.setItem('ops-contest-asked', '1'); localStorage.setItem('ops-token', 'initial-valid'); window.fixtureStreams = [];
       window.EventSource = class { constructor(url) { window.fixtureStreams.push(url); } close() {} };
     });
     let releaseInitial;

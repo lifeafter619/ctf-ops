@@ -19,9 +19,9 @@ console.js（Node ≥ 24，零 npm 依赖，监听 0.0.0.0:7891）
 powershell -NoProfile -File start-console.ps1  # 或双击「启动控制台.cmd」
 ```
 
-1. **启动**：无需 `npm install`（零依赖）。启动日志会打印带 token 的访问地址（本机 + 局域网），浏览器打开即用。
+1. **启动**：无需 `npm install`（零依赖）。启动窗口只打印带 token 的本机访问地址和必要状态，浏览器打开即用。
 2. **前置**：zcode 桌面版已登录；启动器会启用仅本机的 `9231` 调试端口。若桌面版已经在运行但未启用该端口，完成当前工作并退出后重新运行启动器。
-3. **用起来**：在 CTF 平台逐条复制题名、描述、提示、靶机，回到左侧录入台逐条 `Ctrl+V`（粘贴后光标自动跳下一栏），附件拖到页面任意空白处 → `Ctrl+Enter` 创建并开跑 → 右侧题目列表实时显示输出，人工确认候选 flag（可一键复制去平台提交）。
+3. **用起来**：在 CTF 平台逐条复制题名、描述、提示、靶机，回到左侧录入台逐条 `Ctrl+V`（粘贴后光标自动跳下一栏），附件拖到页面任意空白处 → `Enter` 创建并开跑 → 右侧题目列表实时显示输出，人工确认候选 flag（可一键复制去平台提交）。
 
 当前以本机 zcode 为默认，保留 zcode 原生 remote 项目。自建 SSH Claude/Codex 的选择入口、派发、续喂、后台调度和探活已暂停；代码、旧配置和历史记录保留，保存设置不会删除它们。更新代码后重启控制台生效。
 
@@ -36,14 +36,15 @@ powershell -NoProfile -File start-console.ps1  # 或双击「启动控制台.cmd
 
 - **板块** = 题型（Web/Misc/Pwn/Crypto/Reverse/Forensics，可增删改、隐藏、排序 + 自定义表单字段）。
 - **录入台 + 题目列表并排**：宽屏（≥1000px）左侧常驻单一录入台、右侧按方向分组显示已建题目，无需切换；窄屏用两个标签切换且保留草稿、附件和终端。
-- **为复制粘贴优化的录入**：字段顺序 = 复制顺序（题名 → 描述 → 提示 → 靶机/自定义字段 → 附件）；空栏粘贴后自动跳下一栏，`Enter` 下一栏（空栏跳过），`Ctrl+Enter` 创建并开跑，`Ctrl+S` 仅保存，`Alt+数字` 切换题型。焦点不在输入框时粘贴会填入第一个空栏；附件拖到页面任意空白处、或粘贴截图即加入。保存与上传完成即清空放行下一题，派发在后台进行；失败保留草稿，重试复用已建题目。项目、解题方式和模型保留给下一题。
+- **为复制粘贴优化的录入**：字段顺序 = 复制顺序（题名 → 描述 → 提示 → 靶机/自定义字段 → 附件）；空栏粘贴后自动跳下一栏，`Enter` 创建并开跑，`Ctrl+Enter` 下一栏，`Shift+Enter` 换行，`Ctrl+S` 仅保存，`Alt+数字` 切换题型。设置 → 派发支持按键录制与保存。焦点不在输入框时粘贴会填入第一个空栏；附件拖到页面任意空白处、或粘贴截图即加入。保存与上传完成即清空放行下一题，派发在后台进行；失败保留草稿，重试复用已建题目。项目、解题方式和模型保留给下一题。
 - **派发**：一键建 zcode 会话，由原生模型配置和发送校验可用性，不额外生成预检回复；并发闸（默认 4）FIFO 排队；板块列头「▶▶」批量派发草稿；**单题单会话**，桌面端同权可见可接手。
 - **逐题选项目**：录入台和批量导入均可选择 `local-ctf` / `remote-ctf`；卡片始终显示归属与题目录。远端 zcode 会话归属真实远程项目，支持同会话续喂；新题放在所选项目的 `tasks/` 下。
 - **实时指挥**：SSE 推流进卡片终端，随时续喂一句话（idle/solved 同会话继续，受执行器并发上限约束）；已热会话的续喂与桌面输入框一样只有一次原生调用，回车即清空输入框并保持焦点，失败放回原文；「动态」面板看事件时间线；断线自动重连并按偏移补回输出。
 - **候选结果与人工判定**：支持多个 flag 格式及候选置信度排序；`FLAG:` / `CANDIDATE:` 都进入待确认（浏览器标签标题显示待确认数），候选与已确认 flag 均可一键复制（局域网 http 下自动回退），人工点正确才标 solved，点错误在原会话继续。
 - **自动收尾与计时**：正确判定后按设置向同一会话发送 WP 指令；只累计实际解题时间。送达不确定时可核对原会话记录或明确重试。
 - **靶机受限工作流**：「仅本地分析」变体先离线解题，靶机上线后续喂地址，同会话接着打。
-- **查找与整理**：`Ctrl+K` 全字段搜索 + 状态筛选；题目转移板块保留目录/附件/会话/字段；改名、删除（默认保留解题现场目录）。
+- **查找与整理**：`Ctrl+K` 全字段搜索 + 状态/比赛筛选；题目可设置所属比赛，支持单题或整场比赛归档、恢复；归档从首页隐藏并保留现场和会话。题目转移板块保留目录/附件/会话/字段；改名、删除（默认保留解题现场目录）。
+- **比赛入口与 MCP**：打开页面先选择或新建比赛，之后建题默认归入；`mcp-server.cjs` 让外部 Agent 推送题目、指定模型与思考强度、派发、打断/续喂、读取运行状态和解题输出、判定 flag。「设置 → 接入」可一键导入 Claude Code、Codex 和 cc-switch，见操作手册第 9 节。
 - **恢复**：桌面连接断开后自动重连，重新订阅并核对原会话；暂停断线期间计时，明确失效才标 interrupted，连接恢复后队列续派。
 - **zcode 远程项目**：附件自动推送、产物回收至 `artifacts/remote-<执行器>/`，通过 `session/resume` 延续远端原生会话。独立并发池与探活只服务启用的 zcode 项目。见 **[远程项目与保留的旧实现](docs/remote-executors.md)**。
 - **Agent 大脑**：先初探，再说明搜索价值；有价值时派最多一个子 Agent 用 Exa 等已配置 MCP 搜索，主 Agent 立即继续解题。默认与自定义模板均携带该派发契约，见 `docs/agent-brain.md`。
@@ -55,6 +56,7 @@ powershell -NoProfile -File start-console.ps1  # 或双击「启动控制台.cmd
 ```
 console.js        服务端全部逻辑（单文件零依赖）
 console.html      前端页面（原生 JS，无构建）
+mcp-server.cjs    MCP 服务（stdio，零依赖）：让外部 Agent 推题、选模型、派发、打断/续喂、查状态与输出、判定 flag
 AGENTS.md         派发 Agent 的路由大脑（常驻硬规则 + 标准流程）
 brain/            Agent 按需知识库：prompt-modules(root+分类) / memory / tools
 data/             运行时状态 + 索引备份（勿提交 git）
@@ -85,6 +87,8 @@ probe/            已验证探针（事件捕获/SQLite 写库/API 冒烟/E2E/�
 | [docs/audit-2026-11-10.md](docs/audit-2026-11-10.md) | 发送链路对齐原生（续喂一次往返）、提交前复审修复与安全加固 |
 | [docs/audit-2026-11-10-review.md](docs/audit-2026-11-10-review.md) | 最近提交再审：原生会话持久化、断线归属、桥接重载恢复、标题顺序及流式摘要提速 |
 | [docs/audit-2026-11-10-full.md](docs/audit-2026-11-10-full.md) | 全项目补充审计：覆盖矩阵、九类修复、千卡片刷新优化、故障注入与未解决风险 |
+| [docs/audit-2026-11-10-uploads.md](docs/audit-2026-11-10-uploads.md) | 4 GiB 实传、分块续传、并行传输、独立审计、子 Agent 展示与启动重试 |
+| [docs/audit-2026-11-11-mcp.md](docs/audit-2026-11-11-mcp.md) | MCP 接入：模型/思考强度、输出分块轮询、一键导入（Claude Code / Codex / cc-switch）与验证范围 |
 
 ## 回归验证（probe）
 
@@ -93,6 +97,7 @@ probe/            已验证探针（事件捕获/SQLite 写库/API 冒烟/E2E/�
 ```powershell
 node --check console.js
 node --test probe/regression-test.cjs probe/brain-check.cjs probe/desktop-client-test.cjs probe/remote-cli-test.cjs
+node --test probe/archive-test.cjs probe/mcp-test.cjs
 python -I -B probe/zcode-bridge-check.py
 node probe/ui-check-run.cjs
 node --expose-gc probe/memory-check.cjs
@@ -105,11 +110,12 @@ node probe/load-check.cjs
 - `regex-check.cjs`：由主回归调用，也可单独执行；在有父进程超时的隔离进程中验证恶意正则中断、跨会话停用、告警与配置恢复。浏览器驱动另运行 `ui-regex-check.cjs` 检查后台高亮、页面响应和过期结果。
 - `brain-check.cjs`：模块引用、验旗工具契约、native 环境巡检。
 - `remote-cli-test.cjs`：用隔离 SSH 替身验证诊断脚本的引擎选择，不连接远端或调用模型。
+- `mcp-test.cjs`：经 stdio 驱动真实 MCP 服务进程，对接隔离控制台：握手、工具清单、推题与附件、模型/推理等级校验、派发、打断、输出分块轮询、判定 flag 和错误回传。主回归另覆盖「设置 → 接入」的导入接口：用 PATH 替身和假的协议处理器调用，不改动本机真实配置。
 - `memory-check.cjs`：隔离进程 + 显式 GC，检查环形缓冲、flag 窗口、日志截断/重试及 RPC 剩余行的保留内存。
 - `performance-check.cjs`：真实控制台/桥接代码配合合成原生服务，对比 `da99a78` 与工作区的 1/4/16 并发续喂；不调用真实模型。
 - `ui-performance-check.cjs`：隔离浏览器对比 80/500/1,000 卡片的状态事件、文本增量和状态刷新；不读取题目现场。
 - `load-check.cjs`：5,000 卡片调度、512 静默会话、64 路共 64,000 次日志增量、磁盘故障恢复及 16 个并发 HTTP 读者。可传入旧版本源码目录或 Git 版本比较；数据和边界见[高负载审计](docs/audit-2026-11-09-high-load.md)。
-- 浏览器回归：`node probe/ui-check-run.cjs`（零依赖驱动自起服务，跑 `ui-check.js` 与 `ui-audit-check.cjs`，覆盖 320–1920px 布局/主题/竞态/令牌/终端内存上限，截图写 `output/playwright/`）。
+- 浏览器回归：`node probe/ui-check-run.cjs`（零依赖驱动自起服务，依次跑 `ui-check.js`、`ui-audit`、项目/维护/派发/接入(MCP)/正则/工作区/提醒/输出/布局/归档/比赛专项，覆盖 320–1920px 布局/主题/竞态/令牌/终端内存上限，截图写 `output/playwright/`；`--mcp-only` 等参数可只跑单个专项）。
 
 需要真实桌面或 app-server 的协议诊断（不属于自动回归）：
 

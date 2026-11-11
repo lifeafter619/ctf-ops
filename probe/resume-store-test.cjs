@@ -1,0 +1,130 @@
+'use strict';
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const crypto = require('node:crypto');
+const { Readable } = require('node:stream');
+const modulePath = path.join(__dirname, '../upload-store.cjs');
+const hash = b => crypto.createHash('sha256').update(b).digest('hex');
+function fixture(t) {
+  assert.ok(fs.existsSync(modulePath), 'persistent resumable upload store must exist');
+  const { UploadStore, CHUNK_SIZE } = require(modulePath);
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ctf-resume-'));
+  const dir = path.join(root, 'task'); fs.mkdirSync(dir);
+  t.after(() => { assert.ok(path.basename(root).startsWith('ctf-resume-')); fs.rmSync(root, { recursive: true, force: true }); });
+  const make = () => new UploadStore(path.join(root, 'uploads'));
+  const input = (name, parts) => ({ name, size: parts.reduce((n, b) => n + b.length, 0), hashes: parts.map(hash) });
+  return { make, dir, input, chunk: CHUNK_SIZE };
+}
+test('verified chunks survive restart, retry acknowledgement and interrupted tail', async t => {
+  const f = fixture(t), first = Buffer.alloc(f.chunk, 11), last = Buffer.from('tail');
+  let store = f.make(), s = store.init('c_fixture', f.input('input.bin', [first, last]), f.dir, 2 ** 32);
+  await store.chunk(s, 0, Readable.from(first));
+  fs.appendFileSync(store.part(s), 'uncommitted tail');
+  store = f.make(); s = store.get('c_fixture', s.id);
+  assert.equal(s.offset, first.length);
+  await store.chunk(s, 0, Readable.from(first));
+  assert.equal(s.offset, first.length, 'lost acknowledgement must not append duplicate data');
+  await store.chunk(s, s.offset, Readable.from(last));
+  const final = path.join(f.dir, 'input.bin');
+  await store.install(s, final);
+  assert.equal(hash(fs.readFileSync(final)), hash(Buffer.concat([first, last])));
+  store = f.make(); s = store.get('c_fixture', s.id);
+  await store.install(s, final); // Lost response after rename must remain recoverable.
+  store.finish(s); assert.equal(store.pending('c_fixture').length, 0);
+});
+test('corrupt chunks preserve old bytes and same-name content requires explicit cancel', async t => {
+  const f = fixture(t), store = f.make(), final = path.join(f.dir, 'input.bin'); fs.writeFileSync(final, 'old');
+  const s = store.init('c_fixture', f.input('input.bin', [Buffer.from('new')]), f.dir, 2 ** 32);
+  assert.throws(() => store.init('c_fixture', f.input('INPUT.bin', [Buffer.from('bad')]), f.dir, 2 ** 32), /unfinished/i);
+  await assert.rejects(store.chunk(s, 0, Readable.from('bad')), /checksum/i);
+  assert.equal(s.offset, 0); assert.equal(fs.readFileSync(final, 'utf8'), 'old');
+  store.cancel(s); assert.equal(store.pending('c_fixture').length, 0);
+  assert.equal(fs.existsSync(store.part(s)), false);
+});
+test('different files transfer concurrently and empty attachments complete', async t => {
+  const f = fixture(t), store = f.make();
+  const sessions = [Buffer.from('one'), Buffer.from('two')].map((b, i) => [store.init('c_fixture', f.input(i + '.bin', [b]), f.dir, 2 ** 32), b]);
+  await Promise.all(sessions.map(([s, b]) => store.chunk(s, 0, Readable.from(b))));
+  for (const [s, b] of sessions) { await store.install(s, path.join(f.dir, s.name)); assert.equal(fs.readFileSync(path.join(f.dir, s.name)).toString(), b.toString()); }
+  const empty = store.init('c_fixture', f.input('empty.bin', []), f.dir, 2 ** 32);
+  await store.install(empty, path.join(f.dir, 'empty.bin')); assert.equal(fs.statSync(path.join(f.dir, 'empty.bin')).size, 0);
+});
+test('finished receipts invalidate after overwrite and orphan staging can restart', async t => {
+  const f = fixture(t), store = f.make(), input = f.input('input.bin', [Buffer.from('one')]);
+  let s = store.init('c_fixture', input, f.dir, 2 ** 32);
+  await store.chunk(s, 0, Readable.from('one')); await store.install(s, path.join(f.dir, s.name)); store.finish(s);
+  fs.writeFileSync(path.join(f.dir, s.name), 'different');
+  s = store.init('c_fixture', input, f.dir, 2 ** 32);
+  assert.equal(s.offset, 0); assert.equal(!!s.done, false);
+  const part = store.part(s); store.cancel(s); fs.writeFileSync(part, 'orphan');
+  s = store.init('c_fixture', input, f.dir, 2 ** 32);
+  assert.equal(fs.statSync(part).size, 0); assert.equal(s.offset, 0);
+});
+test('truncation during verification preserves the previous final file', async t => {
+  const f = fixture(t), store = f.make(), s = store.init('c_fixture', f.input('input.bin', [Buffer.from('new')]), f.dir, 2 ** 32);
+  const final = path.join(f.dir, s.name); fs.writeFileSync(final, 'old');
+  await store.chunk(s, 0, Readable.from('new'));
+  const read = fs.createReadStream;
+  fs.createReadStream = (file, options) => { if (file === store.part(s)) fs.truncateSync(file); return read(file, options); };
+  try { await assert.rejects(store.install(s, final), /checksum|incomplete/i); }
+  finally { fs.createReadStream = read; }
+  assert.equal(fs.readFileSync(final, 'utf8'), 'old');
+});
+test('completed receipt does not block the same file after a task directory moves', async t => {
+  const f = fixture(t), store = f.make(), input = f.input('input.bin', [Buffer.from('one')]);
+  const s = store.init('c_fixture', input, f.dir, 2 ** 32);
+  await store.chunk(s, 0, Readable.from('one')); await store.install(s, path.join(f.dir, s.name)); store.finish(s);
+  fs.renameSync(f.dir, f.dir + '-renamed');
+  assert.equal(store.init('c_fixture', input, f.dir + '-renamed', 2 ** 32).offset, 0);
+});
+test('final file changes during synchronization are not blessed by completion', async t => {
+  const f = fixture(t), store = f.make(), input = f.input('input.bin', [Buffer.from('old')]);
+  const s = store.init('c_fixture', input, f.dir, 2 ** 32);
+  await store.chunk(s, 0, Readable.from('old')); await store.install(s, path.join(f.dir, s.name));
+  fs.writeFileSync(path.join(f.dir, s.name), 'new');
+  assert.throws(() => store.finish(s), /changed/i);
+  assert.equal(store.init('c_fixture', input, f.dir, 2 ** 32).offset, 0);
+});
+
+test('local installs skip the whole-file digest but still verify every stored chunk', async t => {
+  const f = fixture(t), store = f.make(), data = Buffer.from('bytes');
+  const s = store.init('c_fixture', f.input('input.bin', [data]), f.dir, 2 ** 32), final = path.join(f.dir, s.name);
+  await store.chunk(s, 0, Readable.from(data));
+  fs.writeFileSync(store.part(s), 'BYTES');
+  await assert.rejects(store.install(s, final, false), /checksum/i);
+  fs.writeFileSync(store.part(s), data);
+  await store.install(s, final, false);
+  assert.equal(s.sha256, undefined, 'only remote synchronization needs the whole-file digest');
+  assert.equal(fs.readFileSync(final, 'utf8'), 'bytes');
+  await store.install(s, final);
+  assert.equal(s.sha256, hash(data), 'the default still records the digest for remote synchronization');
+  store.finish(s);
+});
+
+test('chunk initialization failure closes its file and releases the upload lock', async t => {
+  const f = fixture(t), store = f.make(), data = Buffer.from('bytes');
+  const s = store.init('c_fixture', f.input('input.bin', [data]), f.dir, 2 ** 32);
+  const open = fs.promises.open, handles = [];
+  let closed = 0;
+  fs.promises.open = async (...args) => {
+    const handle = await open(...args); handles.push(handle);
+    return {
+      truncate: async () => { throw new Error('fixture truncate failure'); },
+      close: async () => { closed++; await handle.close(); },
+    };
+  };
+  try {
+    await assert.rejects(store.chunk(s, 0, Readable.from(data)), /fixture truncate failure/);
+    assert.equal(closed, 1, 'initialization failure must immediately close the opened file');
+    assert.equal(store.busy.size, 0);
+    assert.equal(s.offset, 0);
+  } finally {
+    fs.promises.open = open;
+    for (const handle of handles) await handle.close();
+  }
+  await store.chunk(s, 0, Readable.from(data));
+  assert.equal(s.offset, data.length, 'retry must work after initialization recovers');
+});
