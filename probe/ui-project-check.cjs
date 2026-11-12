@@ -102,10 +102,10 @@ module.exports = async page => {
         const card = els.get(c.id), select = card.querySelector('[name=ex]');
         const history = select.value === 'legacy' && select.selectedOptions[0].disabled && select.selectedOptions[0].textContent.includes('legacy');
         const blocked = card.querySelector('[name=go]').disabled && card.querySelector('.feedrow input').disabled;
-        await renderDispTab(body);
+        renderConnTab(body);
         const zcodeOnly = [...body.querySelectorAll('[name=engines] option')].every(o => o.value === 'zcode') && body.querySelectorAll('.exrow').length === 1;
         const noLegacyChoice = !projectOptions().includes('value="legacy"');
-        await body.querySelector('.btn.acc').onclick();
+        await body._saveExecutors();
         const preserved = JSON.stringify(saved.executors.find(e => e.id === legacy.id)) === JSON.stringify(legacy)
           && JSON.stringify(saved.executors.find(e => e.id === mixed.id).engines) === JSON.stringify(mixed.engines);
         await saveField(c, { executor: 'local' });

@@ -433,8 +433,8 @@ module.exports = async page => {
       try {
         ST.config.executors = [executor];
         ST.config.savedExecutors = [{ ...executor, host: '192.0.2.20' }];
-        const body = document.createElement('div'); await renderDispTab(body);
-        await body.querySelector('.btn.acc').onclick();
+        const body = document.createElement('div'); renderConnTab(body);
+        await body._saveExecutors();
         const savedHost = payload?.executors?.[0]?.host;
         const pendingRestart = body.querySelector('[name=hth]').title.includes('重启');
         Object.assign(c, { status: 'interrupted', executor: executor.id, engine: 'zcode', sessionId: 'r_fixture', turnActive: false,
@@ -475,7 +475,7 @@ module.exports = async page => {
       };
       try {
         ST.config = { ...ST.config, executors: [executor], savedExecutors: [{ ...executor, port: undefined }] }; ST.executors = [health];
-        await renderDispTab(body);
+        renderConnTab(body);
         const row = body.querySelector('.exrow'), port = row.querySelector('[name=port]');
         const defaultPort = port?.value === '22' && port.type === 'number' && port.min === '1' && port.max === '65535';
         const legacyPort = !row.querySelector('[name=hth]').title.includes('重启');
@@ -486,13 +486,13 @@ module.exports = async page => {
         const fits = row.scrollWidth <= row.clientWidth + 1;
         if (port) port.value = '2222';
         row.querySelector('[name=keyPath]').value = '';
-        await body.querySelector('.btn.acc').onclick();
+        await body._saveExecutors();
         const numericPort = saved?.executors?.[0]?.port === 2222 && saved.executors[0].keyPath === '';
         let invalidPorts = !!port;
         if (port) {
           for (const value of ['', '0', '65536', '22.5']) {
             port.value = value; saved = undefined;
-            await body.querySelector('.btn.acc').onclick();
+            await body._saveExecutors();
             invalidPorts &&= saved === undefined;
           }
           port.value = '2222';
@@ -511,13 +511,13 @@ module.exports = async page => {
             && /zcode.*已核对/i.test(row.textContent);
         }
         ST.config.savedExecutors = [{ ...executor, port: 2200 }];
-        body.replaceChildren(); await renderDispTab(body);
+        body.replaceChildren(); renderConnTab(body);
         const changedPort = body.querySelector('[name=hth]').title.includes('重启');
         health = { ...health, ok: false, sshOk: false, readiness: { ok: false }, error: 'Fixture SSH failure', engineStatus: { zcode: 'unknown' } }; ST.executors = [health];
-        body.replaceChildren(); await renderDispTab(body);
+        body.replaceChildren(); renderConnTab(body);
         const failedStatus = /zcode.*检查失败/i.test(body.textContent) && body.textContent.includes('Fixture SSH failure');
         health.error = '<img src="/invalid-image" onerror="window.healthErrorExecuted = true">';
-        body.replaceChildren(); await renderDispTab(body);
+        body.replaceChildren(); renderConnTab(body);
         await new Promise(resolve => setTimeout(resolve, 0));
         const escapedError = body.textContent.includes(health.error) && !body.querySelector('[name=status] img') && !window.healthErrorExecuted;
         delete window.healthErrorExecuted;
@@ -571,13 +571,12 @@ module.exports = async page => {
         for (providers of [[], [{ providerId: 'other-provider', models: ['other-model'] }]]) {
           MODELS = providers;
           const body = document.createElement('div'); await renderDispTab(body);
-          await body.querySelector('.btn.acc').onclick();
-          results.push(saved.defaultModel.providerId === ST.config.defaultModel.providerId);
+          results.push(JSON.parse(body.querySelector('[name=dm]').value).providerId === ST.config.defaultModel.providerId && saved === undefined);
         }
         return results.every(Boolean);
       } finally { window.fetch = original; MODELS = previousModels; }
     });
-    check(missingDefaultProvider, 'dispatch settings must retain the saved provider when discovery is empty or omits it');
+    check(missingDefaultProvider, 'settings must keep showing the saved default model, unsaved, when discovery is empty or omits it');
 
     await current.evaluate(() => fetchState(true));
     const feedEdits = await current.evaluate(async () => {
@@ -633,10 +632,10 @@ module.exports = async page => {
         return original(url, options);
       };
       try {
-        const before = document.querySelectorAll('#d-body .sec:first-child .fieldrow').length;
+        const before = document.querySelectorAll('#d-body .tab-intro + .sec .fieldrow').length;
         await [...document.querySelectorAll('#d-body button')].find(button => button.textContent === '+ 字段').onclick();
         await fetchState(true);
-        const visible = document.querySelectorAll('#d-body .sec:first-child .fieldrow').length === before + 1;
+        const visible = document.querySelectorAll('#d-body .tab-intro + .sec .fieldrow').length === before + 1;
         const label = document.querySelector('#d-body [aria-label="字段标签"]'); label.value = 'Updated target label'; label.onchange();
         while (pendingBoardFields.has(board.id)) await pendingBoardFields.get(board.id);
         await fetchState(true);
@@ -802,7 +801,7 @@ module.exports = async page => {
         await fetchState(true);
         const retained = saved.length === previousFields.length + 1 && saved[0].label === 'Edited during addition';
         failNext = true; await add(); await fetchState(true);
-        const rolledBack = document.querySelectorAll('#d-body .sec:first-child .fieldrow').length === saved.length;
+        const rolledBack = document.querySelectorAll('#d-body .tab-intro + .sec .fieldrow').length === saved.length;
         const repaired = document.querySelector('#d-body [aria-label="字段标签"]'); repaired.value = 'Edited after failure'; repaired.onchange();
         while (pendingBoardFields.has(board.id)) await pendingBoardFields.get(board.id);
         await fetchState(true);

@@ -307,6 +307,57 @@ test('operator formats and ranked JSON candidates survive split chunks and final
   assert.equal((await api(app, 'PUT', '/api/config', { flagFormats: 'CTF{...}' })).status, 400);
 });
 
+test('unknown competition flag shapes are reported without any configuration', async t => {
+  const app = harness(t);
+  const hits = (text, auto = true) => Array.from(app.makeFlagWindow('', [], auto).feed(text), hit => [hit.kind, hit.value]); // the app runs in another realm
+  assert.deepEqual(hits('got DASCTF{w3lc0me_2026} and 0xGame{a1b2-c3d4}\n'), [['suspect', 'DASCTF{w3lc0me_2026}'], ['suspect', '0xGame{a1b2-c3d4}']]);
+  assert.deepEqual(hits('NSSCTF{hello world, ok}\n'), [['suspect', 'NSSCTF{hello world, ok}']], 'a flag-like prefix may carry spaces and punctuation');
+  assert.deepEqual(hits('body{margin:0} else{return} struct{uint8} \\textbf{hello} .btn{color} import{useState} x${name} d{1,3} Point{1,2}\n'), [], 'code is not reported');
+  assert.deepEqual(hits('DASCTF{w3lc0me_2026}\n', false), [], 'the operator can switch the generic shape off');
+  assert.deepEqual(hits('**FLAG:** `HGAME{ok_1234}`\n'), [['flag', 'HGAME{ok_1234}']], 'markdown around the protocol line is tolerated');
+  assert.deepEqual(hits('> FLAG：flag{full width}\n'), [['flag', 'flag{full width}']], 'a full-width colon and inner spaces are accepted');
+  assert.deepEqual(hits('FLAG: SYC{abcd} (verified against the service)\n'), [['flag', 'SYC{abcd}']], 'trailing commentary is dropped');
+  assert.deepEqual(hits('- CANDIDATE: "the quick brown fox"\n'), [['suspect', 'the quick brown fox']], 'a flag without braces may contain spaces');
+  assert.deepEqual(hits('the FLAG: inline{token_1}\n', false), [], 'an inline marker is still not a protocol line');
+
+  const c = app.add('spaced-flag');
+  await app.dispatchChallenge(c, true);
+  app.appendDelta(c, 'FLAG: flag{two words}\n'); app.turnCompleted(c);
+  assert.deepEqual(Array.from(c.candidates, x => x.value), ['flag{two words}']);
+  assert.equal((await api(app, 'POST', `/api/challenges/${c.id}/verdict`, { value: 'flag{two words}', correct: true, sessionId: c.sessionId })).status, 200);
+  assert.equal(c.flag, 'flag{two words}');
+  assert.equal((await api(app, 'PUT', '/api/config', { flagAuto: 'no' })).status, 400);
+  assert.equal((await api(app, 'PUT', '/api/config', { flagAuto: false })).status, 200);
+  assert.equal((await api(app, 'GET', '/api/state')).body.config.flagAuto, false);
+});
+
+test('the platform id stays off the prompt, out of the solver-visible notes, and drives timeline cursors', async t => {
+  const app = harness(t);
+  const created = await api(app, 'POST', '/api/challenges', { boardId: 'web', title: 'synced', platformId: '  ctf-2026/alpha-3  ', extra: { target: 'http://t/' } });
+  assert.equal(created.status, 200, JSON.stringify(created.body));
+  const c = app.store.challenges.find(x => x.id === created.body.challenge.id);
+  assert.equal(c.platformId, 'ctf-2026/alpha-3', 'the platform id is trimmed and kept on the card');
+  assert.equal(JSON.parse(fs.readFileSync(path.join(app.root, 'data', 'challenges.json'), 'utf8')).find(x => x.id === c.id).platformId, 'ctf-2026/alpha-3', 'and it is written to disk with the card');
+  assert.equal((await api(app, 'POST', '/api/challenges', { boardId: 'web', title: 'bad-platform', platformId: 'x'.repeat(201) })).status, 400);
+  assert.equal((await api(app, 'POST', '/api/challenges', { boardId: 'web', title: 'bad-platform', platformId: 'two\nlines' })).status, 400);
+  assert.ok(!app.store.challenges.some(x => x.title === 'bad-platform'), 'invalid platform ids create nothing');
+  assert.equal((await api(app, 'PUT', `/api/challenges/${c.id}`, { platformId: 5 })).status, 400);
+  assert.equal((await api(app, 'PUT', `/api/challenges/${c.id}`, { platformId: 'ctf-2026/alpha-3-v2' })).status, 200);
+  assert.equal(c.platformId, 'ctf-2026/alpha-3-v2');
+  assert.equal((await api(app, 'GET', '/api/state?logs=0')).body.challenges.find(x => x.id === c.id).platformId, 'ctf-2026/alpha-3-v2', 'the agent sees it in the state snapshot');
+
+  await app.dispatchChallenge(c, true);
+  const prompt = app.renderPrompt(c, null);
+  assert.ok(!prompt.includes('alpha-3') && !prompt.includes('ctf-2026'), 'the platform id must never reach the solving prompt');
+  assert.ok(!fs.readFileSync(path.join(app.root, 'tasks', c.dir, 'meta.json'), 'utf8').includes('alpha-3'), 'nor the notes the solver can read in its own directory');
+
+  // 时间线时间戳严格递增:同一毫秒落下的两条事件也能靠游标分出先后(MCP wait_for_events 的 since)
+  app.setStatus(c, 'idle', 'turn-completed', '');
+  app.setStatus(c, 'review', 'candidate', 'flag{x}');
+  const stamps = c.timeline.map(entry => entry.t);
+  assert.ok(stamps.length >= 4 && stamps.every((stamp, index) => !index || stamp > stamps[index - 1]), 'timeline stamps must strictly increase: ' + stamps.join());
+});
+
 test('operator correct verdict defers one writeup and returns updated state', async t => {
   const app = harness(t), c = app.add('operator-correct'), sent = [], original = app.zc.req;
   await app.dispatchChallenge(c, true);

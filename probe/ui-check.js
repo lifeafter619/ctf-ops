@@ -390,18 +390,18 @@ async (page) => {
   await page.locator('#btn-set').click();
   check(await page.locator('#drawer').getAttribute('role') === 'dialog', 'settings must expose dialog semantics');
   check(await page.locator('#drawer-x').evaluate(e => e === document.activeElement), 'opening settings must place focus inside the drawer');
-  await page.locator('[data-tab="tpl"]').focus();
+  await page.locator('[data-tab="disp"]').focus();
   await page.keyboard.press('ArrowRight');
   check(await page.locator('[data-tab="board"]').getAttribute('aria-selected') === 'true', 'settings tabs must support arrow-key navigation');
   await page.keyboard.press('Escape');
   check(!await page.locator('#drawer').isVisible(), 'Escape must close settings');
   check(await page.locator('#btn-set').evaluate(e => e === document.activeElement), 'closing settings must restore focus to its trigger');
   if (await page.locator('#drawer').isVisible()) await page.locator('#drawer-x').click();
-  let failTemplates = true, templateWrites = 0, releaseWrite;
+  let failTemplates = true, templateWrites = 0, lastTemplateWrite = null, releaseWrite;
   const writeGate = new Promise(resolve => releaseWrite = resolve);
   await page.route('**/api/templates', async route => {
     if (route.request().method() === 'PUT') {
-      templateWrites++; await writeGate;
+      templateWrites++; lastTemplateWrite = route.request().postDataJSON(); await writeGate;
       return route.fulfill({ contentType: 'application/json', body: '{"ok":true}' });
     }
     return route.fulfill({ status: failTemplates ? 503 : 200, contentType: 'application/json', body: JSON.stringify(failTemplates
@@ -414,13 +414,18 @@ async (page) => {
   failTemplates = false;
   await page.locator('#d-body').getByRole('button', { name: '重新读取' }).click();
   await page.locator('[data-tab="tpl"]').click();
-  const saveTemplates = page.getByRole('button', { name: '保存模板', exact: true });
-  await saveTemplates.click(); await page.waitForTimeout(50);
-  check(await saveTemplates.isDisabled(), 'template saving must disable its action while the request is pending');
-  await saveTemplates.evaluate(button => button.click());
-  await page.waitForTimeout(50); releaseWrite();
-  await page.waitForTimeout(100);
-  check(templateWrites === 1 && !await saveTemplates.isDisabled(), 'duplicate template submissions must be prevented and the action must recover');
+  // 自动保存:停止输入后写一次;上一份还没落地时的新改动排队,等它完成后再发——不并发、不丢最后一次改动
+  const globalPrompt = page.locator('textarea[aria-label="全局提示词"]');
+  await globalPrompt.fill('first edit'); await page.waitForTimeout(1000);
+  check(templateWrites === 1 && lastTemplateWrite.global === 'first edit', 'a template edit must save by itself once typing pauses');
+  await globalPrompt.fill('second edit'); await page.waitForTimeout(1000);
+  check(templateWrites === 1, 'a later template edit must wait for the pending save instead of racing it');
+  releaseWrite(); await page.waitForTimeout(150);
+  check(templateWrites === 2 && lastTemplateWrite.global === 'second edit', 'the queued template edit must be saved after the pending one');
+  check((await page.locator('#drawer-saved').textContent()).includes('已保存'), 'automatic saves must confirm quietly next to the drawer title');
+  await globalPrompt.fill('third edit'); await page.locator('#drawer-x').focus(); await page.waitForTimeout(150);
+  check(templateWrites === 3 && lastTemplateWrite.global === 'third edit', 'leaving a template field must save at once without waiting for the pause');
+  check(await page.locator('#d-body').getByRole('button', { name: /^保存/ }).count() === 0, 'template settings need no save button');
   await page.locator('#drawer-x').click();
   await page.unroute('**/api/templates');
   let settingsRequests = 0, releaseOldSettings;
@@ -838,7 +843,7 @@ async (page) => {
   check(await page.evaluate(() => TPL.global === 'current templates'), 'an old Template-tab response must not replace the current template object');
   await page.locator('[data-tab="sys"]').click();
   await page.route('**/api/config', route => route.fulfill({ status: 401, contentType: 'application/json', body: '{"error":"expired"}' }));
-  await page.getByRole('button', { name: '保存系统设置' }).click();
+  await page.locator('#d-body [name=rb]').fill('256'); await page.locator('#d-body [name=rb]').blur();
   await page.waitForTimeout(100);
   check(await page.locator('#boot-token').evaluate(input => input === document.activeElement), 'authentication expiry must move focus to the login token field');
   await page.keyboard.press('Tab');

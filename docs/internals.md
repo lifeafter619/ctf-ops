@@ -72,6 +72,8 @@ renderer 清空执行上下文时立即重连，心跳也确认桥接租约仍�
 - 新建题目、目录改名、删除题目和重置令牌在成功响应前同步保存；保存失败返回 507。改名失败回退目录和卡片，切换执行器的旧订阅清理等到保存结果确定；删除先保存清单再清理目录。目录回退也失败时保留现场、明确提示并重试保存，不声称跨目录与 JSON 的事务原子性或断电持久性。
 - 板块与模板先完整验证再更新，错误请求不留下部分修改。
 - 题目额外保存 `contest`（去首尾空白、最多 120 字的单行名称，空串为未分组）和 `archived`；旧记录默认未分组、未归档。`POST /api/challenges/archive` 接受 `{id, archived}` 或 `{contest, archived}`，精确匹配比赛名称，先验证全部待变更题目再同步保存；失败回退归档标记和时间线。接口重试幂等，不移动目录或移除会话。归档阻止派发、续喂和自动后续任务，恢复将原有待发送后续任务重新交给调度器；归档状态独立于解题状态。
+- 题目另有 `platformId`（至多 200 字的单行文本，可空）：上层 Agent 同步比赛平台题目时的对账标识。只存在 `challenges.json` 与状态快照里，不进 `renderPrompt`，也不写 `meta.json`（解题 Agent 读得到题目录）。已有的 `url` 字段会以「题目地址」进入提示词并被当作授权目标，不能用来存平台链接。
+- 时间线时间戳由 `timelineStamp()` 生成，全局严格递增（同一毫秒内顺延 1ms）：MCP 的 `wait_for_events` 以它为游标，快照之后落下的事件一定大于此前所有时间戳，接力轮询不漏不重。状态快照每题只带最近 8 条时间线。
 - 损坏的运行数据明确报错并停止启动，避免用空状态覆盖。
 - 未捕获异常先同步落盘全部状态再退出，防丢防抖窗口内的数据。
 
@@ -80,7 +82,7 @@ renderer 清空执行上下文时立即重连，心跳也确认桥接租约仍�
 - 文本增量来自 `session/event` 的 `model.streaming {kind:"text_delta", delta, partId}`；桥接保留公开文本的 `partId`，供消息分组及显式 flag 的行边界识别。新的文本 part 会完成上一条消息的行识别，再重置滑动窗口；系统/续喂提示不重置正在收集的前缀。必须先 `session/subscribe {sessionId, deliveryKind:"desktop-continuous"}`，不订阅收不到文本（协议实测结论）。
 - SSE 增量携带消息的起始字符偏移、类型和时间；状态快照的 `logMessages` 只包含日志尾部所需的有界消息标记。旧原生日志打开时通过 `GET /api/challenges/:id/messages` 读取最多 200 行中的公开 assistant 文本，并限制到最近 256 Ki 字符；读取期间会话或输出变化则拒绝替换实时缓冲。原始 `session.log` 保持可下载。
 - 回合边界三信号（任一即可，需去重）：`turn.completed` / `operation-event kind=turn-completed` / `state.updated reason=prompt_completed`。
-- `FLAG:` / `CANDIDATE:` 按完整行识别；最后一行没有换行时，在回合结束时补齐检测，避免流式分块截断 flag。裸 `flag{...}` 由可配正则（`flagRegex`）命中。
+- `FLAG:` / `CANDIDATE:` 按完整行识别（行首容忍 markdown 修饰与全角冒号，取值去除包裹并按需从句中取唯一的 `前缀{...}`）；最后一行没有换行时，在回合结束时补齐检测，避免流式分块截断 flag。裸 flag 命中三条通道：`flagAuto` 的内置通用形态（`前缀{...}`，前缀含 flag/ctf 时放宽内容，其余要求内容像 flag 且前缀不是代码关键字，用于压低 CSS/结构体/压缩 JS 误报）、可配正则（`flagRegex`）与额外格式（`flagFormats`，支持 `前缀{...}` 模板或完整正则），三者都只生成候选。`POST /api/flags/test` 用同一套规则试一段文本，供设置页与 MCP 的 `test_flag_format` 使用。
 - 日志缓冲每 200ms 批量落盘 `session.log`（回合中即时落盘）；空缓冲跳过题目查找，有待写日志时只构建一次题目索引。
 - 写失败保留缓冲并重试；单会话待写缓冲最多 4M 字符，超出舍弃最旧部分并提示。仍有未保存日志时不能删除题目。
 - 文本 SSE 带 `sessionId`、`streamId`、`offset`；`/api/state` 的 `logTail`、`logOffset`、`streamId` 配对用于断线恢复。偏移按 JavaScript 字符串长度计数，流标识改变时重置对应终端。
@@ -146,7 +148,7 @@ renderer 清空执行上下文时立即重连，心跳也确认桥接租约仍�
 - `SIGINT` / `SIGTERM` / `SIGHUP`（Windows 直接关闭启动窗口）均先落盘状态与日志再退出。
 - indexer 只允许触碰自己创建的 `sess_` 前缀行；写前备份到 `data/index-backups/`（30 秒内连续写入复用同一快照——索引行可由 challenges.json 重建，快照只作兜底）。备份用 SQLite `VACUUM INTO`（含已提交 WAL 数据）；备份失败跳过索引写入。
 - 下载由浏览器直接流式保存，校验当前令牌和实际文件路径；文件原路径及真实目标均须在本题目录内。
-- MCP（`mcp-server.cjs`）只是 HTTP API 的 stdio 薄代理，校验与并发保护仍在 console.js：持有它等同持有访问令牌，删除/归档/改配置/重置令牌不开放。「设置 → 接入」的导入只执行固定的本机命令（`claude` / `codex` 的用户级 mcp 配置）或打开 `ccswitch://` 深链接，参数为本机路径且经 cmd 引用规则过滤，不接受请求输入；cc-switch 的写库与同步由它自己的确认框完成。
+- MCP（`mcp-server.cjs`）只是 HTTP API 的 stdio 薄代理，校验与并发保护仍在 console.js：持有它等同持有访问令牌，可改题、归档、删除与改配置（与页面一致）。推题的幂等在 MCP 层做（同一比赛内先按 `platformId`、否则按题名匹配已有题）；附件链接由 MCP 进程下载后走普通附件上传；`wait_for_events` 每 2 秒读一次 `/api/state?logs=0` 比对时间线，最长 50 秒。「设置 → 接入」的导入只执行固定的本机命令（`claude` / `codex` 的用户级 mcp 配置）或打开 `ccswitch://` 深链接，参数为本机路径且经 cmd 引用规则过滤，不接受请求输入；cc-switch 的写库与同步由它自己的确认框完成。
 - ⚠ SQLite 的 `LIKE 'sess_%'` 中 `_` 是通配符，会连 `session_` 原生行一起命中——前缀过滤必须用 `substr(task_id,1,5)='sess_'`（2026-10-29 事故教训，已写进 console.js 注释）。
 
 ## 9. 模板升级

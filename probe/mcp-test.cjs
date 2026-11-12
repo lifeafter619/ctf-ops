@@ -43,8 +43,16 @@ test('the server completes the handshake and lists tools with schemas', async t 
   child.stdin.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n\nnot json\n');
   assert.deepEqual((await rpc('ping')).result, {});
   const { tools } = (await rpc('tools/list')).result;
-  assert.deepEqual(tools.map(tool => tool.name).sort(), ['create_contest', 'dispatch_challenge', 'get_challenge', 'get_output', 'get_status', 'judge_flag', 'list_challenges', 'list_models', 'push_challenge', 'send_message', 'stop_challenge']);
+  assert.deepEqual(tools.map(tool => tool.name).sort(), ['add_attachments', 'archive_challenges', 'create_board', 'create_contest', 'delete_board',
+    'delete_challenge', 'dispatch_challenge', 'get_challenge', 'get_config', 'get_contest', 'get_messages', 'get_output', 'get_status', 'get_templates',
+    'import_challenges', 'judge_flag', 'list_challenges', 'list_contests', 'list_models', 'push_challenge', 'remove_attachment', 'reorder_challenges', 'retry_followup',
+    'run_diagnostics', 'send_message', 'stop_challenge', 'test_flag_format', 'update_board', 'update_challenge', 'update_config', 'update_templates', 'wait_for_events']);
   for (const tool of tools) { assert.equal(tool.inputSchema.type, 'object'); assert.ok(tool.description); assert.equal(tool.run, undefined); }
+  const hints = name => tools.find(tool => tool.name === name).annotations;
+  assert.deepEqual(hints('get_contest'), { readOnlyHint: true, destructiveHint: false }, 'read-only tools are marked so clients can skip confirmation');
+  assert.deepEqual(hints('wait_for_events'), { readOnlyHint: true, destructiveHint: false });
+  assert.deepEqual(hints('import_challenges'), { readOnlyHint: false, destructiveHint: false });
+  assert.deepEqual(hints('delete_challenge'), { readOnlyHint: false, destructiveHint: true });
   assert.equal((await rpc('nope')).error.code, -32601);
   assert.equal((await rpc('tools/call', { name: 'nope' })).error.code, -32602);
   assert.equal(lines.filter(line => line.includes('-32700')).length, 1, 'malformed input gets one parse error and notifications get no reply');
@@ -96,8 +104,12 @@ test('an agent can start, stop and judge a challenge, and failures come back as 
   const judged = await call('judge_flag', { id: c.id, value: 'flag{mcp}', correct: true });
   assert.equal(judged.error, false, judged.text); assert.equal(judged.data.flag, 'flag{mcp}'); assert.equal(c.flag, 'flag{mcp}');
 
-  const duplicate = await call('push_challenge', { board: 'web', title: 'runner' });
-  assert.equal(duplicate.error, true); assert.match(duplicate.text, /题目录名已被其他题目使用/);
+  const again = await call('push_challenge', { board: 'web', title: 'runner', start: true });
+  assert.equal(again.error, false, again.text);
+  assert.deepEqual([again.data.existed, again.data.id, again.data.flag], [true, c.id, 'flag{mcp}'], 'pushing a challenge that is already there returns it untouched');
+  assert.equal(app.store.challenges.length, 1, 'a repeated push creates nothing');
+  const clash = await call('push_challenge', { board: 'web', title: 'Runner', contest: 'Other Cup' });
+  assert.equal(clash.error, true); assert.match(clash.text, /未分组里的题目重名.*Runner \(Other Cup\)/, 'a title taken by another competition gets a rename suggestion');
   for (const [name, args, pattern] of [
     ['push_challenge', { board: 'nope', title: 'x' }, /板块/], ['push_challenge', { board: 'web' }, /title/],
     ['push_challenge', { board: 'web', title: 'relative', attachments: ['relative.bin'] }, /绝对路径/],
@@ -188,6 +200,182 @@ test('an agent polls the full solving output by offset and sees alerts and stall
   assert.equal(flagged.alert, 'dispatch-failed · 桌面未连接');
   assert.equal(flagged.running, true);
   assert.deepEqual(flagged.stall, { kind: 'silent', since: new Date(1700000000000).toISOString() });
+});
+
+test('an agent sees every competition and challenge in it, and the full page-side toolbox', async t => {
+  const { app, call } = await setup(t);
+  const push = (title, extra = {}) => call('push_challenge', { board: 'web', title, ...extra });
+  const one = (await push('one', { desc: 'd'.repeat(2500), target: 'http://t/', contest: 'Cup' })).data;
+  const two = (await push('two', { contest: 'Cup' })).data;
+  await push('loose');
+  await call('create_contest', { name: 'Empty Cup' });
+
+  const contests = (await call('list_contests', {})).data;
+  assert.deepEqual(contests, [{ name: 'Empty Cup', total: 0, archived: 0, solved: 0, review: 0, running: 0 },
+    { name: 'Cup', total: 2, archived: 0, solved: 0, review: 0, running: 0 },
+    { name: '', ungrouped: true, total: 1, archived: 0, solved: 0, review: 0, running: 0 }]);
+  assert.deepEqual((await call('list_contests', { includeEmpty: false })).data.map(row => row.name), ['Cup', '']);
+
+  const cup = await call('get_contest', { name: 'Cup' });
+  assert.equal(cup.error, false, cup.text);
+  assert.equal(cup.data.total, 2);
+  assert.deepEqual(cup.data.challenges.map(c => c.title), ['one', 'two']);
+  assert.equal(cup.data.challenges[0].board, 'Web'); assert.equal(cup.data.challenges[0].extra.target, 'http://t/');
+  assert.equal(cup.data.challenges[0].desc.length, 2000); assert.equal(cup.data.challenges[0].descTruncated, true);
+  assert.equal((await call('get_contest', { name: 'Cup', details: false })).data.challenges[0].desc, undefined);
+  assert.equal((await call('get_contest', { name: '' })).data.challenges[0].title, 'loose', 'an empty name means the ungrouped bucket');
+  assert.match((await call('get_contest', { name: 'Nope' })).text, /list_contests/);
+
+  // 改题 / 附件 / 排序 / 归档 / 删除
+  const renamed = await call('update_challenge', { id: one.id, title: 'one renamed', contest: 'Empty Cup', target: 'http://new/', board: 'misc' });
+  assert.equal(renamed.error, false, renamed.text);
+  const c = app.store.challenges.find(x => x.id === one.id);
+  assert.equal(c.title, 'one renamed'); assert.equal(c.contest, 'Empty Cup'); assert.equal(c.extra.target, 'http://new/');
+  assert.equal(c.boardId, 'misc'); assert.equal(renamed.data.board, 'Misc'); assert.equal(c.dir, 'one renamed', 'the directory follows the new title');
+  assert.match((await call('update_challenge', { id: one.id })).text, /没有要修改/);
+  assert.equal((await call('update_challenge', { id: one.id, mode: 'nope' })).error, true);
+  assert.equal((await call('update_templates', { global: 5 })).error, true);
+  assert.equal((await call('update_board', { board: 'misc', order: 99 })).error, true);
+  assert.equal((await call('update_board', { board: 'misc', fields: [{ key: '1bad' }] })).error, true);
+  assert.match((await call('delete_challenge', { id: two.id, confirmTitle: 'one renamed' })).text, /题名不匹配/);
+  assert.ok(app.store.challenges.some(x => x.id === two.id), 'a wrong confirmation deletes nothing');
+
+  const file = path.join(app.root, 'extra.bin'); fs.writeFileSync(file, Buffer.from([7, 8]));
+  const added = await call('add_attachments', { id: two.id, paths: [file] });
+  assert.equal(added.error, false, added.text); assert.deepEqual(added.data.attachments, [{ name: 'extra.bin', size: 2 }]);
+  assert.equal((await call('add_attachments', { id: two.id, paths: [] })).error, true);
+  assert.deepEqual((await call('remove_attachment', { id: two.id, name: 'extra.bin' })).data.attachments, []);
+  assert.match((await call('remove_attachment', { id: two.id, name: 'extra.bin' })).text, /没有此附件/);
+
+  const loose = app.store.challenges.find(x => x.title === 'loose');
+  assert.deepEqual((await call('reorder_challenges', { ids: [loose.id, two.id] })).data, { ok: true });
+  assert.match((await call('reorder_challenges', { ids: ['nope'] })).text, /id 非法/);
+  assert.equal((await call('archive_challenges', { contest: 'Cup' })).data.changed, 1);
+  assert.equal((await call('list_challenges', { archived: true })).data.length, 1);
+  assert.match((await call('archive_challenges', {})).text, /二选一/);
+  assert.equal((await call('archive_challenges', { id: two.id, archived: false })).data.changed, 1);
+  assert.equal((await call('list_challenges', {})).data.length, 3, 'restoring puts it back in the active list');
+  assert.equal((await call('delete_challenge', { id: two.id, confirmTitle: 'two', purgeDirectory: true })).data.deleted, true);
+  assert.ok(!app.store.challenges.some(x => x.id === two.id));
+  assert.ok(!fs.existsSync(path.join(app.root, 'tasks', 'two')), 'purgeDirectory removes the workspace');
+
+  // 会话消息
+  const runner = (await push('chatty', { start: true })).data;
+  const chat = app.store.challenges.find(x => x.id === runner.id);
+  assert.equal((await call('get_messages', { id: runner.id })).error, true, 'a live turn keeps its output channel');
+  app.turnCompleted(chat); app.flushAllLogs(); app.sessions.delete(chat.sessionId);
+  app.zc.req = async (method, params) => method === 'session/messages' ? { result: { messages: [
+    { info: { id: 'm1', role: 'assistant' }, parts: [{ type: 'text', text: 'first reply' }] },
+    { info: { id: 'm2', role: 'assistant' }, parts: [{ type: 'text', text: 'second reply' }] },
+  ] } } : { result: {} };
+  const history = await call('get_messages', { id: runner.id, limit: 1 });
+  assert.equal(history.error, false, history.text); assert.deepEqual(history.data.messages.map(m => m.text), ['second reply']);
+  chat.pendingAction = { kind: 'writeup', status: 'failed', revision: chat.verdictRevision, error: 'desktop closed' };
+  assert.equal((await call('retry_followup', { id: runner.id, action: 'nope' })).error, true);
+  assert.equal((await call('retry_followup', { id: runner.id, action: 'reconcile' })).error, false);
+  chat.pendingAction = null;
+  assert.match((await call('retry_followup', { id: runner.id })).text, /没有待处理/);
+
+  // 板块 / 模板 / 配置 / 自检
+  const board = (await call('create_board', { name: 'Malbio' })).data;
+  assert.equal(board.name, 'Malbio'); assert.ok(board.id);
+  assert.equal((await call('update_board', { board: 'Malbio', visible: false, fields: [{ key: 'sample', label: '样本', required: true }] })).data.visible, false);
+  assert.equal((await call('get_status', {})).data.boards.some(b => b.id === board.id), false, 'a hidden board stays out of the entry list');
+  assert.equal((await call('delete_board', { board: 'Malbio' })).data.deleted, board.id);
+  const tpl = await call('get_templates', { board: 'web' });
+  assert.ok(tpl.data.global.includes('{{描述}}') || tpl.data.global.length > 0); assert.ok(Array.isArray(tpl.data.variants));
+  assert.equal((await call('update_templates', { board: 'web', variants: [{ id: 'fast', name: '快解', body: 'x' }] })).data.changed[0], 'web');
+  assert.equal((await call('get_templates', { board: 'web' })).data.variants[0].id, 'fast');
+  assert.equal((await call('update_templates', { variants: [] })).error, true, 'variants need a board');
+  const config = await call('get_config', {});
+  assert.equal(config.data.token, undefined); assert.equal(config.data.tokenMasked, undefined);
+  assert.equal(config.data.flagAuto, true);
+  const updated = await call('update_config', { settings: { maxConcurrent: 2, flagFormats: ['XCTF{...}'], flagAuto: true } });
+  assert.equal(updated.error, false, updated.text); assert.deepEqual(updated.data.updated, ['maxConcurrent', 'flagFormats', 'flagAuto']);
+  assert.equal(app.store.config.maxConcurrent, 2);
+  assert.match((await call('update_config', { settings: { token: 'x' } })).text, /不支持的配置项/);
+  assert.match((await call('update_config', {})).text, /settings/);
+  assert.equal((await call('update_config', { settings: { defaultModel: { providerId: 'nope', modelId: 'x' } } })).error, true);
+  assert.deepEqual((await call('test_flag_format', { text: 'the flag is DASCTF{abc_1234} ok' })).data.hits, ['DASCTF{abc_1234}']);
+  assert.deepEqual((await call('test_flag_format', { text: 'FLAG: zzuctf{no_braces_needed}\n' })).data.hits, ['zzuctf{no_braces_needed}']);
+  assert.equal((await call('test_flag_format', { text: '' })).error, true);
+  assert.equal((await call('run_diagnostics', {})).error, false);
+  assert.equal((await call('run_diagnostics', { executor: 'nope' })).error, true);
+});
+
+test('an upper-layer agent syncs a platform challenge list idempotently and follows events', async t => {
+  const { app, call } = await setup(t);
+  // 比赛平台的附件下载:要登录态,没带 Cookie 时回 200 的登录页
+  const platform = require('node:http').createServer((req, res) => {
+    if (req.headers.cookie !== 'session=abc') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end('<html>login</html>'); }
+    if (req.url === '/files/7') { res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Disposition': 'attachment; filename="chall src.zip"' }); return res.end(Buffer.from([80, 75, 3, 4])); }
+    res.writeHead(200, { 'Content-Type': 'application/octet-stream' }); res.end(Buffer.from([9]));
+  });
+  await new Promise(resolve => platform.listen(0, '127.0.0.1', resolve));
+  t.after(() => platform.close());
+  const base = 'http://127.0.0.1:' + platform.address().port, login = { Cookie: 'session=abc' };
+
+  const list = [
+    { board: 'Web', title: 'alpha', platformId: '101', desc: 'login form', target: 'http://10.0.0.9/', attachments: [base + '/files/7', base + '/dl/task.bin?token=1'] },
+    { board: 'crypto', title: 'beta', platformId: '102' },
+    { board: 'Reverse Engineering', title: 'gamma', platformId: '103' },
+  ];
+  const first = await call('import_challenges', { contest: 'Sync Cup', attachmentHeaders: login, challenges: list });
+  assert.equal(first.error, false, first.text);
+  assert.deepEqual([first.data.created, first.data.existed, first.data.failed], [2, 0, 1]);
+  assert.match(first.data.results[2].error, /可用：.*Reverse/, 'an unknown category lists the boards to map it to');
+  const alpha = app.store.challenges.find(c => c.title === 'alpha');
+  assert.deepEqual([alpha.contest, alpha.platformId, alpha.status, alpha.extra.target], ['Sync Cup', '101', 'draft', 'http://10.0.0.9/']);
+  assert.deepEqual(alpha.attachments.map(a => a.origName).join(), 'chall src.zip,task.bin', 'download names come from the response header, then from the link');
+  assert.deepEqual([...fs.readFileSync(path.join(app.root, 'tasks', alpha.dir, 'chall src.zip'))], [80, 75, 3, 4], 'downloaded bytes arrive intact');
+  assert.ok(!fs.readFileSync(path.join(app.root, 'tasks', alpha.dir, 'meta.json'), 'utf8').includes('101'), 'the platform id stays out of the directory the solver reads');
+
+  // 平台改了题名、分类映射也修好了:重推整份列表只补上缺的那一道
+  list[0].title = 'alpha v2'; list[2].board = 'reverse';
+  const second = await call('import_challenges', { contest: 'Sync Cup', attachmentHeaders: login, challenges: list });
+  assert.deepEqual([second.data.created, second.data.existed, second.data.failed], [1, 2, 0], second.text);
+  assert.deepEqual([second.data.results[0].id, second.data.results[0].title, second.data.results[0].existed], [alpha.id, 'alpha', true], 'the platform id finds the challenge again after a rename');
+  assert.equal(second.data.results[0].attachments.map(a => a.name).join(), 'chall src.zip,task.bin');
+  assert.equal(app.store.challenges.filter(c => c.contest === 'Sync Cup').length, 3, 'a repeated import creates no duplicates');
+  assert.equal((await call('get_contest', { name: 'Sync Cup' })).data.challenges[1].platformId, '102', 'the competition view maps cards back to platform challenges');
+
+  // 页面上手建的同名题被认领并补上平台标识;没带登录态的附件链接不会把登录页存成附件
+  await call('push_challenge', { board: 'web', title: 'manual', contest: 'Sync Cup' });
+  const adopted = await call('push_challenge', { board: 'web', title: 'manual', contest: 'Sync Cup', platformId: '200' });
+  assert.deepEqual([adopted.data.existed, adopted.data.platformId], [true, '200'], adopted.text);
+  assert.equal(app.store.challenges.find(c => c.title === 'manual').platformId, '200');
+  const walled = await call('push_challenge', { board: 'web', title: 'walled', contest: 'Sync Cup', attachments: [base + '/files/7'] });
+  assert.equal(walled.error, true); assert.match(walled.text, /题目已建为草稿.*未登录/);
+  assert.equal(app.store.challenges.find(c => c.title === 'walled').attachments.length, 0);
+  const patched = await call('add_attachments', { id: app.store.challenges.find(c => c.title === 'walled').id, paths: [base + '/files/7'], attachmentHeaders: login });
+  assert.equal(patched.data.attachments[0].name, 'chall src.zip', patched.text);
+  assert.equal((await call('update_challenge', { id: alpha.id, platformId: 'p-101' })).data.platformId, 'p-101');
+  assert.equal((await call('update_challenge', { id: alpha.id, platformId: 'x'.repeat(201) })).error, true);
+  assert.match((await call('import_challenges', { challenges: [] })).text, /非空数组/);
+  assert.match((await call('push_challenge', { board: 'web', title: 'hdr', attachmentHeaders: { Cookie: 5 } })).text, /attachmentHeaders/);
+  assert.ok(!app.store.challenges.some(c => c.title === 'hdr'));
+  assert.equal((await call('get_status', {})).data.maxConcurrent, app.store.config.maxConcurrent);
+
+  // 动态:开跑后解题 Agent 报出候选 flag,等待中的调用随即返回;cursor 接力不漏不重
+  const beta = app.store.challenges.find(c => c.title === 'beta');
+  const idle = await call('wait_for_events', { timeoutSeconds: 0 });
+  assert.equal(idle.error, false, idle.text); assert.deepEqual([idle.data.timedOut, idle.data.changed.length], [true, 0]);
+  assert.equal((await call('dispatch_challenge', { id: beta.id })).error, false);
+  const started = await call('wait_for_events', { since: idle.data.cursor, timeoutSeconds: 0 });
+  assert.deepEqual([started.data.changed.length, started.data.changed[0].title, started.data.changed[0].running], [1, 'beta', true], started.text);
+  const waiting = call('wait_for_events', { since: started.data.cursor, contest: 'Sync Cup', timeoutSeconds: 20 });
+  await new Promise(resolve => setTimeout(resolve, 300));
+  app.appendDelta(beta, 'FLAG: flag{sync}\n');
+  const woke = await waiting;
+  assert.deepEqual([woke.data.timedOut, woke.data.changed.length, woke.data.changed[0].platformId], [false, 1, '102'], woke.text);
+  assert.deepEqual(woke.data.changed[0].events, ['candidate: flag{sync}']);
+  assert.deepEqual(woke.data.changed[0].candidates.map(x => x.value + ' ' + x.verdict), ['flag{sync} pending']);
+  assert.equal((await call('wait_for_events', { since: woke.data.cursor, contest: 'Sync Cup', timeoutSeconds: 0 })).data.timedOut, true, 'nothing is reported twice');
+  assert.equal((await call('judge_flag', { id: beta.id, value: 'flag{sync}', correct: true })).data.flag, 'flag{sync}');
+  const judged = await call('wait_for_events', { since: woke.data.cursor, timeoutSeconds: 0 });
+  assert.ok(judged.data.changed[0].events.includes('flag-correct: flag{sync}'), judged.text); assert.equal(judged.data.changed[0].flag, 'flag{sync}');
+  assert.equal((await call('wait_for_events', { since: idle.data.cursor, contest: 'Elsewhere', timeoutSeconds: 0 })).data.timedOut, true);
+  assert.match((await call('wait_for_events', { timeoutSeconds: 99 })).text, /0 到 50/);
 });
 
 test('a wrong token or an unreachable console is reported without crashing the server', async t => {

@@ -46,6 +46,10 @@ body{background:var(--bg0);color:var(--tx);font:14px/1.5 var(--sans);overflow:hi
 ::selection{background:var(--ring)}
 button{font:inherit;color:inherit;background:none;border:0;cursor:pointer}
 input,textarea,select{font:inherit;color:var(--tx);background:var(--bg2);border:1px solid var(--line2);border-radius:6px;padding:6px 10px;outline:0;width:100%;min-width:0;min-height:34px}
+/* 所有下拉统一外观:去掉系统原生箭头,换成同一个自绘箭头(配合 #combo-pop 弹层) */
+select,.combo-input{appearance:none;-webkit-appearance:none;padding-right:30px;background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='11' height='11' viewBox='0 0 11 11'%3E%3Cpath d='M2 4l3.5 3.5L9 4' fill='none' stroke='%2371717a' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");background-repeat:no-repeat;background-position:right 9px center;background-size:11px 11px;cursor:pointer;text-overflow:ellipsis}
+select:disabled,.combo-input:disabled{cursor:not-allowed;opacity:.6}
+select[multiple]{appearance:auto;-webkit-appearance:auto;background-image:none;padding-right:10px}
 input:focus,textarea:focus,select:focus{border-color:var(--focus);box-shadow:0 0 0 3px var(--ring)}
 input[type="checkbox"]{width:16px;min-height:16px;accent-color:var(--tx);flex:none}
 .checkrow{display:flex;align-items:center;gap:8px;cursor:pointer}
@@ -109,7 +113,7 @@ body.resizing{cursor:col-resize;user-select:none}
 .cmp-h h2{font-size:15px;font-weight:700}
 .cmp-h .checkrow{margin-left:auto;font-size:12px;color:var(--dim)}
 .cat-chips{display:flex;flex-wrap:wrap;gap:6px}
-.cat-chips:empty::before{content:"没有可用题型，请在设置 → 板块中添加或显示";font-size:12px;color:var(--c-failed)}
+.cat-chips:empty::before{content:"没有可用题型，请在设置 → 题型中添加或显示";font-size:12px;color:var(--c-failed)}
 .cat-chips button,.contest-choices button{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--line2);border-radius:999px;padding:3px 10px 3px 12px;min-height:30px;font-size:13px;font-weight:600;color:var(--dim);background:var(--bg1)}
 .cat-chips button:hover,.contest-choices button:hover{color:var(--tx);border-color:var(--tx)}
 .cat-chips button[aria-checked="true"],.contest-choices button[aria-pressed="true"]{background:var(--acc);border-color:var(--acc);color:var(--acc-ink)}
@@ -124,8 +128,6 @@ body.resizing{cursor:col-resize;user-select:none}
 .dropzone:hover{border-color:var(--tx);color:var(--tx)}
 .qcard.drag .dropzone,body.file-drag #composer .dropzone{border-style:solid;border-color:var(--focus);color:var(--focus);background:var(--ring)}
 .q-config{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px 10px;padding-top:12px;border-top:1px solid var(--line)}
-.q-config .model-field{grid-column:1/-1}
-.q-config .contest-field{grid-column:1/-1}
 .q-config .fld>label{font-weight:500}
 .q-actions{display:flex;gap:8px;position:sticky;bottom:0;z-index:1;margin:0 -20px;padding:10px 20px;background:var(--bg1);border-top:1px solid var(--line)}
 .q-actions .btn{min-height:42px}
@@ -305,16 +307,46 @@ details.adv summary:hover,details.tline summary:hover{color:var(--tx)}
 #drawer.open{transform:none;visibility:visible}
 #drawer .d-h{display:flex;align-items:center;padding:14px 18px;border-bottom:1px solid var(--line);gap:6px}
 #drawer .d-h b{font-size:15px}
+#drawer-saved{flex:1;font-size:12.5px;color:var(--c-solved);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 #drawer .d-tabs{display:flex;gap:4px;padding:8px 14px;border-bottom:1px solid var(--line)}
-#drawer .d-tabs button{flex:1;padding:6px 10px;border-radius:6px;font-size:13px;color:var(--dim)}
+#drawer .d-tabs button{flex:1;padding:6px 4px;white-space:nowrap;border-radius:6px;font-size:13px;color:var(--dim)}
 #drawer .d-tabs button:hover{background:var(--bg3);color:var(--tx)}
 #drawer .d-tabs button.on{background:var(--bg3);color:var(--tx);font-weight:700}
 #drawer .d-b{flex:1;overflow-y:auto;padding:16px 18px;display:flex;flex-direction:column;gap:14px}
 .d-content{display:flex;flex-direction:column;gap:14px}
 #drawer-backdrop{position:fixed;inset:0;background:rgba(0,0,0,.3);z-index:39}
+
+/* ---------- 统一下拉弹层(#combo-pop) ---------- */
+.combo-pop{position:fixed;z-index:45;background:var(--bg1);border:1px solid var(--line2);border-radius:10px;box-shadow:0 12px 32px #0003;padding:6px;display:flex;flex-direction:column;gap:5px;max-height:min(380px,62vh)}
+.combo-pop[hidden]{display:none}
+.combo-q{min-height:30px;padding:4px 8px;font-size:13px}
+.combo-list{overflow-y:auto;display:flex;flex-direction:column;gap:1px;min-height:0}
+.combo-opt{display:flex;align-items:baseline;gap:8px;width:100%;text-align:left;padding:7px 8px;border-radius:6px;font-size:13px;line-height:1.35;color:var(--tx);background:none;border:0;cursor:pointer;overflow-wrap:anywhere}
+.combo-opt:hover{background:var(--bg3)}
+.combo-opt[aria-disabled="true"]{color:var(--faint);cursor:default;background:none}
+.combo-opt[data-active="true"]{background:var(--bg3);box-shadow:inset 0 0 0 1.5px var(--focus)}
+.combo-opt[data-on="true"]::after{content:"✓";margin-left:auto;color:var(--c-solved)}
+.combo-g{padding:7px 8px 2px;font-size:11.5px;color:var(--faint);border-top:1px solid var(--line);margin-top:3px}
+.combo-g:first-child{border-top:0;padding-top:2px;margin-top:0}
+.combo-note{padding:7px 8px;font-size:12px;line-height:1.5;color:var(--dim);background:var(--bg3);border-radius:6px}
+.combo-note b{color:var(--tx)}
 .sec{border:1px solid var(--line);border-radius:10px;padding:14px;display:flex;flex-direction:column;gap:10px}
 .sec>.sec-t{font-size:13px;font-weight:700;display:flex;align-items:center;gap:8px}
 .sec>.sec-t .rt{margin-left:auto}
+.sec.keys{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+.sec.keys>.sec-t,.sec.keys>.hint,.sec.keys>button{grid-column:1/-1}
+.sec.keys>button{justify-self:start}
+.tab-intro{font-size:12.5px;line-height:1.6;color:var(--dim)}
+.tab-intro b{color:var(--tx);font-weight:600}
+.flag-chips{display:flex;flex-wrap:wrap;gap:6px}
+.flag-chip{display:inline-flex;align-items:center;gap:6px;max-width:100%;min-height:28px;padding:3px 6px 3px 10px;border:1px solid var(--line2);border-radius:999px;background:var(--bg0)}
+.flag-chip code{font:600 12.5px var(--mono);overflow-wrap:anywhere}
+.flag-chip small{font-size:11px;color:var(--faint)}
+.flag-chip.builtin{background:var(--bg3);padding-right:10px}
+.flag-chip.off code{text-decoration:line-through;color:var(--faint)}
+.chip-x{flex:none;min-width:20px;height:20px;padding:0 5px;border-radius:999px;font-size:11px;line-height:1;color:var(--faint)}
+.chip-x:hover{background:var(--bg3);color:var(--tx)}
+.flag-chip.builtin .chip-x{border:1px solid var(--line2);margin-right:-4px}
 .varitem{border:1px solid var(--line);border-radius:8px;padding:10px;display:flex;flex-direction:column;gap:8px;background:var(--bg0)}
 .varitem .vh{display:flex;gap:6px;align-items:center}
 .varitem textarea{font:12px/1.5 var(--mono);min-height:100px}
@@ -420,10 +452,10 @@ details.adv summary:hover,details.tline summary:hover{color:var(--tx)}
       <div class="attrow"></div>
       <div class="upload-progress" role="status" hidden></div>
       <div class="q-config">
-        <div class="fld contest-field"><label>所属比赛 <span class="hint">可选 · 输入名称或选择已有比赛</span></label><input name="contest" list="contest-names" maxlength="120" placeholder="未分组" autocomplete="off"></div>
+        <div class="fld contest-field"><label>所属比赛</label><input class="combo-input" name="contest" maxlength="120" placeholder="未分组" autocomplete="off" title="选择已有比赛，或直接输入新比赛名称"></div>
+        <div class="fld model-field"><label>模型</label><select name="qmodel"></select></div>
         <div class="fld"><label>解题项目</label><select name="executor"></select></div>
         <div class="fld"><label>解题方式</label><select name="variant"></select></div>
-        <div class="fld model-field"><label>模型</label><select name="qmodel"></select></div>
       </div>
       <div class="q-actions"><button class="btn ghost" name="go" title="Ctrl+S">仅保存</button><button class="btn acc" name="start" title="Enter">创建并开跑</button></div>
       <div class="entry-tip"></div>
@@ -473,12 +505,16 @@ details.adv summary:hover,details.tline summary:hover{color:var(--tx)}
   <div class="error-dialog-actions"><button class="btn ghost" id="contest-none">不分组</button></div>
 </dialog>
 <aside id="drawer" role="dialog" aria-modal="true" aria-labelledby="drawer-title" tabindex="-1">
-  <div class="d-h"><b id="drawer-title" style="flex:1">设置</b><button class="x" id="drawer-x" aria-label="关闭设置">✕</button></div>
+  <div class="d-h"><b id="drawer-title">设置</b><span id="drawer-saved" role="status" aria-live="polite"></span><button class="x" id="drawer-x" aria-label="关闭设置">✕</button></div>
   <div class="d-tabs" role="tablist" aria-label="设置分类">
-    <button id="tab-tpl" data-tab="tpl" role="tab" aria-controls="d-body" aria-selected="true" class="on">模板</button><button id="tab-board" data-tab="board" role="tab" aria-controls="d-body" aria-selected="false" tabindex="-1">板块</button>
-    <button id="tab-disp" data-tab="disp" role="tab" aria-controls="d-body" aria-selected="false" tabindex="-1">派发</button><button id="tab-mcp" data-tab="mcp" role="tab" aria-controls="d-body" aria-selected="false" tabindex="-1">接入</button><button id="tab-sys" data-tab="sys" role="tab" aria-controls="d-body" aria-selected="false" tabindex="-1">系统</button>
+    <button id="tab-disp" data-tab="disp" role="tab" aria-controls="d-body" aria-selected="true" class="on" title="Flag 识别、默认模型、并行数">常用</button>
+    <button id="tab-board" data-tab="board" role="tab" aria-controls="d-body" aria-selected="false" tabindex="-1" title="题型及其录入栏">题型</button>
+    <button id="tab-tpl" data-tab="tpl" role="tab" aria-controls="d-body" aria-selected="false" tabindex="-1" title="派发给解题 Agent 的提示词">提示词</button>
+    <button id="tab-conn" data-tab="conn" role="tab" aria-controls="d-body" aria-selected="false" tabindex="-1" title="派发自检与远程机器">连接</button>
+    <button id="tab-mcp" data-tab="mcp" role="tab" aria-controls="d-body" aria-selected="false" tabindex="-1" title="让其他 Agent 通过 MCP 操作控制台">接入</button>
+    <button id="tab-sys" data-tab="sys" role="tab" aria-controls="d-body" aria-selected="false" tabindex="-1" title="令牌、快捷键、端口与路径">系统</button>
   </div>
-  <div class="d-b" id="d-body" role="tabpanel" aria-labelledby="tab-tpl"></div>
+  <div class="d-b" id="d-body" role="tabpanel" aria-labelledby="tab-disp"></div>
 </aside>
 
 <div id="boot"><div class="bx">
@@ -488,6 +524,7 @@ details.adv summary:hover,details.tline summary:hover{color:var(--tx)}
   <button class="btn acc" id="boot-go">进入</button>
 </div></div>
 
+<div id="combo-pop" class="combo-pop" hidden></div>
 <div id="toasts" aria-live="polite" aria-relevant="additions"></div>
 
 <script>
@@ -530,6 +567,139 @@ function setFormBusy(form, busy) {
   form.querySelectorAll('input,textarea,select,button').forEach(control => control.disabled = busy);
   form.querySelectorAll('.dropzone').forEach(zone => { zone.tabIndex = busy ? -1 : 0; zone.setAttribute('aria-disabled', String(busy)); });
 }
+
+/* ================= 统一下拉 ================= */
+// 页面上所有下拉(原生 select 与比赛输入框)共用 #combo-pop 这一个弹层:外观一致,选项多时可输入筛选。
+// select 仍是真实控件——取值、change 事件、禁用态都不变,这里只接管"点开";触屏设备保留系统原生选择器。
+const comboPop = $('#combo-pop');
+let combo = null; // { anchor, items, pick, note, query, active }
+const comboFine = () => matchMedia('(pointer:fine)').matches;
+const comboOptions = () => [...comboPop.querySelectorAll('.combo-opt:not([aria-disabled])')];
+const fireChange = control => { for (const type of ['input', 'change']) control.dispatchEvent(new Event(type, { bubbles: true })); };
+function openCombo(anchor, { items, pick, note, search = false }) {
+  closeCombo();
+  combo = { anchor, items, pick, note, query: '', active: -1 };
+  comboPop.replaceChildren();
+  if (search) {
+    const q = el('input', 'combo-q'); q.type = 'search'; q.placeholder = '输入关键字筛选'; q.autocomplete = 'off'; q.setAttribute('aria-label', '筛选选项');
+    q.oninput = () => { combo.query = q.value; combo.active = -1; renderCombo(); };
+    comboPop.append(q);
+  }
+  const list = el('div', 'combo-list'); list.setAttribute('role', 'listbox');
+  comboPop.append(list); comboPop.hidden = false;
+  anchor.setAttribute('aria-expanded', 'true');
+  renderCombo();
+  if (search) comboPop.querySelector('.combo-q').focus({ preventScroll: true });
+}
+function closeCombo(refocus) {
+  if (!combo) return;
+  const { anchor } = combo; combo = null;
+  comboPop.hidden = true; comboPop.replaceChildren(); anchor.removeAttribute('aria-expanded');
+  if (refocus && anchor.isConnected) anchor.focus({ preventScroll: true });
+}
+function renderCombo() {
+  const needle = combo.query.trim().toLowerCase(), rows = [];
+  let group = '', header = null;
+  for (const item of combo.items) {
+    if (item.group != null) { group = item.group.toLowerCase(); header = item; continue; }
+    if (needle && !item.label.toLowerCase().includes(needle) && !group.includes(needle)) continue;
+    if (header) { rows.push(header); header = null; }
+    rows.push(item);
+  }
+  const list = comboPop.querySelector('.combo-list');
+  list.replaceChildren(...rows.map(row => {
+    if (row.group != null) return el('div', 'combo-g', esc(row.group));
+    const option = el('div', 'combo-opt', esc(row.label)); option.setAttribute('role', 'option'); option._item = row;
+    if (row.disabled) option.setAttribute('aria-disabled', 'true');
+    if (row.on) { option.dataset.on = 'true'; option.setAttribute('aria-selected', 'true'); }
+    return option;
+  }));
+  const note = combo.note?.(combo.query) || (rows.length ? '' : '没有匹配的选项');
+  if (note) list.append(el('div', 'combo-note', note));
+  // 贴着控件展开;下方放不下且上方更宽裕时向上展开
+  const rect = combo.anchor.getBoundingClientRect(), width = Math.min(Math.max(rect.width, 220), innerWidth - 16);
+  const below = innerHeight - rect.bottom - 12, above = rect.top - 12, up = below < 200 && above > below;
+  Object.assign(comboPop.style, { width: width + 'px', left: Math.max(8, Math.min(rect.left, innerWidth - width - 8)) + 'px',
+    maxHeight: Math.max(120, Math.min(380, up ? above : below)) + 'px',
+    top: up ? '' : rect.bottom + 4 + 'px', bottom: up ? innerHeight - rect.top + 4 + 'px' : '' });
+  markCombo();
+}
+function markCombo() {
+  comboOptions().forEach((option, index) => {
+    if (index !== combo.active) { delete option.dataset.active; return; }
+    option.dataset.active = 'true'; option.scrollIntoView({ block: 'nearest' });
+  });
+}
+function chooseCombo(item) {
+  const { anchor, pick } = combo;
+  closeCombo(true);
+  if (anchor.isConnected) pick(item.value);
+}
+// 收起的下拉会截断长选项:悬停时用完整文字作提示(已有说明性 title 的不覆盖)
+document.addEventListener('mouseover', e => {
+  const select = e.target;
+  if (select.tagName !== 'SELECT' || (select.title && select.dataset.autoTitle === undefined)) return;
+  select.title = select.selectedOptions[0]?.textContent || ''; select.dataset.autoTitle = '';
+});
+function openSelectCombo(select) {
+  const item = option => ({ value: option.value, label: option.textContent, disabled: option.disabled, on: option.selected });
+  const items = [...select.children].flatMap(node => node.tagName === 'OPTGROUP' ? [{ group: node.label }, ...[...node.children].map(item)] : [item(node)]);
+  const choices = items.filter(entry => entry.group == null && !entry.disabled);
+  openCombo(select, { items, search: choices.length > 8, pick: value => { if (select.value !== value) { select.value = value; fireChange(select); } } });
+  combo.active = choices.findIndex(entry => entry.on); markCombo();
+}
+// 比赛输入框:点开列出全部比赛,打字后按名称筛选;不在列表里的名称就是新比赛
+function openContestCombo(input, query = '') {
+  if (!ST) return;
+  const names = contestNames(), current = input.value.trim();
+  openCombo(input, { items: [{ value: '', label: '未分组', on: !current }, ...names.map(name => ({ value: name, label: name, on: name === current }))],
+    pick: value => { input.value = value; fireChange(input); },
+    note: text => { const name = text.trim(); return name && !names.includes(name) ? `新比赛 <b>${esc(name)}</b> · 保存题目时自动创建` : ''; } });
+  if (query) { combo.query = query; renderCombo(); }
+}
+comboPop.addEventListener('mousedown', e => { if (!e.target.matches('.combo-q')) e.preventDefault(); }); // 点选项不让控件失焦
+comboPop.addEventListener('click', e => { const option = e.target.closest('.combo-opt:not([aria-disabled])'); if (option) chooseCombo(option._item); });
+document.addEventListener('mousedown', e => { if (combo && e.target !== combo.anchor && !comboPop.contains(e.target)) closeCombo(); }, true);
+document.addEventListener('mousedown', e => {
+  if (e.button || e.defaultPrevented) return;
+  const select = e.target.closest?.('select');
+  if (select && !select.disabled && !select.multiple && comboFine()) {
+    e.preventDefault(); // 不弹系统原生列表
+    if (combo?.anchor === select) closeCombo(true); else { select.focus({ preventScroll: true }); openSelectCombo(select); }
+  } else if (e.target.matches?.('.combo-input') && !e.target.disabled && combo?.anchor !== e.target) openContestCombo(e.target);
+});
+document.addEventListener('input', e => {
+  if (!e.isTrusted || !e.target.matches?.('.combo-input')) return;
+  if (combo?.anchor === e.target) { combo.query = e.target.value; combo.active = -1; renderCombo(); } else openContestCombo(e.target, e.target.value);
+});
+document.addEventListener('focusin', e => { if (combo && e.target !== combo.anchor && !comboPop.contains(e.target)) closeCombo(); });
+document.addEventListener('scroll', e => { if (combo && e.target.contains?.(combo.anchor)) closeCombo(); }, true);
+window.addEventListener('resize', () => closeCombo());
+document.addEventListener('keydown', e => {
+  if (e.isComposing || e.keyCode === 229) return;
+  if (!combo) {
+    if (e.ctrlKey || e.metaKey) return;
+    const open = e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === ' ' || e.key === 'F4';
+    if (e.target.tagName === 'SELECT' && open && !e.target.disabled && !e.target.multiple && comboFine()) { e.preventDefault(); openSelectCombo(e.target); }
+    else if (e.key === 'ArrowDown' && e.target.matches?.('.combo-input')) { e.preventDefault(); openContestCombo(e.target); }
+    return;
+  }
+  const options = comboOptions(), isSelect = combo.anchor.tagName === 'SELECT';
+  if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closeCombo(true); }
+  else if (e.key === 'Tab') closeCombo(true);
+  else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+    e.preventDefault(); e.stopPropagation();
+    if (!options.length) return;
+    const down = e.key === 'ArrowDown';
+    combo.active = combo.active < 0 ? (down ? 0 : options.length - 1) : (combo.active + (down ? 1 : options.length - 1)) % options.length;
+    markCombo();
+  } else if (e.key === 'Enter') {
+    const option = options[combo.active] || (isSelect && combo.query.trim() ? options[0] : null);
+    if (option) { e.preventDefault(); e.stopPropagation(); chooseCombo(option._item); }
+    else if (isSelect) { e.preventDefault(); e.stopPropagation(); closeCombo(true); }
+    else closeCombo(); // 比赛输入框未选中任何项:回车仍按原快捷键处理(如创建并开跑)
+  } else if (isSelect && e.target === combo.anchor && e.key.length === 1) e.preventDefault(); // 原生首字母跳选会绕过弹层悄悄改值
+}, true);
 
 let TOKEN = new URLSearchParams(location.search).get('token');
 if (TOKEN) history.replaceState(null, '', location.pathname);
@@ -723,7 +893,7 @@ function syncShortcutHints() {
   $('#composer [name=start]').title = keys.dispatch;
   $('#composer [name=go]').title = keys.save;
   $('#composer [name=bulk-go]').title = keys.bulk;
-  $('#composer .entry-tip').textContent = `${keys.dispatch} 创建并开跑 · Shift+Enter 换行 · ${keys.nextField} 下一栏 · ${keys.save} 仅保存 · Alt+数字 切换题型。快捷键可在设置 → 派发中录制。`;
+  $('#composer .entry-tip').textContent = `${keys.dispatch} 创建并开跑 · Shift+Enter 换行 · ${keys.nextField} 下一栏 · ${keys.save} 仅保存 · Alt+数字 切换题型。快捷键可在设置 → 系统中修改。`;
   $('#task-search').placeholder = '搜索题名、描述、地址、附件或 flag · ' + keys.search;
 }
 function updateHealth() {
@@ -986,7 +1156,7 @@ function applyTaskFilters() {
     if (inView) { totalInView++; totals.set(c.boardId, (totals.get(c.boardId) || 0) + 1); }
     let matches = inView && visibleBoards.has(c.boardId) && matchesContest(c);
     if (filtering && matches) {
-      const content = query ? [c.title, c.contest, c.desc, c.url, c.flag, ...Object.values(c.extra || {}), ...(c.attachments || []).map(a => a.origName)].join('\n').toLowerCase() : '';
+      const content = query ? [c.title, c.contest, c.platformId, c.desc, c.url, c.flag, ...Object.values(c.extra || {}), ...(c.attachments || []).map(a => a.origName)].join('\n').toLowerCase() : '';
       matches = content.includes(query) && (!status || (status === 'running' ? isRunning(c) : status === 'attention' ? needsAttention(c) : c.status === status));
     }
     const dialog = card.querySelector('.output-dialog[open]');
@@ -1205,7 +1375,7 @@ function renderQAtts(f) {
 async function qSubmit(f, b, start = false) {
   if (f._submitting) return;
   b ||= composerBoard();
-  if (!b) { toast('没有可用题型，请在设置 → 板块中添加或显示', 'err'); return; }
+  if (!b) { toast('没有可用题型，请在设置 → 题型中添加或显示', 'err'); return; }
   const title = f.querySelector('[name=title]').value.trim();
   if (!title) { toast('题名必填', 'err'); f.querySelector('[name=title]').focus(); return; }
   const rawDesc = f.querySelector('[name=desc]').value, hint = f.querySelector('[name=hint]').value.trim();
@@ -1324,7 +1494,7 @@ async function startInBackground(cid, title) {
   bulkGo.onclick = () => runAction(bulkGo, async () => {
     const b = composerBoard(), rows = parseBulk(bulk.value);
     if (composer._submitting) return;
-    if (!b) { toast('没有可用题型，请在设置 → 板块中添加或显示', 'err'); return; }
+    if (!b) { toast('没有可用题型，请在设置 → 题型中添加或显示', 'err'); return; }
     if (!rows.length) { toast('没有可导入的行', 'err'); return; }
     let ok = 0; const remain = [], reasons = new Set();
     setFormBusy(composer, true);
@@ -1533,7 +1703,7 @@ function buildCard(c) {
   const detail = el('div', 'detail'); detail.style.display = 'none';
   detail.innerHTML = `
     <div class="fld"><label>所属板块</label><select name="board" aria-label="转移题目板块"></select></div>
-    <div class="fld"><label>所属比赛</label><input name="contest" list="contest-names" maxlength="120" placeholder="未分组 · 输入名称或选择已有比赛" autocomplete="off"></div>
+    <div class="fld"><label>所属比赛</label><input class="combo-input" name="contest" maxlength="120" placeholder="未分组" autocomplete="off" title="选择已有比赛，或直接输入新比赛名称"></div>
     <div class="fld"><label>描述</label><textarea name="desc" rows="2"></textarea></div>
     <div class="xflds"></div>
     <div class="fld"><label>附件 <span class="hint">图片关键信息请写入描述</span></label>
@@ -1834,7 +2004,7 @@ const ALERT_TXT = { 'turn-completed': '回合结束，未采集到候选，等�
 function readableError(value) {
   const text = String(value || '');
   if (/Reasoning level is required/i.test(text)) return '创建会话时未传入推理等级。请重启更新后的控制台；默认等级为 high。';
-  if (/reasoning effort.*not supported/i.test(text)) return '当前模型不支持所选推理等级，请在设置 → 派发中检查模型与等级。';
+  if (/reasoning effort.*not supported/i.test(text)) return '当前模型不支持所选推理等级，请在设置 → 常用中检查默认模型与推理等级。';
   if (/Permission denied/i.test(text)) return 'SSH 文件同步认证失败。桌面项目登录与 SSH 文件同步使用不同连接，请核对 SSH 账号和私钥。';
   if (/timed out|TIMEOUT|超时/i.test(text)) return '连接或请求超时。请检查 zcode 和远程连接；发送确认丢失时先核对会话，避免重复派发。';
   return text.split(/\r?\n/)[0].slice(0, 240);
@@ -2687,7 +2857,7 @@ document.addEventListener('keydown', event => {
   if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
   else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
 });
-let drawerTab = 'tpl', TPL = null;
+let drawerTab = 'disp', TPL = null;
 async function openDrawer() {
   const version = ++drawerVersion;
   if (!$('#drawer').classList.contains('open')) drawerReturnFocus = document.activeElement;
@@ -2722,6 +2892,7 @@ async function renderDrawer(tab) {
     }
     else if (tab === 'board') renderBoardTab(body);
     else if (tab === 'disp') await renderDispTab(body);
+    else if (tab === 'conn') renderConnTab(body);
     else if (tab === 'mcp') renderMcpTab(body);
     else renderSysTab(body);
     if (version === drawerVersion) labelFields(body);
@@ -2730,10 +2901,20 @@ async function renderDrawer(tab) {
 
 /* ---- 模板 tab ---- */
 function renderTplTab(body) {
+  body.append(tabIntro('派发题目时发给解题 Agent 的开场白 = <b>全局约定</b> + 该题型的<b>解题方式</b>。一般不用改；<b>改动自动保存</b>。'));
+  // 停止输入片刻或离开输入框就保存。保存排队执行(后改的一定后到),并且只认本次打开时读到的这份模板
+  const tpl = TPL;
+  let timer = 0, queue = Promise.resolve();
+  const save = () => {
+    clearTimeout(timer); timer = 0;
+    queue = queue.then(() => api('PUT', '/api/templates', tpl)).then(() => savedNote('提示词已保存'), error => toast(error.message, 'err'));
+  };
+  const saveSoon = () => { clearTimeout(timer); timer = setTimeout(save, 800); };
+  const saveNow = () => { if (timer) save(); };
   const g = el('div', 'sec');
-  g.innerHTML = `<div class="sec-t">全局约定 <span class="hint" style="margin-left:auto">所有题目共用 · {{占位符}} 见下</span></div>`;
-  const ga = el('textarea'); ga.rows = 11; ga.value = TPL.global; ga.className = 'mono'; ga.setAttribute('aria-label', '全局提示词');
-  ga.oninput = () => { TPL.global = ga.value; };
+  g.innerHTML = `<div class="sec-t">全局约定 <span class="hint rt">所有题目共用</span></div>`;
+  const ga = el('textarea'); ga.rows = 11; ga.value = tpl.global; ga.className = 'mono'; ga.setAttribute('aria-label', '全局提示词');
+  ga.oninput = () => { tpl.global = ga.value; saveSoon(); }; ga.onchange = saveNow;
   g.append(ga);
   g.append(el('div', 'hint', '可用占位符：{{题名}} {{分类}} {{描述}} {{题目URL}} {{附件清单}} {{模式}} {{工作区}} {{题目录}} {{项目根目录}} {{根规则}} + 自定义字段（如 {{target}}）。题目录与附件清单使用实际绝对路径；未知占位符为空。'));
   body.append(g);
@@ -2742,40 +2923,37 @@ function renderTplTab(body) {
   sel.setAttribute('aria-label', '编辑题型模板');
   for (const b of ST.boards) sel.append(new Option(b.name, b.id));
   const vs = el('div', 'sec');
-  vs.innerHTML = `<div class="sec-t">题型变体 <span class="hint" style="margin-left:auto">第一个为默认 · FLAG 行协议不可删</span></div>`;
+  vs.innerHTML = `<div class="sec-t">解题方式 <span class="hint rt">录入台「解题方式」的选项 · 第一个为默认</span></div>`;
   const list = el('div'); list.style.display = 'flex'; list.style.flexDirection = 'column'; list.style.gap = '8px';
   const renderVariants = () => {
     const bid = sel.value;
-    const arr = TPL.byBoard[bid] || (TPL.byBoard[bid] = []);
+    const arr = tpl.byBoard[bid] || (tpl.byBoard[bid] = []);
     list.innerHTML = '';
     arr.forEach((v, i) => {
       const it = el('div', 'varitem');
       const vh = el('div', 'vh');
       const nm = el('input'); nm.value = v.name; nm.placeholder = '变体名'; nm.setAttribute('aria-label', '变体名称');
-      nm.oninput = () => { v.name = nm.value; };
-      const up = el('button', 'x', i === 0 ? '默认' : '↑'); if (i === 0) up.disabled = true; else up.onclick = () => { [arr[i - 1], arr[i]] = [arr[i], arr[i - 1]]; renderVariants(); };
-      const rm = el('button', 'x', '✕'); rm.setAttribute('aria-label', '删除变体'); rm.onclick = () => { arr.splice(i, 1); renderVariants(); };
+      nm.oninput = () => { v.name = nm.value; saveSoon(); }; nm.onchange = saveNow;
+      const up = el('button', 'x', i === 0 ? '默认' : '↑'); if (i === 0) up.disabled = true; else up.onclick = () => { [arr[i - 1], arr[i]] = [arr[i], arr[i - 1]]; renderVariants(); save(); };
+      const rm = el('button', 'x', '✕'); rm.setAttribute('aria-label', '删除变体');
+      // 删除立刻生效、没有撤销:先问一句,免得误点丢掉一整段提示词
+      rm.onclick = () => { if (!confirm(`删除解题方式「${v.name}」？它的提示词会一并删除。`)) return; arr.splice(i, 1); renderVariants(); save(); };
       vh.append(nm, up, rm);
-      const bd = el('textarea'); bd.value = v.body; bd.setAttribute('aria-label', '变体提示词'); bd.oninput = () => { v.body = bd.value; };
+      const bd = el('textarea'); bd.value = v.body; bd.setAttribute('aria-label', '变体提示词');
+      bd.oninput = () => { v.body = bd.value; saveSoon(); }; bd.onchange = saveNow;
       it.append(vh, bd);
       list.append(it);
     });
     const add = el('button', 'btn ghost', '+ 添加变体');
-    add.onclick = () => { arr.push({ id: 'v' + Math.random().toString(36).slice(2, 7), name: '新变体', body: '' }); renderVariants(); };
+    add.onclick = () => { arr.push({ id: 'v' + Math.random().toString(36).slice(2, 7), name: '新变体', body: '' }); renderVariants(); save(); };
     list.append(add);
   };
   sel.onchange = renderVariants;
   const selRow = el('div', 'sec');
-  selRow.innerHTML = `<div class="sec-t">编辑题型</div>`;
+  selRow.innerHTML = `<div class="sec-t">选择要编辑的题型</div>`;
   selRow.append(sel);
-  const save = el('button', 'btn acc', '保存模板');
-  save.onclick = () => runAction(save, async () => {
-    try { await api('PUT', '/api/templates', TPL); toast('模板已保存', 'ok'); }
-    catch (e) { toast(e.message, 'err'); }
-  });
-  const bt = el('div'); bt.style.display = 'flex'; bt.style.justifyContent = 'flex-end'; bt.append(save);
   vs.append(list);
-  body.append(selRow, vs, bt);
+  body.append(selRow, vs);
   renderVariants();
 }
 
@@ -2799,11 +2977,12 @@ function saveBoardFields(id, fields) {
 function renderBoardTab(body) {
   const version = drawerVersion;
   const renderCurrent = () => { if (version === drawerVersion && body.isConnected) renderDrawer('board'); };
+  body.append(tabIntro('题型就是录入台顶部的分类按钮。每个题型可以有自己的<b>录入栏</b>（如「靶机地址」）。<b>改动立刻保存</b>。'));
   for (const b of ST.boards) {
     const s = el('div', 'sec');
     const h = el('div', 'boardrow');
     const nm = el('input'); nm.value = b.name; nm.style.fontWeight = '700'; nm.setAttribute('aria-label', '板块名称');
-    nm.onchange = async () => { try { await api('PUT', '/api/boards/' + b.id, { name: nm.value }); } catch (e) { toast(e.message, 'err'); } };
+    nm.onchange = async () => { try { await api('PUT', '/api/boards/' + b.id, { name: nm.value }); savedNote('题型名称已保存'); } catch (e) { toast(e.message, 'err'); } };
     const vis = el('button', 'tbtn' + (b.visible === false ? '' : ' on'));
     vis.textContent = b.visible === false ? '已隐藏' : '显示中';
     vis.title = '隐藏后不出现在录入题型和题目区';
@@ -2812,6 +2991,7 @@ function renderBoardTab(body) {
         const r = await api('PUT', '/api/boards/' + b.id, { visible: b.visible === false });
         Object.assign(b, r.board);
         vis.textContent = b.visible === false ? '已隐藏' : '显示中'; vis.classList.toggle('on', b.visible !== false);
+        savedNote(b.visible === false ? '题型已隐藏' : '题型已显示');
       }
       catch (e) { toast(e.message, 'err'); }
     };
@@ -2828,16 +3008,16 @@ function renderBoardTab(body) {
       button.disabled = b.order + offset < 1 || b.order + offset > ST.boards.length;
       button.onclick = async () => {
         button.disabled = true;
-        try { await api('PUT', '/api/boards/' + b.id, { order: b.order + offset }); await fetchState(true); renderCurrent(); }
+        try { await api('PUT', '/api/boards/' + b.id, { order: b.order + offset }); await fetchState(true); renderCurrent(); savedNote('题型顺序已保存'); }
         catch (e) { toast(e.message, 'err'); button.disabled = false; }
       };
       orderRow.append(button);
     }
     s.append(h, orderRow);
-    s.append(el('div', 'hint', '隐藏后可在此恢复显示 · 自定义字段按顺序出现在录入台，并渲染为 {{key}} 占位符'));
+    s.append(el('div', 'hint', '录入栏（每行：标识 · 显示名 · 必填/选填 · 输入框提示）按顺序出现在录入台；标识可在提示词里写成 {{标识}} 引用。'));
     const fl = el('div'); fl.style.display = 'flex'; fl.style.flexDirection = 'column'; fl.style.gap = '5px';
     const fields = boardFieldDrafts.get(b.id)?.fields || b.fields || [];
-    const commit = () => saveBoardFields(b.id, fields).then(() => fetchStateSoon()).catch(async e => {
+    const commit = () => saveBoardFields(b.id, fields).then(() => { savedNote('录入栏已保存'); fetchStateSoon(); }).catch(async e => {
       toast(e.message, 'err');
       while (pendingBoardFields.has(b.id)) await pendingBoardFields.get(b.id).catch(() => {});
       await fetchState(true).catch(() => {});
@@ -2862,6 +3042,7 @@ function renderBoardTab(body) {
     };
     renderFields();
     const addf = el('button', 'btn ghost', '+ 字段');
+    addf.title = '给这个题型加一个录入栏';
     addf.onclick = () => runAction(addf, async () => {
       let number = fields.length + 1;
       while (fields.some(field => field.key === 'field' + number)) number++;
@@ -2871,20 +3052,140 @@ function renderBoardTab(body) {
     s.append(fl, addf);
     body.append(s);
   }
-  const addb = el('button', 'btn ghost', '+ 新建板块');
+  const addb = el('button', 'btn ghost', '+ 新建题型');
   addb.onclick = async () => {
-    const name = prompt('新板块名称（如 Malbio）'); if (!name) return;
+    const name = prompt('新题型名称（如 Malbio）'); if (!name) return;
     try { await api('POST', '/api/boards', { name }); await fetchState(true); renderCurrent(); } catch (e) { toast(e.message, 'err'); }
   };
   body.append(addb);
 }
 
-/* ---- 派发 tab ---- */
+/* ---- 设置通用 ---- */
+const tabIntro = html => el('div', 'tab-intro', html);
+// 设置项一律改完即存,不用找保存按钮;反馈放在抽屉标题旁:连改几项不会叠出一排 toast 挡住设置
+let savedNoteTimer = 0;
+function savedNote(message = '已保存') {
+  $('#drawer-saved').textContent = '✓ ' + message;
+  clearTimeout(savedNoteTimer); savedNoteTimer = setTimeout(() => { $('#drawer-saved').textContent = ''; }, 2500);
+}
+async function saveSetting(patch, message = '已保存') {
+  try {
+    await api('PUT', '/api/config', patch); Object.assign(ST.config, patch); fetchStateSoon();
+    savedNote(message);
+    return true;
+  }
+  catch (error) { toast(error.message, 'err'); return false; }
+}
+
+/* ---- 常用 tab ---- */
+const LEGACY_FLAG_REGEX = 'flag\\{[^}\\s]{1,64}\\}';
+// 输入可以是前缀(DASCTF)、样例(DASCTF{abc})、模板(DASCTF{...})或完整正则;前三种统一成 前缀{...}
+function flagFormatOf(raw) {
+  const value = raw.trim(), sample = /^([\w-]{1,32})(?:\{[^{}]*\})?$/.exec(value);
+  return sample ? sample[1] + '{...}' : value;
+}
+function renderFlagSection() {
+  const s = el('div', 'sec');
+  s.innerHTML = `<div class="sec-t">Flag 识别 <span class="hint rt">识别到的都先进「待确认」，由你判定对错</span></div>
+    <div class="flag-chips" name="flags" role="list" aria-label="当前支持识别的 flag 格式"></div>
+    <div class="hint" name="flag-cover"></div>
+    <form class="row3" name="flag-add"><input class="mono" name="flag-new" autocomplete="off" maxlength="512" aria-label="新增 flag 格式" placeholder="输入本场比赛的 flag 格式，如 DASCTF{...}，回车添加"><button class="btn acc">添加</button></form>
+    <div class="hint" name="flag-check" role="status" aria-live="polite"></div>`;
+  const chips = s.querySelector('[name=flags]'), form = s.querySelector('[name=flag-add]'), input = form.querySelector('input');
+  const status = s.querySelector('[name=flag-check]');
+  const chip = (label, note, { off = false, title = '', onToggle, onRemove } = {}) => {
+    const item = el('span', 'flag-chip' + (onRemove ? '' : ' builtin') + (off ? ' off' : '')); item.setAttribute('role', 'listitem'); item.title = title;
+    item.append(el('code', '', esc(label)));
+    if (note) item.append(el('small', '', esc(note)));
+    if (onToggle) {
+      const toggle = el('button', 'chip-x', off ? '开启' : '关闭'); toggle.type = 'button'; toggle.setAttribute('aria-pressed', String(!off));
+      toggle.setAttribute('aria-label', (off ? '开启' : '关闭') + '：' + label); toggle.onclick = () => runAction(toggle, onToggle); item.append(toggle);
+    }
+    if (onRemove) {
+      const remove = el('button', 'chip-x', '✕'); remove.type = 'button'; remove.setAttribute('aria-label', '删除格式 ' + label);
+      remove.onclick = () => runAction(remove, onRemove); item.append(remove);
+    }
+    return item;
+  };
+  const render = () => {
+    const cfg = ST.config, auto = cfg.flagAuto !== false, formats = cfg.flagFormats || [];
+    chips.replaceChildren(
+      chip('任意前缀{...}', auto ? '自动' : '已关闭', { off: !auto, title: '任何「字母数字前缀 + 花括号」都识别，不需要事先知道比赛的 flag 头',
+        onToggle: async () => { if (await saveSetting({ flagAuto: !auto }, auto ? '已关闭自动识别' : '已开启自动识别')) render(); } }),
+      chip('FLAG: 行', '内置', { title: '解题 Agent 用「FLAG: 值」上报的任何内容都识别，没有花括号也可以' }),
+      ...(cfg.flagRegex ? [chip(cfg.flagRegex === LEGACY_FLAG_REGEX ? 'flag{...}' : cfg.flagRegex, '', { title: cfg.flagRegex,
+        onRemove: async () => { if (await saveSetting({ flagRegex: '' }, '已删除')) render(); } })] : []),
+      ...formats.map(format => chip(format, '', { title: format,
+        onRemove: async () => { if (await saveSetting({ flagFormats: formats.filter(x => x !== format) }, '已删除 ' + format)) render(); } })));
+    s.querySelector('[name=flag-cover]').textContent = auto
+      ? '以上都会自动识别。「任意前缀{...}」已覆盖 flag{…}、ctf{…}、DASCTF{…}、NSSCTF{…}、HGAME{…}、0xGame{…} 等所有花括号写法；不带花括号的 flag 靠「FLAG: 行」上报，或在下面加一条格式。'
+      : '自动识别已关闭：现在只认上面列出的格式和「FLAG: 行」。本场比赛的 flag 头不在列表里就在下面添加。';
+  };
+  // 边输入边检查:用服务端同一套规则试一遍样例,立刻告诉操作员这种 flag 现在认不认
+  let checkTimer = 0, checkVersion = 0;
+  const check = () => {
+    clearTimeout(checkTimer);
+    const version = ++checkVersion, raw = input.value.trim();
+    if (!raw) { status.textContent = '输入 flag 头或样例可立刻检查能否识别；回车把它加到上面的列表并保存。'; return; }
+    const format = flagFormatOf(raw), sample = /\{(?:\.\.\.|…)\}/.test(format) ? format.replace(/\{(?:\.\.\.|…)\}/, '{Samp1e_flag_2026}') : null;
+    if (!sample) { status.textContent = '按自定义正则处理：回车添加后生效。'; return; }
+    checkTimer = setTimeout(async () => {
+      try {
+        const { hits } = await api('POST', '/api/flags/test', { text: sample });
+        if (version !== checkVersion) return;
+        status.textContent = hits.length ? `✓ ${format} 现在就能识别，无需添加；回车可把它固定显示在列表里。` : `✗ ${format} 现在识别不到，回车添加。`;
+      } catch (error) { if (version === checkVersion) status.textContent = '检查失败：' + error.message; }
+    }, 200);
+  };
+  input.oninput = check;
+  form.onsubmit = event => {
+    event.preventDefault();
+    const format = flagFormatOf(input.value), formats = ST.config.flagFormats || [];
+    if (!format) return;
+    if (formats.includes(format)) { toast(format + ' 已在列表中', 'ok'); input.value = ''; check(); return; }
+    runAction(form.querySelector('button'), async () => {
+      if (!await saveSetting({ flagFormats: [...formats, format] }, '已添加并保存：' + format)) return;
+      input.value = ''; render(); check(); input.focus();
+    });
+  };
+  render(); check();
+  return s;
+}
 async function renderDispTab(body) {
   if (!MODELS.length) await loadModels();
+  const cfg = ST.config;
+  const s = el('div', 'sec');
+  s.innerHTML = `<div class="sec-t">默认模型 <span class="hint rt">新题默认用它 · 单题可在卡片上另选</span></div>
+    <div class="row3"><select name="dm" aria-label="默认模型"></select><select name="dr" aria-label="默认推理等级" title="推理等级：越高想得越久" style="flex:0 0 110px"></select></div>
+    <div class="hint">右侧是推理等级：越高想得越久、越慢，难题再调高。</div>`;
+  const dm = s.querySelector('[name=dm]'), dr = s.querySelector('[name=dr]');
+  for (const p of MODELS) for (const m of p.models)
+    dm.add(new Option(`${p.providerName || p.providerId} · ${p.modelNames?.[m] || m}`, modelKey({ providerId: p.providerId, modelId: m })));
+  const current = modelKey(cfg.defaultModel);
+  if (![...dm.options].some(option => option.value === current)) dm.add(new Option(cfg.defaultModel.modelId + '（不在模型列表中）', current));
+  dm.value = current; fillReasoningSelect(dr, cfg.defaultModel);
+  const saveModel = () => saveSetting({ defaultModel: { ...JSON.parse(dm.value), reasoningLevel: dr.value } }, '默认模型已保存');
+  dm.onchange = () => { fillReasoningSelect(dr, { ...JSON.parse(dm.value), reasoningLevel: dr.value }); saveModel(); };
+  dr.onchange = saveModel;
+
+  const s2 = el('div', 'sec');
+  s2.innerHTML = `<div class="sec-t">并行与收尾</div>
+    <div class="row3" style="align-items:flex-start"><div class="fld" style="flex:1"><label>同时解题数</label><input name="mc" type="number" min="1" max="16" value="${cfg.maxConcurrent}"><span class="hint">超出的题自动排队</span></div>
+    <div class="fld" style="flex:1"><label>新题默认权限</label><select name="md"><option value="yolo">yolo · 全自动</option><option value="build">build · 操作前确认</option><option value="plan">plan · 只读分析</option></select><span class="hint">单题可在卡片上另选</span></div></div>
+    <label class="checkrow"><input type="checkbox" name="aw"> flag 判定正确后，自动让解题 Agent 写 writeup</label>`;
+  const mc = s2.querySelector('[name=mc]'), md = s2.querySelector('[name=md]'), aw = s2.querySelector('[name=aw]');
+  md.value = cfg.defaultMode || 'yolo'; aw.checked = cfg.autoWriteup !== false;
+  mc.onchange = () => { if (mc.reportValidity()) saveSetting({ maxConcurrent: Number(mc.value) }, '同时解题数已保存'); };
+  md.onchange = () => saveSetting({ defaultMode: md.value }, '默认权限已保存');
+  aw.onchange = () => saveSetting({ autoWriteup: aw.checked }, aw.checked ? '已开启自动 writeup' : '已关闭自动 writeup');
+  body.append(tabIntro('最常调整的几项。<b>改动立刻保存并生效</b>，不用点保存。'), renderFlagSection(), s, s2);
+}
+
+/* ---- 连接 tab ---- */
+function renderConnTab(body) {
   const cfg = { ...ST.config, executors: ST.config.savedExecutors || ST.config.executors };
   const diagnostics = el('div', 'sec');
-  diagnostics.innerHTML = '<div class="sec-t">派发检查</div><div name="checks" role="status" aria-live="polite"></div><div class="hint">检查已保存的设置：桌面连接、远程项目身份、模型和推理等级；远程另查 SSH 文件同步连接。不会发送测试提示词，实际回复仍以派发结果为准。</div>';
+  diagnostics.innerHTML = '<div class="sec-t">派发检查 <span class="hint rt">不会真的发题</span></div><div name="checks" role="status" aria-live="polite"></div><div class="hint">核对 zcode 桌面是否连上、默认模型和推理等级是否可用；远程机器另查 SSH 是否连得上。</div>';
   const showChecks = () => {
     diagnostics.querySelector('[name=checks]').replaceChildren(...(ST.executors || []).map(ex => {
       const check = ex.readiness;
@@ -2901,45 +3202,22 @@ async function renderDispTab(body) {
     model: ST.config.defaultModel, projects: (ST.executors || []).map(ex => ({ id: ex.id, sshOk: ex.sshOk, readiness: ex.readiness, error: ex.error })),
     failures: ST.challenges.filter(c => c.alert?.event === 'dispatch-failed').map(c => ({ title: c.title, error: c.alert.note, time: c.alert.t })) }, null, 2), '诊断信息');
   diagnostics.append(recheck, copyReport); showChecks();
-  const s = el('div', 'sec');
-  s.innerHTML = `<div class="sec-t">默认模型 <span class="hint" style="margin-left:auto">卡片可覆盖</span></div>
-    <div class="row3"><select name="dp" aria-label="默认模型渠道"></select></div>
-    <div class="row3"><input name="dm" aria-label="默认模型名称" list="dl-dm" placeholder="模型ID"><select name="dr" aria-label="默认推理等级"><option>low</option><option>high</option><option>max</option></select></div>
-    <datalist id="dl-dm"></datalist>`;
-  const dp = s.querySelector('[name=dp]'), dm = s.querySelector('[name=dm]'), dr = s.querySelector('[name=dr]');
-  dp.innerHTML = MODELS.map(p => `<option value="${esc(p.providerId)}">${esc(p.providerName || p.providerId)} (${p.models.length})</option>`).join('');
-  if (!MODELS.some(p => p.providerId === cfg.defaultModel.providerId)) dp.add(new Option(cfg.defaultModel.providerId, cfg.defaultModel.providerId));
-  dp.value = cfg.defaultModel.providerId;
-  dm.value = cfg.defaultModel.modelId; fillReasoningSelect(dr, cfg.defaultModel);
-  const fillLevels = () => fillReasoningSelect(dr, { providerId: dp.value, modelId: dm.value.trim(), reasoningLevel: dr.value });
-  const fillDl = () => {
-    const p = MODELS.find(x => x.providerId === dp.value);
-    s.querySelector('#dl-dm').innerHTML = (p ? p.models : []).map(m => `<option value="${esc(m)}">`).join('');
-    fillLevels();
-  };
-  dp.onchange = fillDl; dm.oninput = fillLevels; fillDl();
-
-  const s2 = el('div', 'sec');
-  s2.innerHTML = `<div class="sec-t">并发与默认模式</div>
-    <div class="row3"><div class="fld" style="flex:1"><label>最大并行 Agent 数</label><input name="mc" type="number" min="1" max="16" value="${cfg.maxConcurrent}"></div>
-    <div class="fld" style="flex:1"><label>新卡片默认模式</label><select name="md"><option value="yolo">yolo</option><option value="build">build</option><option value="plan">plan</option></select></div></div>
-    <div class="hint">只有你将 flag 标记为“正确”后，才在同一会话生成 WP；标记“错误”会继续解题。</div>`;
-  s2.querySelector('[name=md]').value = cfg.defaultMode || 'yolo';
 
   /* --- zcode 远程项目；暂停的旧引擎配置原样保留 --- */
   const s3 = el('div', 'sec');
   const pausedExecutors = (cfg.executors || []).filter(e => !e.engines.includes('zcode'));
-  s3.innerHTML = `<div class="sec-t">zcode 远程项目 <span class="hint" style="margin-left:auto">zcode · 重启生效</span></div>
-    <div class="hint">本机 zcode 为默认项目。自建 SSH Claude/Codex 已暂停，旧配置与历史记录保留${pausedExecutors.length ? '（' + pausedExecutors.map(e => esc(e.id)).join('、') + '）' : ''}。</div>
-    <div class="hint">先在 zcode 中连接远程项目，再填写相同主机、账号、端口和绝对目录。SSH 文件同步也须能无交互登录。</div>
+  s3.innerHTML = `<div class="sec-t">远程机器（可选） <span class="hint rt">改完自动保存 · 重启控制台后生效</span></div>
+    <div class="hint">默认在本机解题。想让题目在另一台机器上跑：先在 zcode 里连接那台机器的远程项目，再在这里填相同的主机、账号、端口和目录；该机器须能免密 SSH 登录（用于同步附件）。</div>
+    ${pausedExecutors.length ? '<div class="hint">自建 SSH Claude/Codex 已暂停，旧配置与历史记录保留（' + pausedExecutors.map(e => esc(e.id)).join('、') + '）。</div>' : ''}
     <div class="exrows"></div>
-    <div class="row3"><button class="btn ghost" name="addex">+ 添加 zcode 项目</button><span class="hint">使用远端已登录的 zcode 项目。</span></div>`;
+    <div class="row3"><button class="btn ghost" name="addex">+ 添加远程机器</button><span class="hint">添加后可在录入台的「解题项目」里选择它。</span></div>
+    <div class="hint" name="exnote" role="status" aria-live="polite"></div>`;
   const rows = s3.querySelector('.exrows');
-  const addExRow = (data = {}) => {
-    const r = el('div', 'exrow');
-    r._savedEngines = data.engines || ['zcode'];
+  const addExRow = (source = {}) => {
+    const r = el('div', 'exrow'), data = { ...source }; // 行内副本:保存后跟着改,不去动状态里的那份
+    r._savedEngines = data.engines || ['zcode']; r._data = data;
     const mk = (name, label, val, attrs = '', wide = false) => `<div class="fld${wide ? ' ex-wide' : ''}"><label>${label}</label><input name="${name}" value="${esc(val ?? '')}" ${attrs}></div>`;
-    r.innerHTML = `<div class="ex-head"><span class="hint" name="hth" title="连接状态"></span><span>SSH 执行器</span><button class="iconbtn" name="del" title="删除该执行器" aria-label="删除执行器">删除</button></div><div class="ex-fields">`
+    r.innerHTML = `<div class="ex-head"><span class="hint" name="hth" title="连接状态"></span><span>远程机器</span><button class="iconbtn" name="del" title="删除该执行器" aria-label="删除执行器">删除</button></div><div class="ex-fields">`
       + mk('id', 'ID', data.id, 'placeholder="如 srv1"')
       + mk('user', '用户', data.user)
       + mk('host', '主机（IP / 域名）', data.host)
@@ -2949,7 +3227,11 @@ async function renderDispTab(body) {
       + mk('keyPath', 'SSH 私钥路径（可选）', data.keyPath, 'class="mono" placeholder="留空使用 SSH 默认身份"', true)
       + mk('remoteRoot', '远程项目绝对目录', data.remoteRoot || '/opt/ctf', 'class="mono"', true)
       + `</div><div class="ex-status hint" name="status" role="status" aria-live="polite"></div><div class="ex-actions"><button class="btn ghost" name="probe">重新检查</button><span class="hint" name="probeHint"></span></div>`;
-    r.querySelector('[name=del]').onclick = () => r.remove();
+    // 删除立刻保存:已保存过的机器先确认,还没填完的新行直接去掉
+    r.querySelector('[name=del]').onclick = () => {
+      if (data.id && !confirm(`删除远程机器「${data.id}」？`)) return;
+      r.remove(); saveExecutors();
+    };
     const dot = r.querySelector('[name=hth]');
     const probe = r.querySelector('[name=probe]');
     const renderExHealth = () => {
@@ -2984,7 +3266,7 @@ async function renderDispTab(body) {
   for (const e of (cfg.executors || []).filter(e => e.engines.includes('zcode'))) addExRow(e);
   s3.querySelector('[name=addex]').onclick = () => addExRow();
 
-  const collectExecutors = () => [...pausedExecutors, ...[...rows.querySelectorAll('.exrow')].map(r => ({
+  const rowExecutor = r => ({
     type: 'ssh',
     id: r.querySelector('[name=id]').value.trim(),
     user: r.querySelector('[name=user]').value.trim(),
@@ -2994,45 +3276,24 @@ async function renderDispTab(body) {
     engines: r._savedEngines,
     maxSlots: Number(r.querySelector('[name=maxSlots]').value) || 1,
     remoteRoot: r.querySelector('[name=remoteRoot]').value.trim() || '/opt/ctf',
-  }))];
-
-  const keyboard = el('div', 'sec');
-  keyboard.innerHTML = '<div class="sec-t">快捷键</div><div class="hint">点击输入框后直接按下按键组合。支持 Enter、F1–F24、Ctrl / Alt / Shift / Meta 组合；Esc 取消。Shift+Enter 保留换行，Alt+数字保留切换题型。</div>';
-  const keyInputs = {};
-  for (const [action, label] of Object.entries({ dispatch: '创建并开跑', save: '仅保存草稿', nextField: '跳到下一栏', search: '搜索题目', feed: '发送续喂', bulk: '导入批量草稿' })) {
-    const field = el('div', 'fld'), input = el('input');
-    input.name = 'shortcut-' + action; input.readOnly = true; input.value = shortcuts()[action]; input.setAttribute('aria-label', label + '快捷键');
-    input.onkeydown = event => {
-      if (event.key === 'Tab') return;
-      event.preventDefault(); event.stopPropagation();
-      if (event.key === 'Escape') { input.blur(); return; }
-      const value = pressedShortcut(event);
-      if (!value || /^(Shift\+)?[A-Z0-9]$/.test(value) || value === 'Shift+Enter' || /^Alt\+[1-9]$/.test(value)) return;
-      input.value = value;
-    };
-    keyInputs[action] = input; field.append(el('label', '', label), input); keyboard.append(field);
-  }
-  const resetKeys = el('button', 'btn ghost', '恢复默认快捷键');
-  resetKeys.onclick = () => { for (const [key, input] of Object.entries(keyInputs)) input.value = DEFAULT_SHORTCUTS[key]; };
-  keyboard.append(resetKeys); labelFields(keyboard);
-
-  const save = el('button', 'btn acc', '保存派发设置');
-  save.onclick = () => runAction(save, async () => {
-    try {
-      for (const port of rows.querySelectorAll('[name=port]')) if (!port.reportValidity()) return;
-      await api('PUT', '/api/config', {
-        defaultModel: { providerId: dp.value, modelId: dm.value.trim(), reasoningLevel: dr.value },
-        maxConcurrent: Number(s2.querySelector('[name=mc]').value),
-        defaultMode: s2.querySelector('[name=md]').value,
-        executors: collectExecutors(),
-        shortcuts: Object.fromEntries(Object.entries(keyInputs).map(([key, input]) => [key, input.value])),
-      });
-      toast('已保存，快捷键立即生效；远程连接配置变更需重启', 'ok'); await fetchState(true);
-    } catch (e) { toast(e.message, 'err'); }
   });
-  const bt = el('div'); bt.style.display = 'flex'; bt.style.justifyContent = 'flex-end'; bt.append(save);
-  body.append(diagnostics, s, s2, keyboard, s3, bt);
+  // 任意一栏改完(失焦或回车)就整表保存;还没填完的新行先不存,免得半截配置报错
+  const saveExecutors = async () => {
+    const list = [...rows.querySelectorAll('.exrow')], note = s3.querySelector('[name=exnote]');
+    const unfinished = list.some(r => !r.querySelector('[name=port]').checkValidity()
+      || ['id', 'user', 'host'].some(name => !r.querySelector(`[name=${name}]`).value.trim()));
+    note.textContent = unfinished ? '还有远程机器没填完：填好 ID、用户、主机和端口后自动保存。' : '';
+    if (unfinished) return;
+    try {
+      await api('PUT', '/api/config', { executors: [...pausedExecutors, ...list.map(rowExecutor)] });
+      for (const r of list) Object.assign(r._data, rowExecutor(r));
+      await fetchState(true); savedNote('远程机器已保存，重启控制台后生效');
+    } catch (error) { toast(error.message, 'err'); }
+  };
+  rows.addEventListener('change', saveExecutors);
+  body.append(tabIntro('题目派不出去时先来这里：<b>派发检查</b>会说明卡在哪。只在本机解题的话，下面的远程机器不用填；填了会<b>自动保存</b>。'), diagnostics, s3);
   body._refreshDiagnostics = () => { showChecks(); for (const row of rows.children) row._refreshHealth?.(); };
+  body._saveExecutors = saveExecutors;
 }
 
 /* ---- 系统 tab ---- */
@@ -3065,27 +3326,47 @@ function renderSysTab(body) {
     toast('令牌已重置', 'ok'); connectSSE();
   });
 
+  const keyboard = el('div', 'sec keys');
+  keyboard.innerHTML = '<div class="sec-t">快捷键 <span class="hint rt">录完立即生效</span></div><div class="hint">点击输入框后直接按下按键组合。支持 Enter、F1–F24、Ctrl / Alt / Shift / Meta 组合；Esc 取消。Shift+Enter 保留换行，Alt+数字保留切换题型。</div>';
+  const keyInputs = {};
+  // 录到一个组合就保存;服务端拒绝(如同一区域重复)时退回已保存的值,输入框不会停在没生效的按键上
+  const saveKeys = async () => {
+    if (!await saveSetting({ shortcuts: Object.fromEntries(Object.entries(keyInputs).map(([key, input]) => [key, input.value])) }, '快捷键已保存'))
+      for (const [key, input] of Object.entries(keyInputs)) input.value = shortcuts()[key];
+  };
+  for (const [action, label] of Object.entries({ dispatch: '创建并开跑', save: '仅保存草稿', nextField: '跳到下一栏', search: '搜索题目', feed: '发送续喂', bulk: '导入批量草稿' })) {
+    const field = el('div', 'fld'), input = el('input');
+    input.name = 'shortcut-' + action; input.readOnly = true; input.value = shortcuts()[action]; input.setAttribute('aria-label', label + '快捷键');
+    input.onkeydown = event => {
+      if (event.key === 'Tab') return;
+      event.preventDefault(); event.stopPropagation();
+      if (event.key === 'Escape') { input.blur(); return; }
+      const value = pressedShortcut(event);
+      if (!value || /^(Shift\+)?[A-Z0-9]$/.test(value) || value === 'Shift+Enter' || /^Alt\+[1-9]$/.test(value) || value === input.value) return;
+      input.value = value; saveKeys();
+    };
+    keyInputs[action] = input; field.append(el('label', '', label), input); keyboard.append(field);
+  }
+  const resetKeys = el('button', 'btn ghost', '恢复默认快捷键');
+  resetKeys.onclick = () => runAction(resetKeys, async () => { for (const [key, input] of Object.entries(keyInputs)) input.value = DEFAULT_SHORTCUTS[key]; await saveKeys(); });
+  keyboard.append(resetKeys); labelFields(keyboard);
+
   const s2 = el('div', 'sec');
-  s2.innerHTML = `<div class="sec-t">检测与运行</div>
-    <div class="fld"><label>Flag 格式（每行一种）</label><textarea class="mono" name="formats" rows="4" placeholder="flag{...}&#10;DASCTF{...}&#10;zzuctf{...}">${esc((cfg.flagFormats || []).join('\n'))}</textarea><div class="hint">支持多种比赛格式；{...} 表示内容。也可填写完整正则表达式；执行超时会停用规则并显示提示，修改匹配配置后重试。匹配后仍需你确认正误。</div></div>
-    <details class="adv"><summary>兼容原有匹配规则</summary><div class="fld"><label>原有 Flag 正则</label><input class="mono" name="fr" value="${esc(cfg.flagRegex)}"></div></details>
-    <div class="fld"><label>环形缓冲 KB（每会话内存上限）</label><input name="rb" type="number" min="16" max="4096" value="${cfg.ringBufferKB}"></div>
-    <div class="fld"><label>zcode CLI 路径（重启生效）</label><input class="mono" name="zc" value="${esc(cfg.zcodeCli)}"></div>
-    <div class="fld"><label>本机项目根目录（用于新题；已有题保留原目录）</label><input class="mono" name="ws" value="${esc(cfg.workspace)}"></div>
-    <div class="fld"><label>端口（重启生效）</label><input name="pt" type="number" value="${cfg.port}"></div>`;
-  const save = el('button', 'btn acc', '保存系统设置');
-  save.onclick = () => runAction(save, async () => {
-    try {
-      await api('PUT', '/api/config', { flagRegex: s2.querySelector('[name=fr]').value,
-        flagFormats: s2.querySelector('[name=formats]').value.split(/\r?\n/).map(value => value.trim()).filter(Boolean),
-        ringBufferKB: Number(s2.querySelector('[name=rb]').value),
-        zcodeCli: s2.querySelector('[name=zc]').value, workspace: s2.querySelector('[name=ws]').value,
-        port: Number(s2.querySelector('[name=pt]').value) });
-      toast('已保存（部分项重启后生效）', 'ok'); fetchStateSoon();
-    } catch (e) { toast(e.message, 'err'); }
-  });
-  const bt = el('div'); bt.style.display = 'flex'; bt.style.justifyContent = 'flex-end'; bt.append(save);
-  body.append(s1, s2, bt);
+  s2.innerHTML = `<div class="sec-t">运行参数 <span class="hint rt">一般不用改</span></div>
+    <div class="fld"><label>端口 <span class="hint">控制台网址的端口 · 重启生效</span></label><input name="pt" type="number" min="1" max="65535" value="${cfg.port}"></div>
+    <div class="fld"><label>zcode 程序路径 <span class="hint">zcode.cjs 所在位置 · 重启生效</span></label><input class="mono" name="zc" value="${esc(cfg.zcodeCli)}"></div>
+    <div class="fld"><label>题目存放目录 <span class="hint">新题建在它的 tasks/ 下 · 已有题不动</span></label><input class="mono" name="ws" value="${esc(cfg.workspace)}"></div>
+    <div class="row3" style="align-items:flex-start"><div class="fld" style="flex:1"><label>单个附件上限 MB</label><input name="mu" type="number" min="1" value="${cfg.maxUploadMB ?? ''}"></div>
+    <div class="fld" style="flex:1"><label>输出缓存 KB</label><input name="rb" type="number" min="16" max="4096" value="${cfg.ringBufferKB}"><span class="hint">每题留在内存里的输出量</span></div></div>`;
+  // 每一栏改完(失焦或回车)单独保存;服务端不接受的值(空路径、目录不存在)退回原值并提示原因
+  for (const [name, key, read, message] of [['pt', 'port', Number, '端口已保存，重启控制台后生效'], ['zc', 'zcodeCli', String, 'zcode 程序路径已保存，重启控制台后生效'],
+    ['ws', 'workspace', String, '题目存放目录已保存，重启控制台后生效'], ['mu', 'maxUploadMB', Number, '附件上限已保存'], ['rb', 'ringBufferKB', Number, '输出缓存已保存']]) {
+    const input = s2.querySelector(`[name=${name}]`);
+    input.onchange = async () => {
+      if (input.reportValidity() && !await saveSetting({ [key]: read(input.value) }, message)) input.value = ST.config[key] ?? '';
+    };
+  }
+  body.append(tabIntro('令牌、快捷键和运行参数。<b>改动自动保存</b>；端口与路径在重启控制台后生效。'), s1, keyboard, s2);
   body.append(el('div', 'hint', '⚠ 不要将 7891 暴露到公网 —— 本服务无 HTTPS，令牌为唯一防线，仅供内网 CTF 场景使用。'));
 }
 
@@ -3094,7 +3375,7 @@ function renderMcpTab(body) {
   const mcp = ST.config.mcp || {};
   const s1 = el('div', 'sec');
   s1.innerHTML = `<div class="sec-t">一键导入 <span class="hint" style="margin-left:auto">把控制台接给本机 Agent</span></div>
-    <div class="hint">导入后，对应工具里的 Agent 可以直接推题、派发、续喂/打断、查状态与解题输出、判定 flag。控制台需保持运行；重复导入会覆盖旧配置。</div>
+    <div class="hint">导入后，对应工具里的 Agent 能做页面上的几乎所有事：看比赛和题目详情、推题改题、派发、续喂/打断、读输出、判定 flag、归档删除、改题型/提示词/配置；也能把比赛平台的题目批量同步进来并自动派发。控制台需保持运行；重复导入会覆盖旧配置。</div>
     <div class="row3" name="btns"><button class="btn" name="claude">导入 Claude Code</button><button class="btn" name="codex">导入 Codex</button><button class="btn" name="ccswitch">导入 cc-switch</button></div>
     <div class="hint" name="result" role="status" aria-live="polite"></div>`;
   const result = s1.querySelector('[name=result]');
@@ -3125,8 +3406,8 @@ function renderMcpTab(body) {
     <div class="hint">控制台在另一台机器时，为客户端设置环境变量 CTF_OPS_URL（如 http://192.168.1.5:7891）和 CTF_OPS_TOKEN（页面「系统」里复制当前令牌）。</div>`;
   s2.querySelector('[name=cp]').onclick = () => copyWithToast(snippet, 'mcpServers 配置');
   s2.querySelector('[name=cp-cmd]').onclick = () => copyWithToast(commands, '接入命令');
-  body.append(s1, s2);
-  body.append(el('div', 'hint', '⚠ 持有该 MCP 的 Agent 等同持有访问令牌：只接入你信任的 Agent。题目描述和解题输出会原样返回给它，属不可信内容；删除题目、归档、改配置和重置令牌不开放，仍在页面操作。'));
+  body.append(tabIntro('让 Claude Code、Codex 等 Agent 通过 MCP 直接操作本控制台。点一下对应的按钮即可。'), s1, s2);
+  body.append(el('div', 'hint', '⚠ 持有该 MCP 的 Agent 等同持有访问令牌，能删题和改配置：只接入你信任的 Agent。题目描述和解题输出会原样返回给它，属不可信内容。只有重置令牌和导入 MCP 不开放，仍在页面操作。'));
 }
 
 /* ================= go ================= */

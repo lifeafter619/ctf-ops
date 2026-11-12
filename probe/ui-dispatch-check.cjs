@@ -14,7 +14,8 @@ module.exports = async page => {
     if (url.pathname === '/') return route.fulfill({ contentType: 'text/html', body: fs.readFileSync(path.join(__dirname, '../console.html'), 'utf8') });
     let result = { ok: true };
     if (url.pathname === '/api/state') result = state;
-    else if (url.pathname === '/api/models') result = { providers: [{ providerId: 'fixture', models: ['model'], reasoningLevels: { model: ['medium', 'high', 'xhigh'] } }] };
+    else if (url.pathname === '/api/models') result = { providers: [{ providerId: 'fixture', models: ['model'], reasoningLevels: { model: ['medium', 'high', 'xhigh'] } },
+      { providerId: 'other', providerName: 'Other', models: ['alt'], reasoningLevels: { alt: ['low', 'medium'] } }] };
     else if (url.pathname === '/api/templates') result = { global: '', byBoard: { web: [] } };
     else if (url.pathname === '/api/config' && req.method() === 'PUT') Object.assign(state.config, req.postDataJSON());
     await route.fulfill({ contentType: 'application/json', body: JSON.stringify(result) });
@@ -41,28 +42,29 @@ module.exports = async page => {
     await title.press('Control+s');
     check(await current.evaluate(() => submitted.length === 2 && submitted[1] === false), 'save shortcut must save without dispatch');
     check(await current.locator('#health').innerText().then(s => s.includes('Fixture model is unavailable')), 'failed readiness must stay visible in the health banner');
-    await current.evaluate(async () => { await openDrawer(); await renderDrawer('disp'); });
+    await current.evaluate(async () => { await openDrawer(); await renderDrawer('conn'); });
     state.executors[0].readiness = { ok: true, msg: 'Fixture verified' }; state.executors[0].ok = true;
     await current.evaluate(() => fetchState(true));
     check((await current.locator('#d-body [name=checks]').innerText()).includes('设置已核对'), 'open diagnostics must refresh after live state changes');
-    await current.locator('[name=dm]').fill('unsaved-model');
     state.executors[0].readiness = null; state.executors[0].ok = false;
     await current.evaluate(() => fetchState(true));
     check((await current.locator('#d-body [name=checks]').innerText()).includes('尚未检查'), 'invalidated checks must stop showing the previous success');
-    check(await current.locator('[name=dm]').inputValue() === 'unsaved-model', 'diagnostic refresh must preserve unsaved settings');
-    await current.locator('[name=dm]').fill('model');
     state.config.defaultModel.reasoningLevel = 'medium';
     await current.evaluate(async () => { await fetchState(true); await renderDrawer('disp'); });
-    check(await current.locator('[name=dr]').inputValue() === 'medium', 'saved reasoning values outside the old fixed list must not be cleared');
-    check((await current.locator('[name=dr] option').allTextContents()).includes('xhigh'), 'reasoning choices must include model-supported values');
+    check(await current.locator('#d-body [name=dr]').inputValue() === 'medium', 'saved reasoning values outside the old fixed list must not be cleared');
+    check((await current.locator('#d-body [name=dr] option').allTextContents()).includes('xhigh'), 'reasoning choices must include model-supported values');
+    await current.locator('#d-body [name=dm]').selectOption(JSON.stringify({ providerId: 'other', modelId: 'alt' }));
+    await current.waitForFunction(() => ST.config.defaultModel?.providerId === 'other');
+    check(state.config.defaultModel.providerId === 'other' && state.config.defaultModel.modelId === 'alt', 'changing the default model must save immediately (no save button)');
+    check((await current.locator('#d-body [name=dr] option').allTextContents()).join() === 'low,medium', 'reasoning choices must follow the newly picked model');
+    await current.evaluate(async () => { await renderDrawer('sys'); });
     const recorder = current.locator('[name=shortcut-dispatch]');
-    check(await recorder.count() === 1, 'dispatch settings must expose a key recorder');
+    check(await recorder.count() === 1, 'system settings must expose a key recorder');
     if (await recorder.count()) {
       await recorder.click(); await current.keyboard.press('Control+Shift+d');
       check(await recorder.inputValue() === 'Ctrl+Shift+D', 'recorder must display the pressed combination');
-      await current.getByRole('button', { name: '保存派发设置', exact: true }).click();
       await current.waitForFunction(() => ST.config.shortcuts?.dispatch === 'Ctrl+Shift+D');
-      check(state.config.defaultModel.reasoningLevel === 'medium', 'saving shortcuts must not silently change the reasoning level');
+      check(state.config.defaultModel.modelId === 'alt' && state.config.shortcuts?.dispatch === 'Ctrl+Shift+D', 'a recorded shortcut must save at once without changing the model');
       await current.evaluate(() => closeDrawer()); await title.focus(); await title.press('Enter');
       check(await current.evaluate(() => submitted.length === 2), 'old dispatch binding must stop dispatching after customization');
       await title.press('Control+Shift+d');
@@ -70,7 +72,7 @@ module.exports = async page => {
       await current.reload(); await current.waitForFunction(() => !!ST);
       check(await current.locator('#composer [name=start]').getAttribute('title') === 'Ctrl+Shift+D', 'saved binding and button hint must survive reload');
     }
-    await current.evaluate(async () => { await openDrawer(); await renderDrawer('disp'); });
+    await current.evaluate(async () => { await openDrawer(); await renderDrawer('conn'); });
     state.serverOk = false; state.serverError = 'Fixture disconnected';
     state.executors[0] = { id: 'local', ok: false, readiness: { ok: true, msg: 'Old success' } };
     await current.evaluate(() => fetchState(true));
@@ -88,7 +90,7 @@ module.exports = async page => {
     const errorEscaped = await current.evaluate(async () => {
       const payload = '<img src=x onerror="window.diagnosticExecuted=true">';
       ST.executors[0] = { id: 'local', ok: false, readiness: { ok: false, msg: payload } };
-      const body = document.createElement('div'); document.body.append(body); await renderDispTab(body);
+      const body = document.createElement('div'); document.body.append(body); renderConnTab(body);
       const card = document.createElement('div'); card.innerHTML = '<div class="alertbar"></div>'; document.body.append(card);
       renderAlert({ id: 'fixture', title: 'fixture', alert: { event: 'dispatch-failed', note: payload, t: Date.now() } }, card);
       card.querySelector('[name=error-details]')?.click();

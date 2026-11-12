@@ -28,6 +28,9 @@ const PROVIDER_CONFIG = path.resolve(ROOT, process.env.ZCODE_PERSONAL_PROVIDER_C
 const INDEX_DB = path.join(PROFILE_HOME, '.zcode', 'v2', 'tasks-index.sqlite');
 
 const now = () => Date.now();
+// 时间线时间戳全局严格递增:MCP 的 wait_for_events 拿它当游标,同一毫秒落下的两条事件也分得出先后,不漏不重
+let lastTimelineAt = 0;
+const timelineStamp = () => lastTimelineAt = Math.max(now(), lastTimelineAt + 1);
 const rid = n => crypto.randomBytes(Math.ceil(n / 2)).toString('hex').slice(0, n);
 const log = (...a) => console.log(new Date().toISOString().slice(11, 19), ...a);
 function logFailure(context, error) {
@@ -142,6 +145,7 @@ function defaultConfig() {
     maxConcurrent: 4,
     flagRegex: 'flag\\{[^}\\s]{1,64}\\}',
     flagFormats: [],
+    flagAuto: true,      // 自动识别任意 前缀{...};关闭后只认 FLAG: 行、flagRegex 与 flagFormats
     ringBufferKB: 128,
     maxUploadMB: 4096,   // 单个附件上限(MB);附件流式落盘,必须单独计量
     autoWriteup: true,
@@ -1189,6 +1193,31 @@ function flagPatternSource(format) {
     : format;
 }
 
+// 通用识别:比赛的 flag 前缀事先未知,任何 前缀{内容} 都先报为候选,由操作员判定。
+// 前缀含 flag/ctf 时内容放宽(可带空格标点);其余前缀要求内容像 flag(无空白与代码标点)且前缀不是代码关键字,
+// 以压低 CSS / 结构体 / 压缩 JS 的误报。
+// ponytail: 启发式,漏报靠 FLAG: 行与「额外格式」兜底,误报多时在设置里关掉 flagAuto。
+const GENERIC_FLAG = /(?<![\w\\$.#@%-])([A-Za-z0-9][\w-]{1,31})\{([^{}\r\n]{1,256})\}/g;
+const FLAG_CODE_WORDS = /^(?:import|export|return|else|try|catch|finally|do|struct|interface|class|enum|union|namespace|function|switch|while|if|for|new|typeof|void|delete|case|default|async|await|yield|static|get|set|var|let|const|fn|impl|trait|mod|use|match|loop|unsafe|def|lambda|with|map|dict|list|object|array|style|script|body|html|div|span|media|root|keyframes|supports|font-face)$/i;
+const flagLike = (prefix, body) => /flag|ctf/i.test(prefix) ? !!body.trim()
+  : /[A-Za-z]/.test(prefix) && !FLAG_CODE_WORDS.test(prefix) && /^[\w!@#$%^&*+=/.?~-]{4,}$/.test(body);
+function genericFlags(text) {
+  const values = [];
+  GENERIC_FLAG.lastIndex = 0;
+  for (let m; (m = GENERIC_FLAG.exec(text));) if (flagLike(m[1], m[2])) values.push(m[0]);
+  return values;
+}
+// FLAG:/CANDIDATE: 行的取值:去掉 markdown 包裹;带空白时若只含一个 前缀{...} 就取它(容忍行尾附注)。
+function protocolValue(raw) {
+  let value = raw.trim().replace(/^[`*]+|[`*]+$/g, '').replace(/(\})_+$/, '$1').trim();
+  const quoted = /^(["'])(.+)\1$/.exec(value) || /^(“)(.+)”$/.exec(value);
+  if (quoted) value = quoted[2].trim();
+  if (!/\s/.test(value)) return value;
+  const tokens = [...value.matchAll(/[A-Za-z0-9][\w-]{1,31}\{[^{}\r\n]{1,256}\}/g)];
+  return tokens.length === 1 ? tokens[0][0] : tokens.length ? '' : value;
+}
+const flagValueOk = value => typeof value === 'string' && value.length >= 1 && value.length <= 512 && !/[\r\n\t]/.test(value) && value === value.trim();
+
 function validateFlagFormats(formats) {
   if (!Array.isArray(formats) || formats.length > 16) throw httpError(400, 'flagFormats 需为至多 16 个格式的数组');
   return [...new Set(formats.map(format => {
@@ -1198,7 +1227,7 @@ function validateFlagFormats(formats) {
   }))];
 }
 
-function makeFlagWindow(regexStr, formats = []) {
+function makeFlagWindow(regexStr, formats = [], auto = false) {
   let win = '', atLineStart = true;
   const real = new Set(), sus = new Set();
   // 去重集合上限:被模型输出撑爆会让会话内存无界增长;超限按插入序淘汰最旧值
@@ -1219,7 +1248,8 @@ function makeFlagWindow(regexStr, formats = []) {
       win += delta;
       const out = [];
       let m;
-      const re1 = /(?:^|\n)[ \t]*(FLAG|CANDIDATE):[ \t]*([^\r\n]{1,2048})(?=\r?\n)/g;
+      // 行首容忍 markdown 修饰(> - * # `)与全角冒号:模型常把协议行写成 **FLAG:** x 或 `FLAG: x`
+      const re1 = /(?:^|\n)[ \t>*_`#-]*(FLAG|CANDIDATE)[*_`]*[ \t]*[:：][*_`]*[ \t]*([^\r\n]{1,2048})(?=\r?\n)/g;
       while ((m = re1.exec(win))) {
         if (m.index === 0 && !atLineStart && win[0] !== '\n') continue;
         let value = m[2].trim(), confidence = null;
@@ -1230,8 +1260,8 @@ function makeFlagWindow(regexStr, formats = []) {
             if (typeof candidate.confidence === 'number' && Number.isFinite(candidate.confidence) && candidate.confidence >= 0 && candidate.confidence <= 1)
               confidence = candidate.confidence;
           } catch { continue; }
-        }
-        if (typeof value !== 'string' || !/^\S{1,512}$/.test(value)) continue;
+        } else value = protocolValue(value);
+        if (!flagValueOk(value)) continue;
         const confirmed = m[1] === 'FLAG', seen = confirmed ? real : sus;
         if (!seen.has(value) || confidence !== null) {
           value = copyText(value); remember(seen, value);
@@ -1243,6 +1273,7 @@ function makeFlagWindow(regexStr, formats = []) {
       const suspect = match => {
         if (!sus.has(match) && !real.has(match)) { const value = copyText(match); remember(sus, value); out.push({ kind: 'suspect', value }); }
       };
+      if (auto) for (const value of genericFlags(win)) suspect(value);
       for (const { source, regex: r2 } of patterns) {
         if (!r2) { for (const value of matchCustomFlags(source, win)) suspect(value); continue; }
         r2.lastIndex = 0;
@@ -1338,7 +1369,7 @@ function recordCandidate(c, hit) {
 }
 
 function applyVerdict(c, body) {
-  if (typeof body.correct !== 'boolean' || typeof body.value !== 'string' || !/^\S{1,512}$/.test(body.value))
+  if (typeof body.correct !== 'boolean' || !flagValueOk(body.value))
     throw httpError(400, 'verdict 需 value 与布尔值 correct');
   if (!c.sessionId || body.sessionId !== c.sessionId) throw httpError(409, '会话已改变，请刷新候选列表');
   const candidate = c.candidates?.find(x => x.value === body.value && x.sessionId === c.sessionId);
@@ -1379,7 +1410,7 @@ function trackSession(sessionId, challenge) {
   let s = sessions.get(sessionId);
   if (!s) {
     s = { challengeId: challenge.id, rb: new RingBuf(store.config.ringBufferKB * 1024),
-      flagwin: makeFlagWindow(store.config.flagRegex, store.config.flagFormats), turnOpen: false, seenEventAt: now(), streamId: rid(12),
+      flagwin: makeFlagWindow(store.config.flagRegex, store.config.flagFormats, store.config.flagAuto), turnOpen: false, seenEventAt: now(), streamId: rid(12),
       remoteSid: challenge.remoteSession?.id || null, executorId: executorIdOf(challenge) };
     try {
       const disk = diskLogTailCached(challenge);
@@ -3010,7 +3041,7 @@ function checkToken(req, urlObj) {
 
 // --- 题目 CRUD ---
 function addTimeline(c, event, note) {
-  c.timeline.push({ t: now(), event, note: note || '' });
+  c.timeline.push({ t: timelineStamp(), event, note: note || '' });
   if (c.timeline.length > 120) c.timeline.splice(0, c.timeline.length - 120); // 防无限增长
 }
 function uniqueId(prefix, items) {
@@ -3022,18 +3053,25 @@ function newChallenge(boardId, title) {
   const dirBase = sanitizeTitle(title);
   return {
     id: uniqueId('c_', store.challenges), boardId, title: String(title).trim(), dir: dirBase,
-    contest: '', archived: false,
+    contest: '', platformId: '', archived: false,
     workspace: store.config.workspace, tasksRoot: path.join(store.config.workspace, 'tasks'),
     desc: '', url: '', attachments: [], mode: store.config.defaultMode || 'yolo',
     model: null, extra: {}, variantId: null, status: 'draft', executor: 'local',
     sessionId: null, flag: null, candidates: [], pendingAction: null, verdictRevision: 0,
     solveMs: 0, solveStartedAt: null, createdAt: now(), dispatchedAt: 0, engine: null,
-    timeline: [{ t: now(), event: 'created', note: '' }],
+    timeline: [{ t: timelineStamp(), event: 'created', note: '' }],
   };
 }
 function validateContest(value) {
   if (typeof value !== 'string' || value.length > 120 || /[\x00-\x1f\x7f]/.test(value))
     throw httpError(400, '比赛名称需为不超过 120 字的单行文本');
+  return value.trim();
+}
+// 题目在比赛平台上的标识:上层 Agent 同步题目时用它去重和回查。只存不用——不进提示词,
+// 也不写进题目录的 meta.json(解题 Agent 读得到题目录,平台地址不该被它当成目标)
+function validatePlatformId(value) {
+  if (typeof value !== 'string' || value.length > 200 || /[\x00-\x1f\x7f]/.test(value))
+    throw httpError(400, 'platformId 需为不超过 200 字的单行文本');
   return value.trim();
 }
 // onlySubmitted:编辑时只校验本次提交的字段。板块新增多个必填字段后,旧卡片逐个补填不能互相卡住
@@ -3144,7 +3182,7 @@ async function stateResponse(req, res, m, urlObj) {
   const metadata = JSON.stringify({
     boards: store.boards, variants, contests: store.contests,
     config: { port: cfg.port, zcodeCli: cfg.zcodeCli, workspace: cfg.workspace, defaultModel: cfg.defaultModel,
-      defaultMode: cfg.defaultMode, maxConcurrent: cfg.maxConcurrent, flagRegex: cfg.flagRegex, flagFormats: cfg.flagFormats, ringBufferKB: cfg.ringBufferKB,
+      defaultMode: cfg.defaultMode, maxConcurrent: cfg.maxConcurrent, flagRegex: cfg.flagRegex, flagFormats: cfg.flagFormats, flagAuto: cfg.flagAuto !== false, ringBufferKB: cfg.ringBufferKB,
       autoWriteup: cfg.autoWriteup, maxUploadMB: cfg.maxUploadMB, resumableUploads: true, shortcuts: cfg.shortcuts, executors: executorConfigs(), savedExecutors: cfg.executors || [],
       mcp: { node: process.execPath, server: MCP_SERVER },
       tokenMasked: cfg.token.slice(0, 4) + '…' + cfg.token.slice(-4) },
@@ -3219,6 +3257,7 @@ route('POST', /^\/api\/challenges$/, async (req, res) => {
   const dir = sanitizeTitle(title);
   const c = newChallenge(board.id, title);
   c.contest = body.contest === undefined ? '' : validateContest(body.contest);
+  if (body.platformId !== undefined) c.platformId = validatePlatformId(body.platformId);
   const selection = validateExecutorSelection(c, body);
   const dirPath = challengeDir(c);
   if (store.challenges.some(x => x.dir.toLowerCase() === dir.toLowerCase())) throw httpError(409, '题目录名已被其他题目使用，请换一个题名');
@@ -3384,6 +3423,7 @@ route('PUT', /^\/api\/challenges\/(c_[0-9a-f]+)$/, async (req, res, m) => {
   const desc = body.desc !== undefined ? String(body.desc) : undefined;
   const url = body.url !== undefined ? String(body.url) : undefined;
   const contest = body.contest !== undefined ? validateContest(body.contest) : undefined;
+  const platformId = body.platformId !== undefined ? validatePlatformId(body.platformId) : undefined;
   let renamedFrom, previous;
   if (body.title !== undefined) {
     const title = String(body.title).trim();
@@ -3409,6 +3449,7 @@ route('PUT', /^\/api\/challenges\/(c_[0-9a-f]+)$/, async (req, res, m) => {
   if (desc !== undefined) c.desc = desc;
   if (url !== undefined) c.url = url;
   if (contest !== undefined) c.contest = contest;
+  if (platformId !== undefined) c.platformId = platformId;
   c.extra = extra;
   if (moving) { c.boardId = board.id; c.variantId = null; addTimeline(c, 'moved', board.name); }
   if (body.mode !== undefined) c.mode = body.mode;
@@ -3859,6 +3900,7 @@ route('PUT', /^\/api\/config$/, async (req, res) => {
     cfg.flagRegex = body.flagRegex;
   }
   if (body.flagFormats !== undefined) cfg.flagFormats = validateFlagFormats(body.flagFormats);
+  if (body.flagAuto !== undefined) { if (typeof body.flagAuto !== 'boolean') throw httpError(400, 'flagAuto 必须为布尔值'); cfg.flagAuto = body.flagAuto; }
   if (body.ringBufferKB !== undefined) { const n = Number(body.ringBufferKB); if (!Number.isInteger(n) || n < 16 || n > 4096) throw httpError(400, 'ringBufferKB 非法'); cfg.ringBufferKB = n; }
   if (body.maxUploadMB !== undefined) { const n = Number(body.maxUploadMB); if (!Number.isInteger(n) || n < 1 || n > 1048576) throw httpError(400, 'maxUploadMB 非法'); cfg.maxUploadMB = n; }
   if (body.defaultModel !== undefined && body.defaultModel) {
@@ -3887,15 +3929,22 @@ route('PUT', /^\/api\/config$/, async (req, res) => {
     zc.readiness = null;
     for (const ex of remoteExecutors.values()) ex.readiness = null;
   }
-  const flagRegexChanged = cfg.flagRegex !== store.config.flagRegex || JSON.stringify(cfg.flagFormats) !== JSON.stringify(store.config.flagFormats);
+  const flagRegexChanged = cfg.flagRegex !== store.config.flagRegex || cfg.flagAuto !== store.config.flagAuto || JSON.stringify(cfg.flagFormats) !== JSON.stringify(store.config.flagFormats);
   store.config = cfg;
   if (flagRegexChanged) {
     flagRegexWarnings.clear();
-    for (const s of sessions.values()) s.flagwin = makeFlagWindow(cfg.flagRegex, cfg.flagFormats);
+    for (const s of sessions.values()) s.flagwin = makeFlagWindow(cfg.flagRegex, cfg.flagFormats, cfg.flagAuto);
   }
   saveConfig(); sseSend({ type: 'refresh' });
   pump();
   json(res, 200, { ok: true, note: 'port/zcodeCli/workspace/executors 变更后需重启 console.js 生效' });
+});
+// 格式自检:用当前生效的识别规则扫一段文本,返回会被报为候选的值(设置页与 MCP 共用,规则只有服务端这一份)
+route('POST', /^\/api\/flags\/test$/, async (req, res) => {
+  const text = (await readJsonBody(req)).text;
+  if (typeof text !== 'string' || !text.trim() || text.length > 4096) throw httpError(400, 'text 需为 1–4096 字符');
+  const cfg = store.config;
+  json(res, 200, { hits: makeFlagWindow(cfg.flagRegex, cfg.flagFormats, cfg.flagAuto !== false).feed('\n' + text + '\n').map(hit => hit.value) });
 });
 route('POST', /^\/api\/config\/reset-token$/, async (req, res) => {
   const config = { ...store.config, token: crypto.randomBytes(24).toString('base64url') };
@@ -4066,7 +4115,7 @@ server.on('error', e => {
 });
 server.listen(store.config.port, '0.0.0.0', () => {
   log(`CTF 控制台已启动: http://localhost:${store.config.port}/?token=${store.config.token}`);
-  log('在页面「设置 → 派发」检查连接；错误详情保存在 data/console-errors.log。关闭此窗口将停止控制台。');
+  log('在页面「设置 → 连接」检查连接；错误详情保存在 data/console-errors.log。关闭此窗口将停止控制台。');
   zc.start();
 });
 function flushState() {
