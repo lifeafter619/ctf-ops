@@ -8,7 +8,7 @@ module.exports = async page => {
   const state = { boards: [{ id: 'web', name: 'Web', fields: [] }], challenges: [], variants: { web: [] }, serverOk: true,
     config: { workspace: 'fixture', executors: [], maxConcurrent: 4 } };
   await context.route('**/*', route => route.fulfill({ contentType: route.request().url().endsWith('/') ? 'text/html' : 'application/json',
-    body: route.request().url().endsWith('/') ? fs.readFileSync(path.join(__dirname, '../console.html'), 'utf8') : JSON.stringify(state) }));
+    body: route.request().url().endsWith('/') ? require('../web/page.cjs').renderPage(path.join(__dirname, '..')) : JSON.stringify(state) }));
   try {
     const current = await context.newPage();
     await current.addInitScript(() => { sessionStorage.setItem('ops-contest-asked', '1'); localStorage.setItem('ops-token', 'fixture'); window.EventSource = class { close() {} }; });

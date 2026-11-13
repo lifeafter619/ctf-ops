@@ -3,10 +3,10 @@
 拿到 CTF 题目后，用最快的路径把题目信息分发给 zcode Agent 开跑，并在同一个页面里实时指挥。
 
 ```
-浏览器（console.html · 原生 JS 单页）
+浏览器（console.html + web/ · 原生 JS 单页）
    │  REST(JSON) + 单条 SSE 流
    ▼
-console.js（Node ≥ 24，零 npm 依赖，监听 0.0.0.0:7891）
+console.js → server/（Node ≥ 24，零 npm 依赖，监听 0.0.0.0:7891）
    ├─ desktop-client：经本机调试端口连接 zcode 原生会话服务
    ├─ 原生会话与任务服务：保存对话、工具历史并同步标题
    ├─ upload：附件流式落盘 tasks/<题名>/
@@ -56,8 +56,12 @@ powershell -NoProfile -File start-console.ps1  # 或双击「启动控制台.cmd
 ## 目录
 
 ```
-console.js        服务端全部逻辑（单文件零依赖）
-console.html      前端页面（原生 JS，无构建）
+console.js        服务端入口：按 server/parts.cjs 的顺序加载分片（零依赖）
+server/           服务端逻辑，按职责分片（见下「代码结构」）
+console.html      页面骨架；样式与脚本在 web/，发给浏览器前由 web/page.cjs 内联成一个文档（无构建）
+web/              前端样式 console.css 与按功能拆开的脚本
+wp-export.cjs     导出 WP（查找并复制 writeup）
+desktop-client.cjs / upload-store.cjs / upload-hash.js   桌面桥接、断点续传存储、浏览器端分块校验
 mcp-server.cjs    MCP 服务（stdio，零依赖）：让外部 Agent 推题、选模型、派发、打断/续喂、查状态与输出、判定 flag、同步比赛平台题目
 AGENTS.md         派发 Agent 的路由大脑（常驻硬规则 + 标准流程）
 brain/            Agent 按需知识库：prompt-modules(root+分类) / memory / tools
@@ -67,6 +71,30 @@ docs/             全部文档（见下表）
 probe/            已验证探针（事件捕获/SQLite 写库/API 冒烟/E2E/重启恢复）
 启动控制台.cmd      Windows 双击启动
 ```
+
+## 代码结构
+
+服务端分片共享一个顶层作用域，按顺序加载（像同一页面里的多个 `<script>`）：顶层代码只能用前面分片的声明，函数体内的引用不受顺序限制。报错栈指向具体分片的文件和行。
+
+| 分片 | 内容 |
+|---|---|
+| `server/core.js` | 依赖、路径常量、出厂默认值、store（JSON 持久化） |
+| `server/paths.js` | 题目录与文件路径：清洗、唯一目录名、越界与链接校验 |
+| `server/zcclient.js` | 桌面原生桥接 / app-server 协议客户端 |
+| `server/remote-executor.js` | 远程执行器：SSH 推拉附件与产物 |
+| `server/indexer.js` | 桌面任务标题同步 |
+| `server/flags.js` | flag 识别：格式、协议行、流式窗口 |
+| `server/sessions.js` | 会话跟踪：判定与自动收尾、输出与日志、状态流转、回合边界 |
+| `server/queue.js` | 队列与并发闸、执行器路由 |
+| `server/dispatch.js` | 派发、续喂、停止 |
+| `server/reconcile.js` | 启动对账、断线恢复、卡住回合校正 |
+| `server/http.js` | SSE、HTTP 基础、令牌、字段校验 |
+| `server/routes-challenges.js` | 页面、状态快照、题目增删改、比赛、归档、输出、导出 WP |
+| `server/routes-uploads.js` | 附件上传、派发 / 停止 / 续喂路由 |
+| `server/routes-settings.js` | 提示词、板块、配置、MCP 导入、模型清单 |
+| `server/boot.js` | HTTP 服务、监听、退出与崩溃落盘 |
+
+前端脚本同理，按 `console.html` 里 `<script src>` 的顺序：`base`（基础）、`dropdown`（统一下拉）、`auth-sse`（令牌与事件流）、`state`（状态拉取、筛选、分组）、`composer`（录入台）、`contest`（当前比赛、导出 WP）、`cards`（卡片）、`terminal`（输出终端）、`theme-sound`、`settings`（设置抽屉）、`main`。
 
 ## 文档索引
 
@@ -97,7 +125,7 @@ probe/            已验证探针（事件捕获/SQLite 写库/API 冒烟/E2E/�
 安全的本地回归检查（零 npm 依赖，不调用真实模型，不修改桌面端数据）：
 
 ```powershell
-node --check console.js
+node --check console.js; Get-ChildItem server/*.js, web/*.js | ForEach-Object { node --check $_.FullName }
 node --test probe/regression-test.cjs probe/brain-check.cjs probe/desktop-client-test.cjs probe/remote-cli-test.cjs
 node --test probe/archive-test.cjs probe/mcp-test.cjs
 python -I -B probe/zcode-bridge-check.py

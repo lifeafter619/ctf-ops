@@ -1,0 +1,258 @@
+/* ================= 状态拉取与渲染 ================= */
+function fetchStateSoon() {
+  if (refreshTimer) return;
+  refreshTimer = setTimeout(() => { refreshTimer = 0; fetchState().catch(e => { if (e.message !== '未授权') toast(e.message, 'err'); }); }, 250);
+}
+function fetchState(fresh = false) {
+  if (stateRequest) { refreshAgain = true; return fresh ? stateRequest.then(() => fetchState()) : stateRequest; }
+  if (refreshTimer) { clearTimeout(refreshTimer); refreshTimer = 0; }
+  const revision = liveRevision;
+  stateRequest = loadState(revision).finally(() => {
+    stateRequest = null;
+    if (refreshAgain) { refreshAgain = false; fetchStateSoon(); }
+  });
+  return stateRequest;
+}
+// 已同步的终端只报偏移,服务端省掉重复的日志尾(大题量时刷新体积降一个数量级)
+function knownLogs() {
+  const parts = [];
+  for (const [id, t] of terms) {
+    if (!t.items.length || !challengesById.has(id)) continue;
+    parts.push(id + '~' + (t.streamId || '') + '~' + (t.offset || 0));
+    if (parts.length >= 10000) break; // shortcut: cap request memory; larger boards still receive omitted tails correctly.
+  }
+  return parts.join(',');
+}
+async function loadState(revision) {
+  const next = await api('POST', '/api/state', { have: knownLogs() });
+  const oldBoards = new Map((ST?.boards || []).map(b => [b.id, b]));
+  const oldChallenges = new Map((ST?.challenges || []).map(c => [c.id, c]));
+  let rolledBackBoardFields = false;
+  next.boards = next.boards.map(b => {
+    const draft = boardFieldDrafts.get(b.id);
+    if (draft && (pendingBoardFields.has(b.id) || draft.revision > revision)) b.fields = draft.fields;
+    else if (draft) { rolledBackBoardFields ||= !!draft.failed; boardFieldDrafts.delete(b.id); }
+    return Object.assign(oldBoards.get(b.id) || {}, b);
+  });
+  for (const id of boardFieldDrafts.keys()) if (!next.boards.some(board => board.id === id)) boardFieldDrafts.delete(id);
+  next.challenges = next.challenges.map(c => {
+    const old = oldChallenges.get(c.id);
+    const newer = old && (liveRevisions.get(c.id) || 0) > revision
+      ? { status: old.status, flag: old.flag, turnActive: old.turnActive, sessionId: old.sessionId, queuePos: old.queuePos, alert: old.alert, stall: old.stall, uploadProgress: old.uploadProgress } : null;
+    const terminal = terms.get(c.id);
+    if (terminal && terminal.revision > revision && terminal.streamId !== c.streamId) {
+      c.streamId = terminal.streamId; c.logOffset = terminal.offset; c.logTail = '';
+    }
+    if (old) { delete old.queuePos; delete old.logError; delete old.logWriteError; delete old.logDropped; delete old.attachmentSyncError; }
+    const edits = savedEdits.get(c.id);
+    if (edits) {
+      for (const [key, edit] of edits) {
+        if (edit.revision > revision) c[key] = edit.value;
+        else edits.delete(key);
+      }
+      if (!edits.size) savedEdits.delete(c.id);
+    }
+    return Object.assign(old || {}, c, newer);
+  });
+  // 本地拖动排序尚未落到服务端时,沿用本地顺序,避免在途的旧快照把卡片弹回去
+  if (reorderPending || reorderRevision > revision) {
+    const position = new Map((ST?.challenges || []).map((c, i) => [c.id, i]));
+    next.challenges.sort((a, b) => (position.get(a.id) ?? 1e9) - (position.get(b.id) ?? 1e9));
+  }
+  ST = next;
+  syncFlagHighlightSource();
+  startupError = '';
+  challengesById.clear();
+  for (const c of ST.challenges) challengesById.set(c.id, c);
+  for (const id of liveRevisions.keys()) if (!challengesById.has(id)) liveRevisions.delete(id);
+  for (const id of savedEdits.keys()) if (!challengesById.has(id)) savedEdits.delete(id);
+  for (const id of unsavedEdits.keys()) if (!challengesById.has(id)) unsavedEdits.delete(id);
+  updateHealth();
+  $('#d-body .d-content')?._refreshDiagnostics?.();
+  syncBoards(); updateStats();
+  for (const c of ST.challenges) {
+    pruneEdits(c);
+    if (!isRunning(c)) delete c._stallNotified;
+    syncTermSnapshot(c);
+    if (c.logTail && !terms.has(c.id)) ensureTerm(c); // 收进终端缓冲,下次刷新即可报"已同步"
+  }
+  syncCards();
+  if (composer._submitting && composer._createdChallenge) showComposerUpload(challengesById.get(composer._createdChallenge)?.uploadProgress);
+  if (rolledBackBoardFields && drawerTab === 'board' && $('#drawer').classList.contains('open')) renderDrawer('board');
+  if (!sessionStorage.getItem('ops-contest-asked')) { sessionStorage.setItem('ops-contest-asked', '1'); openContestDialog(); }
+}
+function updateStats() {
+  if (!ST) return;
+  const active = ST.challenges.filter(c => !c.archived);
+  $('#st-total').textContent = active.length;
+  $('#st-run').textContent = active.filter(c => c.turnActive || c.status === 'running' || c.status === 'queued').length;
+  $('#st-solved').textContent = active.filter(c => c.status === 'solved').length;
+  $('#workspace-count').textContent = active.length;
+  // 操作者多在 CTF 平台标签页:待确认、意外中断、等待权限的题数挂到标签标题,切走也能看到
+  const attention = active.filter(needsAttention).length;
+  document.title = (attention ? `(${attention}) 待处理 · ` : '') + 'CTF OPS · 调度台';
+}
+
+// 宽屏录入台与题目并排常驻;窄屏才用两个标签切换
+const narrowLayout = matchMedia('(max-width: 999px)');
+const composerShown = () => !narrowLayout.matches || workspace === 'new';
+let workspace = 'new';
+function setWorkspace(next, cid) {
+  workspace = next === 'work' ? 'work' : 'new';
+  document.body.dataset.workspace = workspace;
+  for (const view of ['new', 'work']) {
+    const button = $('#workspace-' + view), selected = view === workspace;
+    button.setAttribute('aria-selected', String(selected)); button.tabIndex = selected ? 0 : -1;
+  }
+  if (cid) {
+    $('#task-search').value = ''; $('#task-status').value = ''; $('#task-contest').value = '';
+    $('#task-view').value = challengesById.get(cid)?.archived ? 'archived' : 'active';
+  }
+  applyTaskFilters();
+  if (cid) revealCard(cid, true);
+}
+function revealCard(cid, focus) {
+  const card = els.get(cid);
+  // 被筛选隐藏时清掉筛选让新题露出来;操作者正在编辑筛选框时不动它
+  const editingFilter = document.activeElement?.closest('#task-tools');
+  if (card?.hidden && !editingFilter) {
+    $('#task-search').value = ''; $('#task-status').value = ''; $('#task-contest').value = '';
+    $('#task-view').value = challengesById.get(cid)?.archived ? 'archived' : 'active'; applyTaskFilters();
+  }
+  if (!card || card.hidden) return;
+  const col = card.closest('.col');
+  if (col?.classList.contains('closed')) { col.classList.remove('closed'); col.querySelector('.col-h').setAttribute('aria-expanded', 'true'); }
+  if (focus) card.focus({ preventScroll: true });
+  card.scrollIntoView({ block: 'nearest' });
+  card.classList.add('flash'); clearTimeout(card._flash);
+  card._flash = setTimeout(() => card.classList.remove('flash'), 1600);
+}
+for (const view of ['new', 'work']) {
+  const button = $('#workspace-' + view);
+  button.onclick = () => setWorkspace(view);
+  button.onkeydown = e => {
+    if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) return;
+    e.preventDefault(); const next = ['ArrowLeft', 'Home'].includes(e.key) ? 'new' : 'work';
+    setWorkspace(next); $('#workspace-' + next).focus();
+  };
+}
+
+const selectedContest = () => $('#task-contest').value.startsWith('contest:') ? $('#task-contest').value.slice(8) : null;
+const matchesContest = c => !$('#task-contest').value || (selectedContest() === null ? !c.contest : c.contest === selectedContest());
+const contestNames = () => [...new Set([...(ST.contests || []), ...ST.challenges.map(c => c.contest)].filter(Boolean))].sort((a, b) => a.localeCompare(b));
+function syncContests() {
+  const names = contestNames();
+  const select = $('#task-contest'), selected = select.value, current = selectedContest();
+  if (current && !names.includes(current)) names.push(current);
+  const signature = JSON.stringify(names);
+  if (select.dataset.options === signature) return;
+  select.dataset.options = signature;
+  select.innerHTML = '<option value="">全部比赛</option><option value="unassigned">未分组</option>'
+    + names.map(name => `<option value="contest:${esc(name)}">${esc(name)}</option>`).join('');
+  select.value = selected;
+  $('#contest-names').innerHTML = names.map(name => `<option value="${esc(name)}"></option>`).join('');
+}
+async function archiveChallenges(selector, archived) {
+  const selected = ST.challenges.filter(c => !!c.archived !== archived && (selector.id ? c.id === selector.id
+    : c.contest === selector.contest || editedValue(c, 'contest', c.contest) === selector.contest));
+  for (const c of selected) {
+    await waitForEdits(c, false);
+    if (archived && (selector.id || c.contest === selector.contest)) requireAttachmentsReady(c);
+  }
+  const result = await api('POST', '/api/challenges/archive', { ...selector, archived });
+  await fetchState(true);
+  toast(`已${archived ? '归档' : '恢复'} ${result.changed} 道题目`, 'ok');
+}
+function applyTaskFilters() {
+  if (!ST) return;
+  const query = $('#task-search').value.trim().toLowerCase(), status = $('#task-status').value;
+  const archived = $('#task-view').value === 'archived', filtering = !!(query || status || $('#task-contest').value);
+  // 未筛选时的快速路径:跳过每题的附件/字段大字符串拼接(该函数随每条 status SSE 触发,非筛选期全是白算)
+  const visibleBoards = new Set(ST.boards.filter(b => b.visible !== false).map(b => b.id));
+  const totals = new Map(), shownByBoard = new Map(), drafts = new Set();
+  let shown = 0, totalInView = 0;
+  for (const c of ST.challenges) {
+    const card = els.get(c.id); if (!card) continue;
+    const inView = !!c.archived === archived;
+    if (inView) { totalInView++; totals.set(c.boardId, (totals.get(c.boardId) || 0) + 1); }
+    let matches = inView && visibleBoards.has(c.boardId) && matchesContest(c);
+    if (filtering && matches) {
+      const content = query ? [c.title, c.contest, c.platformId, c.desc, c.url, c.flag, ...Object.values(c.extra || {}), ...(c.attachments || []).map(a => a.origName)].join('\n').toLowerCase() : '';
+      matches = content.includes(query) && (!status || (status === 'running' ? isRunning(c) : status === 'attention' ? needsAttention(c) : c.status === status));
+    }
+    const dialog = card.querySelector('.output-dialog[open]');
+    if (dialog && !inView) dialog.close();
+    matches ||= inView && !!dialog;
+    card.hidden = !matches;
+    if (matches) { shown++; shownByBoard.set(c.boardId, (shownByBoard.get(c.boardId) || 0) + 1); }
+    if (matches && !c.archived && c.status === 'draft') drafts.add(c.boardId);
+  }
+  for (const col of document.querySelectorAll('#boards .col')) {
+    const bid = col.dataset.bid, total = totals.get(bid) || 0, matches = shownByBoard.get(bid) || 0;
+    col.hidden = !matches; // 空方向不占位,题目区只剩有题的分组
+    col.querySelector('.ct').textContent = filtering ? matches + '/' + total : total;
+    col.querySelector('.col-h .tbtn').hidden = !drafts.has(bid);
+  }
+  $('#filter-count').textContent = '显示 ' + shown + ' / ' + totalInView;
+  $('#filter-empty').hidden = !filtering || shown > 0;
+  $('#tasks-empty').hidden = filtering || shown > 0;
+  $('#tasks-empty').textContent = archived ? '还没有归档题目' : '还没有当前题目 · 在左侧粘贴题名开始';
+  $('#filter-clear').disabled = !filtering;
+  const group = $('#contest-archive'), contest = selectedContest();
+  group.hidden = !contest;
+  group.textContent = archived ? '恢复整场比赛' : '归档整场比赛';
+  group.title = '操作所选比赛全部' + (archived ? '已归档' : '当前') + '题目，不受搜索和状态筛选影响';
+  group.disabled = group.getAttribute('aria-busy') === 'true' || !ST.challenges.some(c => c.contest === contest && !!c.archived === archived);
+}
+// 搜索即键即滤(几十题规模下每键全量过滤无感,防抖反而引入可感的结果延迟)
+$('#task-search').oninput = $('#task-status').onchange = applyTaskFilters;
+$('#task-view').onchange = $('#task-contest').onchange = applyTaskFilters;
+$('#filter-clear').onclick = () => { $('#task-search').value = ''; $('#task-status').value = ''; $('#task-contest').value = ''; applyTaskFilters(); };
+$('#contest-archive').onclick = () => runAction($('#contest-archive'), async () => {
+  const contest = selectedContest(); if (!contest) return;
+  await archiveChallenges({ contest }, $('#task-view').value !== 'archived');
+}).finally(applyTaskFilters);
+document.addEventListener('keydown', e => {
+  if (e.defaultPrevented || e.isComposing || e.keyCode === 229 || e.repeat || document.querySelector('dialog[open]') || $('#drawer').classList.contains('open') || $('#boot').classList.contains('show')) return;
+  if (matchesShortcut(e, 'search')) { e.preventDefault(); setWorkspace('work'); $('#task-search').focus(); return; }
+  // Alt+1…9 直接切换录入题型(用 code,不受键盘布局影响)
+  if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && /^Digit[1-9]$/.test(e.code)) {
+    const board = entryBoards()[Number(e.code.slice(5)) - 1];
+    if (board) { e.preventDefault(); selectComposerBoard(board.id); }
+  }
+  if (e.key === 'Escape' && document.activeElement === $('#task-search')) $('#filter-clear').click();
+});
+
+/* ---- 题目分组 ---- */
+function syncBoards() {
+  const box = $('#boards');
+  const have = new Set([...box.querySelectorAll('.col')].map(x => x.dataset.bid));
+  let previous = null;
+  for (const b of boardsInOrder()) {
+    if (!have.has(b.id)) box.append(buildCol(b));
+    const col = box.querySelector(`.col[data-bid="${b.id}"]`);
+    col.querySelector('.nm').textContent = b.name;
+    col.querySelector('.col-h').setAttribute('aria-label', '展开或收起 ' + b.name);
+    if (col.previousElementSibling !== previous) box.insertBefore(col, previous ? previous.nextElementSibling : box.firstElementChild);
+    previous = col;
+  }
+  for (const col of [...box.querySelectorAll('.col')]) if (!ST.boards.some(b => b.id === col.dataset.bid)) col.remove();
+  syncComposer();
+  restoreOutputModal();
+}
+const boardsInOrder = () => [...ST.boards].sort((a, b) => a.order - b.order);
+const entryBoards = () => ST ? boardsInOrder().filter(b => b.visible !== false) : [];
+const isFileDrag = e => Array.from(e.dataTransfer?.types || []).includes('Files');
+const clipboardFiles = e => [...(e.clipboardData?.items || [])].filter(i => i.kind === 'file').map(i => i.getAsFile()).filter(Boolean);
+function droppedFiles(transfer) {
+  if (Array.from(transfer?.items || []).some(item => item.kind === 'file' && item.webkitGetAsEntry?.()?.isDirectory)) {
+    toast('文件夹请先压缩为 ZIP，再拖入', 'err');
+    return [];
+  }
+  return Array.from(transfer?.files || []);
+}
+function projectOptions() {
+  return '<option value="local">local-ctf（本机 zcode）</option>' + (ST.config.executors || []).map(e =>
+    `<option value="${esc(e.id)}">${esc(e.id)}（远程 ${esc(e.engines.join('/'))}）</option>`).join('');
+}
+

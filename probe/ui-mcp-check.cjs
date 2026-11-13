@@ -13,7 +13,7 @@ module.exports = async page => {
       mcp: { node: 'C:/node/node.exe', server: 'C:/repo/mcp-server.cjs' } } };
   await context.route('**/*', async route => {
     const req = route.request(), url = new URL(req.url());
-    if (url.pathname === '/') return route.fulfill({ contentType: 'text/html', body: fs.readFileSync(path.join(__dirname, '../console.html'), 'utf8') });
+    if (url.pathname === '/') return route.fulfill({ contentType: 'text/html', body: require('../web/page.cjs').renderPage(path.join(__dirname, '..')) });
     if (url.pathname === '/api/mcp/install') {
       const body = req.postDataJSON(); installs.push(body);
       const reply = installReply || { status: 200, body: { ok: true, client: body.client } };

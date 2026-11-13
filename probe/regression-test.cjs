@@ -15,6 +15,8 @@ function harness(t, options = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ctf-console-test-'));
   fs.cpSync(path.join(__dirname, '..', 'remote'), path.join(root, 'remote'), { recursive: true });
   fs.copyFileSync(path.join(__dirname, '..', 'upload-hash.js'), path.join(root, 'upload-hash.js'));
+  fs.copyFileSync(path.join(__dirname, '..', 'console.html'), path.join(root, 'console.html'));
+  fs.cpSync(path.join(__dirname, '..', 'web'), path.join(root, 'web'), { recursive: true });
   const timers = new Set();
   const intervals = new Map();
   const output = [];     // console.log/error 输出,按调用顺序记录
@@ -39,9 +41,15 @@ function harness(t, options = {}) {
   let exitCode = null;
   proc.exit = code => { exitCode = code; };
   Object.defineProperty(proc, 'exitCode', { get: () => exitCode, configurable: true });
-  let source = fs.readFileSync(path.join(__dirname, '..', 'console.js'), 'utf8');
+  // The server source lives in server/*.js. Like console.js, run every part as its own script, in order, in one shared scope.
+  const { PARTS, partFile } = require('../server/parts.cjs');
+  const repo = path.join(__dirname, '..');
   // Exercise retained legacy code only inside an isolated VM with fake SSH.
-  if (options.legacyRemote) source = source.replace("const PAUSED_REMOTE_ENGINES = new Set(['claude', 'codex']);", 'const PAUSED_REMOTE_ENGINES = new Set();');
+  const readPart = name => fs.readFileSync(partFile(repo, name), 'utf8')
+    .replace("const PAUSED_REMOTE_ENGINES = new Set(['claude', 'codex']);", match => options.legacyRemote ? 'const PAUSED_REMOTE_ENGINES = new Set();' : match);
+  // Performance probes compare against older single-file versions by intercepting this read; such a source runs as one script.
+  const entry = fs.readFileSync(path.join(repo, 'console.js'), 'utf8'), monolith = entry.includes('\nstore.load();');
+  const source = monolith ? entry : readPart(PARTS.at(-1)); // otherwise the boot part, split below at store.load()
   const boundary = source.lastIndexOf('\nstore.load();');
   assert.ok(boundary > 0);
   const context = vm.createContext({
@@ -58,6 +66,7 @@ function harness(t, options = {}) {
   });
   // Baseline comparisons (performance-check, load-check) evaluate older sources that predate some of these names.
   const exported = 'store zc ZcClient RingBuf sessions queue pump indexer server INDEX_REQUIRED_COLS T_GLOBAL SEARCH_POLICY DEFAULT_TEMPLATES renderPrompt precheckModel makeFlagWindow newChallenge mirrorMeta dispatchChallenge stopChallenge feedChallenge turnStarted turnCompleted appendDelta flushAllLogs setStatus reconcile correctStaleRunning sseClients sseSend autoWriteup nativeWorkspace pauseNativeSessions killOrphanAppServer sidIndex challengeBySession RemoteCliExecutor remoteExecutors executorIdOf startupRemoteExecutors cleanupCancelledUploads'.split(' ');
+  if (!monolith) for (const name of PARTS.slice(0, -1)) vm.runInContext(readPart(name), context, { filename: partFile(repo, name) });
   const app = vm.runInContext(source.slice(0, boundary)
     + `\n({${exported.map(name => `${name}: typeof ${name} === 'undefined' ? undefined : ${name}`).join(', ')}})`, context);
   app.store.load();
@@ -4428,7 +4437,12 @@ test('the console page ships clickjacking and referrer hardening headers', async
   assert.equal(first.headers['x-frame-options'], 'DENY');
   assert.equal(first.headers['referrer-policy'], 'no-referrer');
   assert.ok(first.body.includes('<!DOCTYPE html>'));
+  // The page is one document: console.html with its web/ stylesheet and scripts inlined, each script named for devtools.
+  assert.ok(!/<script src=|<link rel="stylesheet"/.test(first.body) && first.body.includes('//# sourceURL=web/main.js') && first.body.includes('<style>'));
   assert.equal((await api(app, 'GET', '/')).body, first.body); // mtime 未变走缓存
+  fs.appendFileSync(path.join(app.root, 'web', 'main.js'), '// edited part\n');
+  fs.utimesSync(path.join(app.root, 'web', 'main.js'), new Date(), new Date(Date.now() + 5000));
+  assert.ok((await api(app, 'GET', '/')).body.includes('// edited part'), 'editing any part refreshes the cached page');
   fs.writeFileSync(pageFile, first.body.replace('<title>', '<title>改'));
   assert.ok((await api(app, 'GET', '/')).body.includes('<title>改')); // mtime 变更后重读
 });
@@ -6329,7 +6343,7 @@ test('competitions may reuse a title; only a repeat inside one competition is nu
   for (const [title, contest] of [['signin', 'Cup A'], ['signin', 'Cup B'], ['SignIn', 'Cup A'], ['signin', 'Cup A']]) made.push((await create(title, contest)).body.challenge);
   assert.deepEqual(made.map(c => c.title), ['signin', 'signin', 'SignIn (2)', 'signin (3)']);
   assert.equal(new Set(made.map(c => c.dir.toLowerCase())).size, 4, 'every challenge owns its directory');
-  assert.equal(made[1].dir, 'signin (2)');
+  assert.deepEqual(made.map(c => c.dir), ['signin', 'signin (2)', 'SignIn (3)', 'signin (4)'], 'directories are numbered from the title as entered');
   for (const c of made) assert.ok(fs.statSync(path.join(app.root, 'tasks', c.dir)).isDirectory());
   // Saving other fields with an unchanged title leaves a numbered directory alone.
   const kept = await api(app, 'PUT', '/api/challenges/' + made[1].id, { title: 'signin', desc: 'edited' });

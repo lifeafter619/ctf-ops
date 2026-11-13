@@ -1,0 +1,505 @@
+'use strict';
+// 会话跟踪:判定与自动收尾、输出缓冲与日志落盘、状态流转、回合边界、事件入口
+function restoreWorkflow(c) {
+  if (!Array.isArray(c.candidates)) {
+    c.candidates = c.flag ? [{ value: c.flag, confidence: null, verdict: 'pending', observedAt: c.dispatchedAt || c.createdAt || now(), sessionId: c.sessionId }] : [];
+    if (c.flag) { c.flag = null; c.status = 'review'; }
+    c.pendingAction = null;
+  }
+  c.solveMs = Math.max(0, Number(c.solveMs) || 0);
+  c.solveStartedAt = null; // Last persisted checkpoint excludes unobserved downtime after a crash.
+  c.verdictRevision = Number(c.verdictRevision) || 0;
+  c.pendingAction ||= null;
+  if (c.pendingAction?.status === 'sending') {
+    c.pendingAction.status = 'uncertain';
+    c.pendingAction.error = '控制台在发送期间重启；送达情况未知，请检查原生会话，不会自动重发';
+  }
+}
+
+function pauseSolve(c) {
+  if (c.solveStartedAt != null) c.solveMs = (Number(c.solveMs) || 0) + Math.max(0, now() - c.solveStartedAt);
+  c.solveStartedAt = null;
+}
+
+function pauseNativeSessions() {
+  for (const c of store.challenges) if (executorIdOf(c) === 'local' || c.remoteSession?.native) {
+    pauseSolve(c);
+    const s = sessions.get(c.sessionId);
+    if (s) s.connectionLost = true;
+  }
+  saveChallenges();
+}
+
+function startSolve(c, s) {
+  if (s?.turnOpen && !s.connectionLost && s.turnPurpose !== 'writeup' && c.status === 'running' && c.solveStartedAt == null) {
+    c.solveStartedAt = now();
+    saveChallenges();
+    sseSend({ type: 'refresh' });
+  }
+}
+
+const idleStatus = c => c.flag ? 'solved' : c.candidates?.some(x => x.sessionId === c.sessionId && x.verdict === 'pending') ? 'review' : 'idle';
+
+function resetWorkflow(c) {
+  pauseSolve(c);
+  c.flag = null; c.wpFed = false; c.pendingAction = null;
+  c.verdictRevision = (c.verdictRevision || 0) + 1;
+  c.solveMs = 0;
+}
+
+function recordCandidate(c, hit) {
+  c.candidates ||= [];
+  const prior = c.candidates.find(x => x.sessionId === c.sessionId && x.value === hit.value);
+  if (prior) {
+    if (prior.verdict !== 'pending' || hit.confidence == null || hit.confidence <= (prior.confidence ?? -1)) return;
+    prior.confidence = hit.confidence;
+  } else {
+    if (c.candidates.length >= FLAG_SEEN_CAP) {
+      const removable = c.candidates.findIndex(x => x.sessionId !== c.sessionId || x.verdict === 'pending');
+      // shortcut: retain all 256 decided values; redispatch starts another session if this limit is reached.
+      if (removable < 0) return;
+      c.candidates.splice(removable, 1);
+    }
+    c.candidates.push({ value: hit.value, confidence: hit.confidence ?? null, verdict: 'pending', observedAt: now(), sessionId: c.sessionId });
+    addTimeline(c, 'candidate', hit.value);
+  }
+  c.candidates.sort((a, b) => (b.confidence ?? -1) - (a.confidence ?? -1) || a.observedAt - b.observedAt);
+  if (!c.flag) setStatus(c, 'review');
+  else saveChallenges();
+  if (!prior) sseSend({ type: 'candidate', challengeId: c.id, sessionId: c.sessionId });
+  sseSend({ type: 'refresh' });
+}
+
+function applyVerdict(c, body) {
+  if (typeof body.correct !== 'boolean' || !flagValueOk(body.value))
+    throw httpError(400, 'verdict 需 value 与布尔值 correct');
+  if (!c.sessionId || body.sessionId !== c.sessionId) throw httpError(409, '会话已改变，请刷新候选列表');
+  const candidate = c.candidates?.find(x => x.value === body.value && x.sessionId === c.sessionId);
+  if (!candidate) throw httpError(404, '该会话没有此候选值');
+  const next = body.correct ? 'correct' : 'incorrect';
+  if (candidate.verdict === next) {
+    if (c.pendingAction?.status === 'failed') { c.pendingAction.status = 'pending'; delete c.pendingAction.error; }
+    autoWriteup(c);
+    return;
+  }
+  const previous = { candidates: c.candidates.map(x => ({ ...x })), flag: c.flag, pendingAction: c.pendingAction,
+    verdictRevision: c.verdictRevision, wpFed: c.wpFed, status: c.status, solveMs: c.solveMs, solveStartedAt: c.solveStartedAt };
+  const priorAction = c.pendingAction, priorRevision = priorAction?.revision;
+  c.verdictRevision = (c.verdictRevision || 0) + 1;
+  candidate.verdict = next;
+  if (body.correct) {
+    for (const other of c.candidates) if (other !== candidate && other.verdict === 'correct') other.verdict = 'pending';
+    c.flag = candidate.value;
+  } else if (c.flag === candidate.value) c.flag = null;
+  // Rejecting another candidate while a flag stands changes nothing about that flag: its writeup follow-up stays
+  // (same object, so a send in flight keeps tracking it) and only moves to the new revision.
+  if (!body.correct && c.flag && priorAction?.kind === 'writeup' && priorAction.value === c.flag) priorAction.revision = c.verdictRevision;
+  else c.pendingAction = (!body.correct && c.flag) || (body.correct && !store.config.autoWriteup) ? null : {
+    kind: body.correct ? 'writeup' : 'correction', sessionId: c.sessionId,
+    revision: c.verdictRevision, value: candidate.value, status: 'pending',
+  };
+  if (body.correct) c.wpFed = false;
+  pauseSolve(c);
+  c.status = c.flag ? 'solved' : 'review';
+  if (!store._save('challenges.json', store.challenges)) {
+    Object.assign(c, previous);
+    if (priorAction) priorAction.revision = priorRevision;
+    throw httpError(500, '判定保存失败，未派发后续指令');
+  }
+  setStatus(c, c.status, body.correct ? 'flag-correct' : 'flag-incorrect', candidate.value);
+  if (body.correct) sseSend({ type: 'flag', challengeId: c.id, sessionId: c.sessionId, data: c.flag, active: turnActive(c) });
+  sseSend({ type: 'refresh' });
+  autoWriteup(c);
+}
+
+function trackSession(sessionId, challenge) {
+  if (zc.desktop && (executorIdOf(challenge) === 'local' || challenge.remoteSession?.native)) challenge.nativeSession = true;
+  let s = sessions.get(sessionId);
+  if (!s) {
+    s = { challengeId: challenge.id, rb: new RingBuf(store.config.ringBufferKB * 1024),
+      flagwin: makeFlagWindow(store.config.flagRegex, store.config.flagFormats, store.config.flagAuto), turnOpen: false, seenEventAt: now(), streamId: rid(12),
+      remoteSid: challenge.remoteSession?.id || null, executorId: executorIdOf(challenge) };
+    try {
+      const disk = diskLogTailCached(challenge);
+      s.rb.push(disk.tail);
+      // Continue the stream the browser already holds (released tracker or disk snapshot) instead of resetting its scrollback.
+      if (disk.tail) { s.streamId = disk.streamId; s.rb.total = disk.logOffset ?? disk.tail.length; logTailCache.delete(challenge.id); }
+    }
+    catch (e) { s.logError = '日志读取失败: ' + e.message; console.error('[log]', challenge.id, s.logError); }
+    sessions.set(sessionId, s);
+  }
+  return s;
+}
+
+function captureTurnGuard(c) {
+  const sid = c.sessionId, flag = c.flag, status = c.status, s = sessions.get(sid), generation = s?.turnGeneration;
+  return () => {
+    const current = sessions.get(sid);
+    return c.sessionId === sid && c.flag === flag && c.status === status && (!current
+      || (current.turnGeneration === generation && (current === s || !current.turnGeneration)));
+  };
+}
+
+// Only a persisted operator verdict can schedule a continuation.
+function autoWriteup(c) {
+  const action = c.pendingAction;
+  if (c.archived || !action || action.status !== 'pending' || action.sessionId !== c.sessionId || action.revision !== c.verdictRevision
+    || !c.sessionId || ['failed', 'interrupted', 'draft', 'queued'].includes(c.status)
+    || ((executorIdOf(c) === 'local' || c.remoteSession?.native) && zc.down) || turnActive(c) || dispatches.has(c.id) || hasPendingUploads(c)) return;
+  if (action.kind === 'writeup' && !store.config.autoWriteup) return;
+  if (action.kind === 'writeup' && c.flag !== action.value) return;
+  // A full pool leaves the action pending; pump() retries it as soon as a slot frees.
+  if (poolFull(c)) { slotWaiters.add(c.id); return; }
+  slotWaiters.delete(c.id);
+  const current = () => challengeById(c.id) === c && c.sessionId === action.sessionId
+    && c.pendingAction === action && c.verdictRevision === action.revision;
+  const remote = executorIdOf(c) !== 'local';
+  const prompt = action.kind === 'correction'
+    ? `操作员判定候选值 ${action.value} 不正确。保留已拒绝记录，不再重复提交此值；在本会话中依据现有证据继续解题，给出新的候选及置信度。不要写 writeup。`
+    : remote
+    ? `控制台收尾指令：Verified flag 已记录，解题回合已结束。只整理现有证据，不重新扫描或验证。
+1. 在本题目录(当前工作目录)写 writeup.md，引用原始证据路径、关键命令和最终验证；无法复现的部分明确标注。
+2. 新增 exp/payload/解题脚本仅放 artifacts/，不要搬动、删除或覆盖原始附件与已有工件；关键结论同步写 artifacts/notes.md。
+3. 不再输出 FLAG: 协议行；最后返回 writeup 路径和一句技术总结。`
+    : `控制台收尾指令：Verified flag 已记录，解题回合已结束。只整理现有证据，不重新扫描或验证。
+本题实际目录：${challengeDir(c)}
+1. 按 brain/prompt-modules/root/05-memory-writeup-env.md，在本题目录写 writeup.md，引用原始证据路径、关键命令和最终验证；无法复现的部分明确标注。
+2. 新增 exp/payload/解题脚本仅放本题 artifacts/，不要搬动、删除或覆盖原始附件与已有工件。
+3. 不再输出 FLAG: 协议行，不派生子 Agent；最后返回 writeup 路径和一句技术总结。`;
+  action.inputId ||= 'ctf-ops-' + rid(24);
+  action.prompt = prompt + `\n<!-- ctf-ops-action:${action.inputId} -->`;
+  action.status = 'sending'; action.attemptedAt = now(); delete action.completedAt;
+  if (!store._save('challenges.json', store.challenges)) {
+    action.status = 'failed'; action.error = '发送状态保存失败，未发送'; sseSend({ type: 'refresh' }); return;
+  }
+  if (action.kind === 'writeup') c.wpFed = true;
+  feedChallenge(c, action.prompt, { purpose: action.kind === 'writeup' ? 'writeup' : 'solve', action })
+    .then(() => {
+      if (!current() || action.status !== 'sending') return;
+      action.status = 'sent'; delete action.error;
+      addTimeline(c, action.kind === 'writeup' ? 'auto-wp' : 'verdict-correction', '已派发操作员判定后的指令');
+      store._save('challenges.json', store.challenges); sseSend({ type: 'refresh' });
+    })
+    .catch(e => {
+      if (!current()) return;
+      action.status = e.turnObserved ? 'sent' : e.deliveryUncertain ? 'uncertain' : 'failed';
+      action.error = action.status === 'uncertain' ? '送达情况未知，请检查原生会话；不会自动重发。' + (e.message || '') : String(e.message || e.code || e);
+      if (action.kind === 'writeup') c.wpFed = action.status !== 'failed';
+      store._save('challenges.json', store.challenges); sseSend({ type: 'refresh' });
+    });
+}
+
+async function reconcileActionDelivery(c) {
+  const action = c.pendingAction;
+  if (!action || action.status !== 'uncertain' || !action.prompt || action.sessionId !== c.sessionId) return false;
+  if (executorIdOf(c) !== 'local' && !c.remoteSession?.native) return false;
+  const response = await zc.req('session/messages', { sessionId: c.sessionId, limit: 200 });
+  if (response.error) throw httpError(502, response.error.message || '无法读取原生输入回执');
+  if (c.pendingAction !== action || action.sessionId !== c.sessionId || action.revision !== c.verdictRevision) return false;
+  const messages = response.result?.messages;
+  if (!Array.isArray(messages)) throw httpError(502, '原生输入回执格式不兼容');
+  const receipt = messages.find(message => message?.info?.role === 'user' && Array.isArray(message.parts)
+    && message.parts.filter(part => part.type === 'text').map(part => part.text).join('') === action.prompt);
+  if (!receipt) return false;
+  action.status = 'sent'; action.receiptMessageId = String(receipt.info.id); delete action.error;
+  if (action.kind === 'writeup') c.wpFed = true;
+  saveChallenges(); sseSend({ type: 'refresh' });
+  return true;
+}
+
+class RingBuf {
+  // flat + chunks 两段攒批:流式热路径 push 只做数组 append(均摊 O(1)),
+  // 总长超 2*cap 才 join+裁剪一次;原实现每条 delta 都 buf+x,O(cap) 拷贝随会话变长线性放大
+  constructor(cap) { this.cap = Math.max(4096, cap); this.flat = ''; this.chunks = []; this.chunkLen = 0; this.total = 0; }
+  push(x) {
+    if (!x) return;
+    this.total += x.length;
+    this.chunks.push(x); this.chunkLen += x.length;
+    if (this.flat.length + this.chunkLen > this.cap * 2) {
+      this.flat = copyText((this.flat + this.chunks.join('')).slice(-this.cap * 2));
+      this.chunks = []; this.chunkLen = 0;
+    }
+  }
+  tail(n) {
+    if (this.chunks.length) { this.flat += this.chunks.length === 1 ? this.chunks[0] : this.chunks.join(''); this.chunks = []; this.chunkLen = 0; }
+    return this.flat.slice(-n);
+  }
+}
+
+const LOG_PENDING_CAP = 4 * 1024 * 1024;
+function bufferLog(c, s, text) {
+  s.logBuf = (s.logBuf || '') + text;
+  if (s.logBuf.length <= LOG_PENDING_CAP) return;
+  flushLogBuf(c);
+  if (s.logBuf.length > LOG_PENDING_CAP) {
+    const removed = s.logBuf.slice(0, -LOG_PENDING_CAP);
+    s.logDropped = (s.logDropped || 0) + removed.length;
+    s.logWrittenBytes = Math.max(0, (s.logWrittenBytes || 0) - Buffer.byteLength(removed));
+    s.logBuf = copyText(s.logBuf.slice(-LOG_PENDING_CAP));
+    sseSend({ type: 'refresh' });
+  }
+}
+function publicAgent(agent) {
+  if (!agent || typeof agent.sessionId !== 'string' || !agent.sessionId) return undefined;
+  return { id: String(agent.id || agent.sessionId).slice(0, 200), name: String(agent.name || 'subagent').slice(0, 100), sessionId: agent.sessionId.slice(0, 200) };
+}
+function outputMessage(s, kind, partId, agent) {
+  if (s.outputMessage?.kind === kind && s.outputMessage?.agent?.sessionId === agent?.sessionId && (partId == null || s.outputPartId === partId)) return s.outputMessage;
+  const message = s.outputMessage = { id: s.rb.total, kind, t: now(), ...(agent ? { agent } : {}) };
+  s.outputPartId = partId;
+  const messages = s.outputMessages ||= [];
+  messages.push(message);
+  while (messages.length > 4000 || (messages.length > 1 && messages[1].id < s.rb.total - 8000)) messages.shift();
+  return message;
+}
+function appendDelta(c, delta, partId, origin, separator = false) {
+  const s = sessions.get(c.sessionId); if (!s) return;
+  if (!delta) return;
+  const agent = publicAgent(origin), changedAgent = s.outputMessage?.agent?.sessionId !== agent?.sessionId;
+  if ((partId != null && s.flagPartId !== partId) || changedAgent) {
+    // Public text parts are separate messages even when the preceding part has no trailing newline.
+    if (s.flagPartId != null && s.turnPurpose !== 'writeup') for (const hit of s.flagwin.feed('\n')) recordCandidate(c, hit);
+    if ((s.lastOutputChar || s.rb.total) && s.lastOutputChar !== '\n') appendDelta(c, '\n', s.flagPartId, s.outputMessage?.agent, true);
+    s.flagwin.reset(); s.flagPartId = partId;
+  }
+  const message = outputMessage(s, 'assistant', partId, agent);
+  // Only actual parent output can acknowledge the next parent prompt.
+  if (!agent && !separator) { delete s.awaitingTurnStart; s.eventCount = (s.eventCount || 0) + 1; }
+  s.seenEventAt = now();
+  startSolve(c, s);
+  s.rb.push(delta);
+  s.lastOutputChar = delta.slice(-1);
+  bufferLog(c, s, delta);
+  sseSend({ type: 'delta', challengeId: c.id, sessionId: c.sessionId, streamId: s.streamId, offset: s.rb.total - delta.length, data: delta, message });
+  if (s.turnPurpose !== 'writeup') for (const hit of s.flagwin.feed(delta)) recordCandidate(c, hit);
+}
+
+// 回合边界/续喂等 UI 横幅:进内存环 + SSE,同时走日志缓冲持久化(重启后 diskLogTail 恢复时仍在)
+function pushLine(c, line, kind = 'system', agent) {
+  const s = sessions.get(c.sessionId); if (!s) return;
+  const message = outputMessage(s, kind, s.rb.total, publicAgent(agent));
+  s.rb.push(line);
+  s.lastOutputChar = line.slice(-1);
+  bufferLog(c, s, line);
+  sseSend({ type: 'delta', challengeId: c.id, sessionId: c.sessionId, streamId: s.streamId, offset: s.rb.total - line.length, data: line, message });
+}
+
+// Failed batches stay buffered for the next flush; bufferLog bounds memory during prolonged disk failures.
+// atSid:重新派发等场景旧会话的 sessionId(此时 c.sessionId 已指向新会话)
+function flushLogBuf(c, atSid, final = false) {
+  const sid = atSid || (c && c.sessionId);
+  const s = sid && sessions.get(sid);
+  if (!s || !s.logBuf) return;
+  // Deltas may split a surrogate pair; keep the high surrogate until the next delta or final flush.
+  const last = s.logBuf.charCodeAt(s.logBuf.length - 1);
+  const end = s.logBuf.length - (!final && s.turnOpen && last >= 0xd800 && last <= 0xdbff ? 1 : 0);
+  if (!end) return;
+  const bytes = Buffer.from(s.logBuf.slice(0, end));
+  let fd, written = s.logWrittenBytes || 0;
+  try {
+    fd = fs.openSync(checkedTaskWrite(c, 'session.log'), 'a');
+    while (written < bytes.length) {
+      const count = fs.writeSync(fd, bytes, written, bytes.length - written);
+      if (count <= 0) throw new Error('日志写入未前进');
+      written += count;
+    }
+    s.logBuf = s.logBuf.slice(end); s.logWrittenBytes = 0;
+    if (sid === c.sessionId) markReleasable(c); // Periodic retries also release terminal trackers after recovery.
+    if (s.logWriteError) { delete s.logWriteError; sseSend({ type: 'refresh' }); }
+  } catch (e) {
+    // Remove fully written UTF-8 characters; retain any partial character's byte offset for retry.
+    let boundary = written;
+    while (boundary > 0 && boundary < bytes.length && (bytes[boundary] & 0xc0) === 0x80) boundary--;
+    if (boundary) s.logBuf = copyText(s.logBuf.slice(bytes.subarray(0, boundary).toString('utf8').length));
+    s.logWrittenBytes = written - boundary;
+    if (s.logWriteError !== e.message) {
+      s.logWriteError = e.message; console.error('session.log 写入失败:', e.message); sseSend({ type: 'refresh' });
+    }
+  } finally { if (fd !== undefined) try { fs.closeSync(fd); } catch (e) { console.error('日志句柄关闭失败:', e.message); } }
+}
+function flushAllLogs(final = false) {
+  let challenges;
+  for (const [sid, s] of sessions) {
+    if (!s.logBuf) {
+      // 终态卡片释放 ring buffer(单题最大 4MB,整场赛事几十题会累积上百 MB):
+      // setStatus/flushLogBuf 在终态且无待写日志时打 _releasable 标记,这里只查带标记的条目,
+      // 其余条目保持零扫描 fast-path(见 regression "idle log flush avoids reading challenge entries")
+      if (s._releasable) {
+        challenges ||= new Map(store.challenges.map(c => [c.id, c]));
+        const c0 = challenges.get(s.challengeId);
+        if (c0 && sid === c0.sessionId && !turnActive(c0)
+          && (c0.status === 'solved' || c0.status === 'failed' || c0.status === 'interrupted')) releaseSession(sid, c0);
+        else if (c0 && sid !== c0.sessionId) sessions.delete(sid);
+        else s._releasable = false; // 条件暂不满足(如已续喂复活):清标记,回到零扫描路径
+      }
+      continue;
+    }
+    // Build one lookup only when logs are pending; idle sessions need no challenge scans.
+    challenges ||= new Map(store.challenges.map(c => [c.id, c]));
+    const c = challenges.get(s.challengeId);
+    if (c) flushLogBuf(c, sid, final || sid !== c.sessionId); else s.logBuf = ''; // 卡片已删:丢弃,防缓冲泄漏
+    if (c && sid !== c.sessionId && !s.logBuf && !starting.has(c.id)) sessions.delete(sid);
+  }
+}
+setInterval(flushAllLogs, 200);
+setInterval(() => {
+  let changed = false;
+  for (const c of store.challenges) if (c.solveStartedAt != null) {
+    pauseSolve(c); c.solveStartedAt = now(); changed = true;
+  }
+  if (changed) saveChallenges();
+}, 15000);
+
+// 终态且无回合无待写日志的会话条目可安全释放(内存治理,见 flushAllLogs 的 _releasable 分支)。
+// 只打标记不直接删:stopChallenge 在 setStatus 之后还要 pushLine 停止横幅,当场删会丢输出。
+function markReleasable(c) {
+  const s = sessions.get(c.sessionId);
+  if (!s) return;
+  s._releasable = !s.turnOpen && !s.logBuf
+    && (c.status === 'solved' || c.status === 'failed' || c.status === 'interrupted');
+}
+
+// 不是操作者触发的停止:留一条提醒,直到继续/重新派发/解出或操作者手动关闭
+const ALERT_EVENTS = new Set(['turn-failed', 'session-dead', 'reconcile-dead', 'reconcile-restart', 'proc-dead', 'remote-exit-error', 'remote-proc-error', 'dispatch-failed']);
+let lastAlertAt = 0;
+function setStatus(c, status, event, note) {
+  if (status !== 'running') pauseSolve(c);
+  else { const s = sessions.get(c.sessionId); if (s) s.stall = null; } // 新回合重新计算卡住
+  c.status = status;
+  if (event) addTimeline(c, event, note);
+  if (status !== 'solved' && status !== 'running' && (ALERT_EVENTS.has(event) || (event === 'turn-completed' && status === 'idle')))
+    c.alert = { event, note: note || '', t: lastAlertAt = Math.max(now(), lastAlertAt + 1, (c.alert?.t || 0) + 1) };
+  else if (['running', 'queued', 'solved', 'review'].includes(status) || event === 'stopped') c.alert = null;
+  indexer.updateTask(c);
+  sseSend({ type: 'status', challengeId: c.id, sessionId: c.sessionId, data: status, active: c.status === 'running' || !!sessions.get(c.sessionId)?.turnOpen, alert: c.alert || null });
+  markReleasable(c);
+  mirrorMeta(c);
+  saveChallenges();
+}
+
+// --- 回合边界(多信号合并去重) ---
+function turnStarted(c) {
+  if (!c.sessionId) return;
+  const s = sessions.get(c.sessionId) || trackSession(c.sessionId, c);
+  delete s.awaitingTurnStart;
+  s.seenEventAt = now();
+  if (s.turnOpen) { startSolve(c, s); return; }
+  s.turnPurpose = 'solve';
+  s.turnGeneration = (s.turnGeneration || 0) + 1;
+  s.turnOpen = true;
+  if (c.status === 'queued') {
+    const qi = queue.indexOf(c.id); if (qi >= 0) queue.splice(qi, 1);
+  }
+  if (c.status !== 'running') {   // 桌面端人工接手等场景
+    setStatus(c, 'running', 'external-turn');
+  }
+  startSolve(c, s);
+}
+function turnCompleted(c, payload) {
+  const s = sessions.get(c.sessionId); if (!s) return;
+  s.seenEventAt = now();
+  if (!s.turnOpen || (s.awaitingTurnStart && s.awaitingTurnStart === s.turnGeneration)) return;
+  pauseSolve(c);
+  s.turnOpen = false;
+  appendDelta(c, '\n');
+  const dur = payload && payload.duration ? ` (${Math.round(payload.duration / 1000)}s)` : '';
+  const line = `\n— 回合结束${dur} —\n`;
+  pushLine(c, line);
+  flushLogBuf(c); // 回合边界立即落盘:崩溃恢复时日志完整到回合末尾
+  if (s.turnPurpose === 'writeup' && c.pendingAction?.kind === 'writeup') c.pendingAction.completedAt = now();
+  s.turnPurpose = null;
+  if (['running', 'solved', 'review'].includes(c.status)) setStatus(c, idleStatus(c), 'turn-completed');
+  if (c.remoteSession?.native) pullRemoteArtifacts(c, remoteExecutors.get(executorIdOf(c)));
+  autoWriteup(c);
+  pump(); // 有槽位空出则出队下一个
+}
+
+const touchSession = sid => {
+  const s = sessions.get(sid);
+  if (!s) return;
+  s.seenEventAt = now(); s.eventCount = (s.eventCount || 0) + 1;
+  const c = challengeBySession(sid); if (!c) return;
+  if (s.connectionLost && zc.desktop && !zc.down) delete s.connectionLost; // An event through the live connection proves it.
+  if (s.unpersisted) { delete s.unpersisted; indexer.updateTask(c); }
+  startSolve(c, s);
+  if (s.stall) { s.stall = null; sseSend({ type: 'stall', challengeId: c.id, data: null }); }
+};
+const STALL_SILENT_MS = 5 * 60000;
+function setStall(c, s, kind) {
+  if (s.stall?.kind === kind) return;
+  s.stall = { kind, since: s.seenEventAt };
+  sseSend({ type: 'stall', challengeId: c.id, data: s.stall });
+}
+
+function turnFailed(c, payload) {
+  const s = sessions.get(c.sessionId);
+  if (!s?.turnOpen) return;
+  pauseSolve(c); s.turnOpen = false; delete s.awaitingTurnStart;
+  const message = String(payload?.error?.message || payload?.error || payload?.message || '模型回合失败');
+  if (c.pendingAction && ['sending', 'sent'].includes(c.pendingAction.status) && s.turnPurpose === 'writeup') {
+    c.pendingAction.status = 'failed'; c.pendingAction.error = message; c.wpFed = false;
+  }
+  s.turnPurpose = null;
+  setStatus(c, c.flag ? 'solved' : idleStatus(c) === 'review' ? 'review' : 'failed', 'turn-failed', message);
+  if (c.remoteSession?.native) pullRemoteArtifacts(c, remoteExecutors.get(executorIdOf(c)));
+  flushLogBuf(c); sseSend({ type: 'refresh' }); autoWriteup(c); pump();
+}
+
+zc.notifyHandler = j => {
+  const p = j.params || {};
+  if (typeof p !== 'object' || Array.isArray(p)) return;
+  const s = sessions.get(p.sessionId);
+  const ending = (j.method === 'session/event' && p.type === 'turn.completed')
+    || (j.method === 'state.updated' && p.reason === 'prompt_completed')
+    || (j.method === 'computer-use/operation-event' && p.kind === 'turn-completed');
+  if (ending && s?.awaitingTurnStart && s.awaitingTurnStart === s.turnGeneration) return;
+  const failed = (j.method === 'session/event' && p.type === 'turn.failed')
+    || (j.method === 'state.updated' && p.reason === 'prompt_failed')
+    || (j.method === 'computer-use/operation-event' && p.kind === 'turn-failed');
+  if (failed && s?.awaitingTurnStart === s?.turnGeneration && starting.has(s?.challengeId)) return;
+  if (s && !ending && ((j.method === 'session/event' && (/tool/i.test(p.type || '') || p.type === 'activity'))
+    || (j.method === 'computer-use/operation-event' && p.kind))) delete s.awaitingTurnStart;
+  if (j.method === 'session/event') {
+    const c = challengeBySession(p.sessionId); if (!c) return;
+    if (p.type === 'settings') { if (s) delete s.nativeSettings; return; } // Changed elsewhere: the next send re-reads.
+    if (!publicAgent(p.agent)) touchSession(p.sessionId);
+    if (p.type === 'model.streaming') {
+      const pl = p.payload || {};
+      if (pl.kind === 'text_delta' && typeof pl.delta === 'string') appendDelta(c, pl.delta, pl.partId, p.agent);
+      else if (typeof pl.delta === 'string') { const s = sessions.get(c.sessionId); if (s) delete s.awaitingTurnStart; }
+    } else if (p.type === 'agent.status' && publicAgent(p.agent)) {
+      const status = { started: '开始执行', completed: '本轮完成', failed: '本轮失败', unavailable: '实时订阅不可用，可在结束后查看历史摘要' }[p.payload?.status];
+      if (status) pushLine(c, '\n' + status + '\n', 'subagent', p.agent);
+    } else if (p.type === 'turn.started') turnStarted(c);
+    else if (p.type === 'turn.completed') turnCompleted(c, p.payload);
+    else if (p.type === 'turn.failed') turnFailed(c, p.payload);
+    return;
+  }
+  if (j.method === 'state.updated' && p.sessionId) {
+    const c = challengeBySession(p.sessionId); if (!c) return;
+    touchSession(p.sessionId);
+    if (p.reason === 'prompt_started') turnStarted(c);
+    else if (p.reason === 'prompt_completed') turnCompleted(c, null);
+    else if (p.reason === 'prompt_failed') turnFailed(c, p);
+    return;
+  }
+  if (j.method === 'computer-use/operation-event' && p.sessionId) {
+    const c = challengeBySession(p.sessionId); if (!c) return;
+    touchSession(p.sessionId);
+    if (p.kind === 'turn-started') turnStarted(c);
+    else if (p.kind === 'turn-completed') turnCompleted(c, null);
+    else if (p.kind === 'turn-failed') turnFailed(c, p);
+  }
+};
+
+// 事件热路径(每条文本增量都查一次)的 O(1) 索引;命中校验 sessionId 归属,漏删自愈
+const sidIndex = new Map();
+const challengeBySession = sid => {
+  if (!sid) return undefined;
+  const hit = sidIndex.get(sid);
+  if (hit && hit.sessionId === sid) return hit;
+  if (hit) sidIndex.delete(sid);
+  const c = store.challenges.find(x => x.sessionId === sid);
+  if (c) sidIndex.set(sid, c);
+  return c;
+};

@@ -7,7 +7,7 @@ const { execFileSync } = require('node:child_process');
 const { Worker } = require('node:worker_threads');
 const root = path.resolve(__dirname, '..');
 const baseline = process.argv[2]; // Optional git ref or directory containing console.js.
-const sourceFor = version => version === 'working' ? fs.readFileSync(path.join(root, 'console.js'), 'utf8')
+const sourceFor = version => version === 'working' ? require('../server/parts.cjs').source(root)
   : fs.existsSync(path.join(version, 'console.js')) ? fs.readFileSync(path.join(version, 'console.js'), 'utf8')
   : execFileSync('git', ['show', `${version}:console.js`], { cwd: root, encoding: 'utf8', maxBuffer: 4 * 1024 * 1024 });
 const harnessSource = fs.readFileSync(path.join(__dirname, 'regression-test.cjs'), 'utf8');

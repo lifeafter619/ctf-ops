@@ -11,7 +11,7 @@ module.exports = async page => {
     config: { workspace: 'fixture', defaultModel: { providerId: 'fixture', modelId: 'model', reasoningLevel: 'high' }, executors: [], maxConcurrent: 4 } };
   await context.route('**/*', async route => {
     const req = route.request(), url = new URL(req.url());
-    if (url.pathname === '/') return route.fulfill({ contentType: 'text/html', body: fs.readFileSync(path.join(__dirname, '../console.html'), 'utf8') });
+    if (url.pathname === '/') return route.fulfill({ contentType: 'text/html', body: require('../web/page.cjs').renderPage(path.join(__dirname, '..')) });
     let result = { ok: true };
     if (url.pathname === '/api/state') result = state;
     else if (url.pathname === '/api/models') result = { providers: [{ providerId: 'fixture', models: ['model'], reasoningLevels: { model: ['medium', 'high', 'xhigh'] } },

@@ -31,7 +31,7 @@ if (!playwright) {
   process.exit(2);
 }
 
-const html = fs.readFileSync(path.join(ROOT, 'console.html'));
+const html = require('../web/page.cjs').renderPage(ROOT);
 const server = http.createServer((req, res) => {
   res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
   res.end(html);

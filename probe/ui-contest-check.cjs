@@ -5,7 +5,7 @@ const path = require('node:path');
 // Startup competition prompt: create a competition on its own, pick an existing one, and default new tasks to it.
 module.exports = async page => {
   const context = await page.context().browser().newContext();
-  const html = fs.readFileSync(path.join(__dirname, '..', 'console.html'), 'utf8');
+  const html = require('../web/page.cjs').renderPage(path.join(__dirname, '..'));
   const failures = [], errors = [], created = [], exportsSeen = [];
   let checks = 0, contestFailure = false, wpMissing = false;
   const check = (value, message) => { checks++; if (!value) failures.push(message); };

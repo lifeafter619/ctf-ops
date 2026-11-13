@@ -57,7 +57,7 @@ console.js（Node ≥24，监听 0.0.0.0:7891）
 
 ```
 ctf-web-zcode/
-├─ console.js            # 全部服务端逻辑 + 内嵌前端（本设计的实现物）
+├─ console.js            # 服务端入口（2026-11-13 起逻辑拆到 server/*.js，前端拆到 console.html + web/，见 internals.md 1.0）
 ├─ data/                 # 运行时状态（gitignore 可选）
 │  ├─ config.json        # 端口/token/默认模型/并发/flag正则/zcode路径
 │  ├─ boards.json        # 板块（题型）列表

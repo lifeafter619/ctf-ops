@@ -7,7 +7,7 @@ const { EventEmitter } = require('node:events');
 const { PassThrough } = require('node:stream');
 
 assert.equal(typeof global.gc, 'function', 'run with node --expose-gc probe/memory-check.cjs');
-const source = fs.readFileSync(path.join(__dirname, '..', 'console.js'), 'utf8');
+const source = require('../server/parts.cjs').source(path.join(__dirname, '..'));
 const context = vm.createContext({ Buffer, require, sseSend() {} });
 const { RingBuf, makeFlagWindow } = vm.runInContext(
   source.slice(source.indexOf('const FLAG_SEEN_CAP'), source.indexOf('function trackSession'))

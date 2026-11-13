@@ -4,7 +4,7 @@ const path = require('node:path');
 
 module.exports = async page => {
   const context = await page.context().browser().newContext();
-  const html = fs.readFileSync(path.join(__dirname, '..', 'console.html'), 'utf8');
+  const html = require('../web/page.cjs').renderPage(path.join(__dirname, '..'));
   const failures = [], errors = [], requests = [];
   let checks = 0, failUpload = false, failDispatch = false, queue = false, precheckFail = false, uploadGate = null;
   const check = (value, message) => { checks++; if (!value) failures.push(message); };

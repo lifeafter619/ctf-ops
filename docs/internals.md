@@ -6,12 +6,20 @@
 ## 1. 进程模型
 
 ```
-console.js（Node ≥ 24，零 npm 依赖，监听 0.0.0.0:7891）
+console.js → server/*.js（Node ≥ 24，零 npm 依赖，监听 0.0.0.0:7891）
  ├─ zcclient / desktop-client：连接本机 zcode 桌面的原生会话与模型服务
  ├─ indexer：原生标题同步；保留旧 headless 索引实现
  ├─ upload：附件流式落盘 tasks/<题名>/
  └─ 远程项目：桌面原生项目服务执行，SSH 同步附件与规则
 ```
+
+### 1.0 源码布局（2026-11-13 拆分）
+
+`console.js` 只是入口：按 `server/parts.cjs` 列出的顺序，把 `server/*.js` 各自作为一段脚本在当前上下文执行（`vm.Script#runInThisContext`，文件名保留，报错栈指向具体分片）。分片**不是独立模块**，它们共享同一个顶层作用域：前面分片的 `const` / `function` 后面的分片直接可用，顶层代码不能调用后面分片里的声明。脚本没有模块包装，`require` 与 `__dirname`（仓库根目录）由入口挂到全局。新增分片：建文件、以 `'use strict';` 开头、登记进 `parts.cjs`。能写成独立模块的新功能（如 `wp-export.cjs`）优先写成普通 CommonJS 模块，从 `server/core.js` 里 `require`。
+
+页面同理：`console.html` 用普通的 `<link>` / `<script src="web/…">` 引用样式与脚本，`web/page.cjs` 的 `renderPage()` 在响应 `GET /` 时把它们内联成一个文档（每段脚本带 `sourceURL`，开发者工具里按文件显示）；任一文件的修改时间变化即重新生成。页面仍是一次请求，不需要给静态文件开免令牌路由。
+
+测试装载与生产一致：`probe/regression-test.cjs` 的 `harness()` 逐个执行分片（最后的 `boot.js` 在 `store.load()` 处切开，监听换成桩）；UI 探针用 `renderPage()` 取页面。**不要在仓库根目录直接 `node console.js` 做试验**：端口被正在运行的控制台占用时，退出路径会把刚读入的状态写回 `data/`。要验证入口，把代码复制到临时目录并换端口。
 
 ### 1.1 执行器路由（多执行器）
 

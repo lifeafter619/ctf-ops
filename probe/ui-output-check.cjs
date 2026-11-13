@@ -19,7 +19,7 @@ module.exports = async page => {
   await context.route('**/*', route => {
     const pathname = new URL(route.request().url()).pathname;
     return route.fulfill({ contentType: pathname === '/' ? 'text/html' : 'application/json',
-      body: pathname === '/' ? fs.readFileSync(path.join(__dirname, '../console.html'), 'utf8')
+      body: pathname === '/' ? require('../web/page.cjs').renderPage(path.join(__dirname, '..'))
         : JSON.stringify(pathname === '/api/state' ? state : pathname.endsWith('/messages')
           ? { sessionId: fixture.sessionId, streamId: fixture.streamId, logOffset: historyOffset, messages: history } : { providers: [], ok: true }) });
   });

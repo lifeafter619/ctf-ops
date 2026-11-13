@@ -11,7 +11,7 @@ for (const target of [process.env.PLAYWRIGHT_MODULE, 'playwright', 'C:/Users/len
   try { playwright = require(target); break; } catch (error) { if (error.code !== 'MODULE_NOT_FOUND') throw error; }
 }
 if (!playwright) throw new Error('Playwright is unavailable; set PLAYWRIGHT_MODULE to an installed module.');
-const readVersion = version => version === 'working' ? fs.readFileSync(path.join(root, 'console.html'), 'utf8')
+const readVersion = version => version === 'working' ? require('../web/page.cjs').renderPage(root)
   : fs.existsSync(path.join(version, 'console.html')) ? fs.readFileSync(path.join(version, 'console.html'), 'utf8')
   : execFileSync('git', ['show', `${version}:console.html`], { cwd: root, encoding: 'utf8', maxBuffer: 4 * 1024 * 1024 });
 const median = values => +[...values].sort((a, b) => a - b)[Math.floor(values.length / 2)].toFixed(2);
