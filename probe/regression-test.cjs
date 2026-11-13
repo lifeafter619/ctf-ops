@@ -48,7 +48,7 @@ function harness(t, options = {}) {
     __dirname: root, Buffer, URL,
     console: { log: (...args) => output.push(['log', ...args]), error: (...args) => output.push(['error', ...args]) },
     process: proc,
-    require: name => name === './upload-store.cjs' ? require('../upload-store.cjs') : name === 'os' ? { ...os, homedir: () => root }
+    require: name => name.startsWith('./') ? require(path.join(__dirname, '..', name)) : name === 'os' ? { ...os, homedir: () => root }
       : name === 'crypto' && options.crypto ? options.crypto
       : name === 'fs' && options.fs ? options.fs
       : name === 'child_process' && (options.spawn || options.exec) ? { ...require(name),
@@ -608,6 +608,10 @@ test('native creation and dispatch stay responsive while desktop title synchroni
         assert.equal(created.status, 200);
         const c = app.store.challenges.find(item => item.title === 'native-latency');
         assert.equal((await api(app, 'POST', `/api/challenges/${c.id}/dispatch`, {})).status, 200);
+        // zcode stores the session row when the first turn starts; a rename sent before that fails "Session not found after write".
+        assert.equal(renames, 0, 'no title is sent for a session the desktop has not stored yet');
+        app.zc.notifyHandler({ method: 'session/event', params: { sessionId: c.sessionId, type: 'turn.started' } });
+        await tick();
         assert.equal((await api(app, 'GET', '/api/state')).status, 200);
       })(),
       new Promise((_, reject) => { timeout = setTimeout(() => reject(new Error('Creation or dispatch waited for desktop title synchronization')), 1500); }),
@@ -655,9 +659,11 @@ test('native title synchronization retries a failed title and skips a deleted ca
 test('redispatch releases retired and rejected native title caches', async t => {
   const app = harness(t), c = app.add('native-title-lifetime'), original = app.zc.req;
   app.zc.desktop = {};
-  await app.dispatchChallenge(c, true); app.turnCompleted(c); await tick();
+  const started = () => app.zc.notifyHandler({ method: 'session/event', params: { sessionId: c.sessionId, type: 'turn.started' } });
+  await app.dispatchChallenge(c, true); started(); app.turnCompleted(c); await tick();
   const retired = c.sessionId;
-  await app.dispatchChallenge(c, true); app.turnCompleted(c); await tick();
+  assert.equal(app.indexer._updates.has(retired), true);
+  await app.dispatchChallenge(c, true); started(); app.turnCompleted(c); await tick();
   assert.equal(app.indexer._updates.has(retired), false, 'a replaced session must release its desktop cache');
   const sid = c.sessionId;
   app.zc.req = async (method, params) => method === 'session/send' ? { error: { message: 'rejected fixture' } } : original(method, params);
@@ -3487,10 +3493,13 @@ test('remote draft paths cannot break dashboard display and names stay unique ac
   assert.equal((await api(app, 'GET', '/api/state')).status, 200);
   const workspace = path.join(app.root, 'other'); fs.mkdirSync(workspace);
   assert.equal((await api(app, 'PUT', '/api/config', { workspace })).status, 200);
-  assert.equal((await api(app, 'POST', '/api/challenges', { boardId: 'web', title: 'challenge@2026', executor: 'srv1' })).status, 409);
+  const twin = await api(app, 'POST', '/api/challenges', { boardId: 'web', title: 'challenge@2026', executor: 'srv1' });
+  assert.deepEqual([twin.status, twin.body.challenge.title, twin.body.challenge.dir], [200, 'challenge@2026 (2)', 'challenge@2026 (2)'], 'a repeated title is numbered instead of refused');
   const second = await api(app, 'POST', '/api/challenges', { boardId: 'web', title: 'another', executor: 'local' });
   assert.equal(second.status, 200);
-  assert.equal((await api(app, 'PUT', `/api/challenges/${second.body.challenge.id}`, { title: 'challenge@2026' })).status, 409);
+  const renamed = await api(app, 'PUT', `/api/challenges/${second.body.challenge.id}`, { title: 'challenge@2026' });
+  assert.deepEqual([renamed.status, renamed.body.challenge.title, renamed.body.challenge.dir], [200, 'challenge@2026', 'challenge@2026 (3)'], 'directory names stay unique across workspaces');
+  assert.ok(fs.existsSync(path.join(workspace, 'tasks', 'challenge@2026 (3)')));
 });
 
 test('desktop work on a queued challenge cancels its queued redispatch', async t => {
@@ -4800,9 +4809,9 @@ test('deleting a task keeps its directory unless purgeDir is requested', async t
   await api(app, 'PUT', '/api/challenges/' + kept.id + '/attachments?name=evidence.bin', 'payload');
   assert.equal((await api(app, 'DELETE', '/api/challenges/' + kept.id)).status, 200);
   assert.ok(fs.existsSync(path.join(app.root, 'tasks', 'keep-dir', 'evidence.bin')), 'default keeps the task scene');
-  const blocked = await create('keep-dir');
-  assert.equal(blocked.status, 409);
-  assert.match(blocked.body.error, /没有对应卡片/);
+  const again = await create('keep-dir');
+  assert.deepEqual([again.status, again.body.challenge.title, again.body.challenge.dir], [200, 'keep-dir', 'keep-dir (2)'], 'a kept scene never blocks the title; the new directory is numbered');
+  assert.ok(fs.existsSync(path.join(app.root, 'tasks', 'keep-dir', 'evidence.bin')), 'the kept scene is untouched');
 
   const purged = (await create('purge-dir')).body.challenge;
   await api(app, 'PUT', '/api/challenges/' + purged.id + '/attachments?name=evidence.bin', 'payload');
@@ -6312,3 +6321,168 @@ test('MCP CLI import drives the client binary with quoted argv and reports missi
   const notFound = await api(app, 'POST', '/api/mcp/install', { client: 'claude' });
   assert.equal(notFound.status, 503); assert.match(notFound.body.error, /PATH/);
 });
+
+test('competitions may reuse a title; only a repeat inside one competition is numbered', async t => {
+  const app = harness(t);
+  const create = (title, contest) => api(app, 'POST', '/api/challenges', { title, boardId: 'web', contest });
+  const made = [];
+  for (const [title, contest] of [['signin', 'Cup A'], ['signin', 'Cup B'], ['SignIn', 'Cup A'], ['signin', 'Cup A']]) made.push((await create(title, contest)).body.challenge);
+  assert.deepEqual(made.map(c => c.title), ['signin', 'signin', 'SignIn (2)', 'signin (3)']);
+  assert.equal(new Set(made.map(c => c.dir.toLowerCase())).size, 4, 'every challenge owns its directory');
+  assert.equal(made[1].dir, 'signin (2)');
+  for (const c of made) assert.ok(fs.statSync(path.join(app.root, 'tasks', c.dir)).isDirectory());
+  // Saving other fields with an unchanged title leaves a numbered directory alone.
+  const kept = await api(app, 'PUT', '/api/challenges/' + made[1].id, { title: 'signin', desc: 'edited' });
+  assert.deepEqual([kept.status, kept.body.challenge.dir], [200, 'signin (2)']);
+  const longTitle = 'x'.repeat(100);
+  const [first, second] = [(await create(longTitle, '')).body.challenge, (await create(longTitle, 'Cup B')).body.challenge];
+  assert.deepEqual([first.dir.length, second.dir.length, second.dir.endsWith(' (2)')], [80, 80, true], 'the number fits inside the directory length limit');
+});
+
+test('exporting writeups copies only confirmed challenges of one competition into its folder', async t => {
+  const app = harness(t);
+  const make = (title, contest, boardId, flag, writeup) => {
+    const c = app.newChallenge(boardId, title); c.contest = contest; c.flag = flag; c.status = flag ? 'solved' : 'idle';
+    fs.mkdirSync(path.join(app.root, 'tasks', c.dir)); app.store.challenges.push(c);
+    if (writeup) { fs.mkdirSync(path.dirname(path.join(app.root, 'tasks', c.dir, writeup)), { recursive: true }); fs.writeFileSync(path.join(app.root, 'tasks', c.dir, writeup), '# ' + title); }
+    return c;
+  };
+  const web = make('sqli', 'Cup: 2026', 'web', 'flag{a}', 'writeup.md');
+  const pwn = make('heap', 'Cup: 2026', 'pwn', 'flag{b}', 'artifacts/remote-srv1/WP-final.md');
+  const bare = make('nowp', 'Cup: 2026', 'web', 'flag{c}');
+  const open = make('unsolved', 'Cup: 2026', 'web', null, 'writeup.md');
+  make('other', 'Elsewhere', 'web', 'flag{d}', 'writeup.md');
+  const run = body => api(app, 'POST', '/api/wp-export', { contest: 'Cup: 2026', ...body });
+
+  const all = await run({});
+  assert.equal(all.status, 200, JSON.stringify(all.body));
+  assert.equal(all.body.dir, path.join(app.root, 'exports', 'Cup_ 2026-wp'));
+  assert.deepEqual(all.body.exported.map(x => x.file).sort(), ['Pwn-heap.md', 'Web-sqli.md']);
+  assert.deepEqual(all.body.missing.map(x => x.id), [bare.id]); assert.equal(all.body.unsolved, 1);
+  assert.deepEqual(fs.readdirSync(all.body.dir).sort(), ['Pwn-heap.md', 'Web-sqli.md'], 'unconfirmed and foreign challenges stay out');
+  assert.equal(fs.readFileSync(path.join(all.body.dir, 'Pwn-heap.md'), 'utf8'), '# heap');
+
+  fs.rmSync(all.body.dir, { recursive: true });
+  assert.deepEqual((await run({ boardIds: ['pwn'] })).body.exported.map(x => x.id), [pwn.id], 'one direction');
+  assert.deepEqual((await run({ ids: [web.id, open.id] })).body.exported.map(x => x.id), [web.id], 'hand-picked challenges; unconfirmed ones are skipped');
+  assert.deepEqual(fs.readdirSync(all.body.dir).sort(), ['Pwn-heap.md', 'Web-sqli.md'], 'batches collect in the same folder');
+
+  assert.equal((await run({ ids: [open.id] })).status, 404);
+  assert.equal((await run({ ids: 'x' })).status, 400);
+  assert.equal((await api(app, 'POST', '/api/wp-export', { contest: 'Nope' })).status, 404);
+  // A writeup hard-linked to a file outside the task directory is not exported.
+  fs.rmSync(path.join(app.root, 'tasks', web.dir, 'writeup.md'));
+  fs.linkSync(path.join(app.root, 'data', 'config.json'), path.join(app.root, 'tasks', web.dir, 'writeup.md'));
+  assert.deepEqual((await run({ ids: [web.id] })).body.missing.map(x => x.id), [web.id]);
+});
+
+test('a flag window trimmed inside a token never reports the tail of that token as a new candidate', async t => {
+  const app = harness(t);
+  const filler = 'lorem ipsum dolor sit amet '.repeat(60); // > 1024 chars after each token
+  const text = 'FLAG: flag{abcd_1234_real}\n' + filler + ' DASCTF{second_real_one} ' + filler + ' x.custom{third_value_ok} ' + filler;
+  for (const size of [1, 2, 3, 5, 7, 4096]) {
+    const window = app.makeFlagWindow('flag\\{[^}\\s]{1,64}\\}', ['[a-z]+\\{[a-z_]+\\}'], true), values = [];
+    for (let i = 0; i < text.length; i += size) values.push(...window.feed(text.slice(i, i + size)).map(hit => hit.value));
+    assert.deepEqual([...new Set(values)].sort(), ['DASCTF{second_real_one}', 'custom{third_value_ok}', 'flag{abcd_1234_real}'], 'delta size ' + size);
+  }
+  // A token that only completes after the window was trimmed is still found, and reset() forgets the trim.
+  const window = app.makeFlagWindow('', [], true);
+  assert.equal(window.feed(filler + ' late{').length, 0);
+  assert.equal(window.feed('abcd1234}').map(hit => hit.value).join(), 'late{abcd1234}');
+  window.feed(filler); window.reset();
+  assert.equal(window.feed('zeta{abcd1234} ').map(hit => hit.value).join(), 'zeta{abcd1234}');
+});
+
+test('rejecting another candidate keeps the accepted flag and its pending writeup', async t => {
+  const app = harness(t), c = app.add('verdict-keeps-writeup'), sent = [];
+  await app.dispatchChallenge(c, true);
+  const request = app.zc.req;
+  app.zc.req = async (method, params, ...rest) => { if (method === 'session/send') sent.push(params.content); return request.call(app.zc, method, params, ...rest); };
+  app.appendDelta(c, 'FLAG: flag{right}\nFLAG: flag{wrong}\n');
+  assert.equal((await verdict(app, c, true, 'flag{right}')).status, 200);
+  const action = c.pendingAction;
+  assert.deepEqual([action.kind, action.status], ['writeup', 'pending'], 'the writeup waits for the running turn');
+  assert.equal((await verdict(app, c, false, 'flag{wrong}')).status, 200);
+  assert.equal(c.pendingAction, action, 'the same follow-up survives the unrelated rejection');
+  assert.deepEqual([c.flag, action.revision, action.status], ['flag{right}', c.verdictRevision, 'pending']);
+  app.turnCompleted(c); await tick(); await tick();
+  assert.equal(sent.filter(text => /writeup\.md/.test(text)).length, 1, 'the writeup is requested once the turn ends');
+  // A failed save rolls the revision back with everything else.
+  const d = app.add('verdict-rollback');
+  await app.dispatchChallenge(d, true);
+  app.appendDelta(d, 'FLAG: flag{one}\nFLAG: flag{two}\n');
+  await verdict(app, d, true, 'flag{one}');
+  const before = [d.pendingAction, d.pendingAction.revision, d.verdictRevision], save = app.store._save;
+  app.store._save = () => false;
+  assert.equal((await verdict(app, d, false, 'flag{two}')).status, 500);
+  app.store._save = save;
+  assert.deepEqual([d.pendingAction, d.pendingAction.revision, d.verdictRevision], before);
+});
+
+test('a stop that fails puts the pending writeup back; a confirmed stop drops it', async t => {
+  const app = harness(t), c = app.add('stop-keeps-writeup');
+  await app.dispatchChallenge(c, true);
+  app.appendDelta(c, 'FLAG: flag{kept}\n');
+  await verdict(app, c, true, 'flag{kept}');
+  const action = c.pendingAction, request = app.zc.req;
+  app.zc.req = async (method, ...rest) => { if (method === 'session/stop') throw Object.assign(new Error('fixture stop failure'), { code: 'TIMEOUT' }); return request.call(app.zc, method, ...rest); };
+  await assert.rejects(app.stopChallenge(c), error => error.status === 502);
+  assert.equal(c.pendingAction, action); assert.equal(action.revision, c.verdictRevision);
+  app.zc.req = request;
+  await app.stopChallenge(c);
+  assert.equal(c.pendingAction, null, 'an operator stop cancels the follow-up');
+});
+
+test('a desktop connection that drops while it is being set up is retried and reconciles nothing', async t => {
+  const app = harness(t), c = app.add('attach-drop');
+  c.sessionId = 'sess_live'; c.status = 'running';
+  fs.writeFileSync(path.join(app.root, 'desktop-client.cjs'), `
+    const state = globalThis.__attachFixture = { clients: [] };
+    exports.DesktopClient = class { constructor(options) { this.options = options; this.workspaces = new Map(); state.clients.push(this); }
+      async connect() {} close() {} };`);
+  t.after(() => { delete globalThis.__attachFixture; });
+  const gate = deferred(); let retries = 0, reads = 0;
+  app.zc.wantUp = true; app.zc.down = true; app.zc._retryDesktop = () => retries++;
+  app.zc.req = async method => { if (method === 'workspace/check') return gate.promise; reads++; return { error: { code: 'PROC_DOWN', message: 'down' } }; };
+  const attaching = app.zc._spawn();
+  await tick();
+  const client = globalThis.__attachFixture.clients[0];
+  assert.equal(app.zc.desktop, client);
+  client.options.onClose(); // the renderer reloads while readiness is still being checked
+  assert.equal(retries, 1);
+  await app.zc._spawn();
+  assert.equal(retries, 2, 'a retry arriving while the old attempt is still finishing re-arms instead of vanishing');
+  gate.resolve({ result: { ok: true } });
+  await attaching;
+  assert.equal(reads, 0, 'no session is probed through a connection that is already gone');
+  assert.deepEqual([c.status, c.sessionId, app.zc.connecting], ['running', 'sess_live', false], 'the live native session is not declared lost');
+});
+
+test('a session that answers again is no longer treated as disconnected', async t => {
+  const app = harness(t), c = app.add('recovered-link');
+  app.zc.desktop = {};
+  await app.dispatchChallenge(c, true);
+  const s = app.sessions.get(c.sessionId);
+  s.connectionLost = true;
+  await assert.rejects(app.stopChallenge(c), error => error.status === 503);
+  app.zc.notifyHandler({ method: 'session/event', params: { sessionId: c.sessionId, type: 'activity' } });
+  assert.equal(s.connectionLost, undefined, 'an event through the live connection proves the session reachable');
+  await app.stopChallenge(c);
+  assert.equal(c.status, 'failed');
+});
+
+test('output without an offset reads the tail, and a refused dispatch does not switch executors first', async t => {
+  const app = harness(t), c = app.add('tail-default');
+  fs.writeFileSync(path.join(app.root, 'tasks', c.dir, 'session.log'), 'a'.repeat(100) + 'TAIL');
+  const tail = await api(app, 'GET', `/api/challenges/${c.id}/output?limit=4`);
+  assert.deepEqual([tail.body.text, tail.body.eof], ['TAIL', true]);
+  assert.equal((await api(app, 'GET', `/api/challenges/${c.id}/output?offset=0&limit=4`)).body.text, 'aaaa');
+
+  await app.dispatchChallenge(c, true); app.turnCompleted(c);
+  const sid = c.sessionId;
+  c.archived = true;
+  const refused = await api(app, 'POST', `/api/challenges/${c.id}/dispatch`, { executor: 'nope' });
+  assert.equal(refused.status, 409);
+  assert.deepEqual([c.sessionId, c.executor], [sid, 'local'], 'the session survives a dispatch that was never going to run');
+});
+

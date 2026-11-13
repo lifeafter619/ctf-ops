@@ -16,10 +16,12 @@ const { pipeline } = require('node:stream/promises');
 const { Transform } = require('node:stream');
 const { setImmediate: yieldToIO } = require('node:timers/promises');
 const { UploadStore, CHUNK_SIZE } = require('./upload-store.cjs');
+const { exportWriteups } = require('./wp-export.cjs');
 
 const ROOT = __dirname;
 const DATA_DIR = path.join(ROOT, 'data');
 const TASKS_DIR = path.join(ROOT, 'tasks');
+const EXPORT_DIR = path.join(ROOT, 'exports');
 const BACKUP_DIR = path.join(DATA_DIR, 'index-backups');
 const PAGE_FILE = path.join(ROOT, 'console.html');
 const PROFILE_HOME = path.resolve(ROOT, process.env.ZCODE_DATA_BASE_DIR || os.homedir());
@@ -265,6 +267,14 @@ function sanitizeFileName(n) {
   s = s.replace(/^[. ]+|[. ]+$/g, '').slice(0, 120).replace(/[. ]+$/g, '').toWellFormed();
   return s || 'file';
 }
+// 题目录全局唯一:重名(其他比赛的同名题、删除时保留下来的现场)自动加 (2)、(3)…,不让操作员停下来改名
+function uniqueDir(base, root, self) {
+  for (let n = 1; ; n++) {
+    const suffix = n > 1 ? ` (${n})` : '', dir = base.slice(0, 80 - suffix.length).replace(/[. ]+$/, '') + suffix, key = dir.toLowerCase();
+    if (self && self.dir.toLowerCase() === key) return self.dir;
+    if (!store.challenges.some(x => x !== self && x.dir.toLowerCase() === key) && !fs.existsSync(path.join(root, dir))) return dir;
+  }
+}
 const taskRoot = c => c.tasksRoot || TASKS_DIR;
 const challengeDir = c => path.join(taskRoot(c), c.dir);
 const sessionLogPath = c => path.join(challengeDir(c), 'session.log');
@@ -412,7 +422,9 @@ class ZcClient {
   }
   async _spawn() {
     // A stale retry timer must not attach a second client next to a live one: both would deliver every event.
-    if (!this.wantUp || this.connecting || (this.desktop && !this.down)) return;
+    if (!this.wantUp || (this.desktop && !this.down)) return;
+    // An attempt still finishing (e.g. reconciling a connection that just dropped) must not swallow the retry.
+    if (this.connecting) return this._retryDesktop();
     this.connecting = true;
     let desktop;
     try {
@@ -432,6 +444,7 @@ class ZcClient {
       this.desktop = desktop; this.down = false; this.error = null; this._backoff = 2000;
       log('[zc] 已连接 zcode 桌面原生会话服务');
       await checkNativeReadiness();
+      if (this.desktop !== desktop) return; // Closed meanwhile: onClose has scheduled the retry; reconciling now would mark live sessions lost.
       for (const ex of remoteExecutors.values()) ex.probeAlive();
       for (const c of store.challenges) if (c.sessionId && (executorIdOf(c) === 'local' || c.remoteSession?.native)) {
         try { desktop.workspaces.set(c.sessionId, nativeWorkspace(c)); }
@@ -452,7 +465,7 @@ class ZcClient {
   }
   // A refused local attempt costs about a millisecond, so the desktop is polled at a flat interval and
   // attached within seconds of (re)starting; the growing backoff below only suits respawning a process.
-  _retryDesktop() { setTimeout(() => this._spawn(), 2000); }
+  _retryDesktop() { clearTimeout(this._retryTimer); this._retryTimer = setTimeout(() => this._spawn(), 2000); }
   _spawnProc() {
     if (!this.wantUp) return;
     const cli = store.config.zcodeCli;
@@ -1084,6 +1097,9 @@ const indexer = {
     if (!zc.desktop && (c.nativeSession || c.remoteSession?.native)) return;
     if (zc.desktop && (executorIdOf(c) === 'local' || c.remoteSession?.native) && sid) {
       c.nativeSession = true;
+      // zcode writes the session row when its first turn starts; a rename sent earlier fails with
+      // "Session not found after write". touchSession syncs the title on the first event instead.
+      if (sessions.get(sid)?.unpersisted) return;
       const desktop = zc.desktop, title = this._title(c);
       let update = this._updates.get(sid);
       if (update?.desktop !== desktop) { update = { desktop }; this._updates.set(sid, update); }
@@ -1159,16 +1175,17 @@ const flagRegexScan = new flagVm.Script(`(() => {
   let match;
   while ((match = regex.exec(text))) {
     if (!match[0]) { regex.lastIndex++; continue; }
+    if (trimmed && match.index === 0) continue;
     if (match[0].length <= 512) values.add(match[0]);
   }
   return [...values];
 })()`);
 const flagRegexRelease = new flagVm.Script("/^/.test('')");
-function matchCustomFlags(source, text) {
+function matchCustomFlags(source, text, trimmed = false) {
   if (flagRegexWarnings.has(source)) return [];
-  flagRegexContext ||= flagVm.createContext({ source: '', text: '' });
+  flagRegexContext ||= flagVm.createContext({ source: '', text: '', trimmed: false });
   const context = flagRegexContext;
-  context.source = source; context.text = text;
+  context.source = source; context.text = text; context.trimmed = trimmed;
   try {
     return flagRegexScan.runInContext(context, { timeout: 25 });
   } catch (error) {
@@ -1201,10 +1218,10 @@ const GENERIC_FLAG = /(?<![\w\\$.#@%-])([A-Za-z0-9][\w-]{1,31})\{([^{}\r\n]{1,25
 const FLAG_CODE_WORDS = /^(?:import|export|return|else|try|catch|finally|do|struct|interface|class|enum|union|namespace|function|switch|while|if|for|new|typeof|void|delete|case|default|async|await|yield|static|get|set|var|let|const|fn|impl|trait|mod|use|match|loop|unsafe|def|lambda|with|map|dict|list|object|array|style|script|body|html|div|span|media|root|keyframes|supports|font-face)$/i;
 const flagLike = (prefix, body) => /flag|ctf/i.test(prefix) ? !!body.trim()
   : /[A-Za-z]/.test(prefix) && !FLAG_CODE_WORDS.test(prefix) && /^[\w!@#$%^&*+=/.?~-]{4,}$/.test(body);
-function genericFlags(text) {
+function genericFlags(text, trimmed = false) {
   const values = [];
   GENERIC_FLAG.lastIndex = 0;
-  for (let m; (m = GENERIC_FLAG.exec(text));) if (flagLike(m[1], m[2])) values.push(m[0]);
+  for (let m; (m = GENERIC_FLAG.exec(text));) if (!(trimmed && m.index === 0) && flagLike(m[1], m[2])) values.push(m[0]);
   return values;
 }
 // FLAG:/CANDIDATE: 行的取值:去掉 markdown 包裹;带空白时若只含一个 前缀{...} 就取它(容忍行尾附注)。
@@ -1228,7 +1245,9 @@ function validateFlagFormats(formats) {
 }
 
 function makeFlagWindow(regexStr, formats = [], auto = false) {
-  let win = '', atLineStart = true;
+  // trimmed: the window lost its head, so it may begin inside a token. Whatever matches at its first character was
+  // either reported while still whole or is the tail of a longer token ("lag{...}" of "flag{...}"); skip it.
+  let win = '', atLineStart = true, trimmed = false;
   const real = new Set(), sus = new Set();
   // 去重集合上限:被模型输出撑爆会让会话内存无界增长;超限按插入序淘汰最旧值
   // (代价:极久会话里很旧的 flag 可能被重复上报一次)
@@ -1243,7 +1262,7 @@ function makeFlagWindow(regexStr, formats = [], auto = false) {
     catch { return { source: DEFAULT_FLAG_SOURCE, regex: /flag\{[^}\s]{1,64}\}/g }; }
   });
   return {
-    reset() { win = ''; atLineStart = true; },
+    reset() { win = ''; atLineStart = true; trimmed = false; },
     feed(delta) {
       win += delta;
       const out = [];
@@ -1273,13 +1292,13 @@ function makeFlagWindow(regexStr, formats = [], auto = false) {
       const suspect = match => {
         if (!sus.has(match) && !real.has(match)) { const value = copyText(match); remember(sus, value); out.push({ kind: 'suspect', value }); }
       };
-      if (auto) for (const value of genericFlags(win)) suspect(value);
+      if (auto) for (const value of genericFlags(win, trimmed)) suspect(value);
       for (const { source, regex: r2 } of patterns) {
-        if (!r2) { for (const value of matchCustomFlags(source, win)) suspect(value); continue; }
+        if (!r2) { for (const value of matchCustomFlags(source, win, trimmed)) suspect(value); continue; }
         r2.lastIndex = 0;
         while ((m = r2.exec(win))) {
           if (!m[0]) { r2.lastIndex++; continue; }
-          if (m[0].length > 512) continue;
+          if (m[0].length > 512 || (trimmed && m.index === 0)) continue;
           suspect(m[0]);
         }
       }
@@ -1289,6 +1308,7 @@ function makeFlagWindow(regexStr, formats = [], auto = false) {
         atLineStart = (newline >= 0 || atLineStart) && /^[ \t]*$/.test(win.slice(newline + 1, start));
       }
       if (start) {
+        trimmed = true;
         const large = win.length > 4096;
         win = large ? copyText(win.slice(start)) : win.slice(start);
         if (large) /^/.test(''); // V8's legacy RegExp last-match state also retains large inputs.
@@ -1382,13 +1402,17 @@ function applyVerdict(c, body) {
   }
   const previous = { candidates: c.candidates.map(x => ({ ...x })), flag: c.flag, pendingAction: c.pendingAction,
     verdictRevision: c.verdictRevision, wpFed: c.wpFed, status: c.status, solveMs: c.solveMs, solveStartedAt: c.solveStartedAt };
+  const priorAction = c.pendingAction, priorRevision = priorAction?.revision;
   c.verdictRevision = (c.verdictRevision || 0) + 1;
   candidate.verdict = next;
   if (body.correct) {
     for (const other of c.candidates) if (other !== candidate && other.verdict === 'correct') other.verdict = 'pending';
     c.flag = candidate.value;
   } else if (c.flag === candidate.value) c.flag = null;
-  c.pendingAction = (!body.correct && c.flag) || (body.correct && !store.config.autoWriteup) ? null : {
+  // Rejecting another candidate while a flag stands changes nothing about that flag: its writeup follow-up stays
+  // (same object, so a send in flight keeps tracking it) and only moves to the new revision.
+  if (!body.correct && c.flag && priorAction?.kind === 'writeup' && priorAction.value === c.flag) priorAction.revision = c.verdictRevision;
+  else c.pendingAction = (!body.correct && c.flag) || (body.correct && !store.config.autoWriteup) ? null : {
     kind: body.correct ? 'writeup' : 'correction', sessionId: c.sessionId,
     revision: c.verdictRevision, value: candidate.value, status: 'pending',
   };
@@ -1397,6 +1421,7 @@ function applyVerdict(c, body) {
   c.status = c.flag ? 'solved' : 'review';
   if (!store._save('challenges.json', store.challenges)) {
     Object.assign(c, previous);
+    if (priorAction) priorAction.revision = priorRevision;
     throw httpError(500, '判定保存失败，未派发后续指令');
   }
   setStatus(c, c.status, body.correct ? 'flag-correct' : 'flag-incorrect', candidate.value);
@@ -1712,6 +1737,8 @@ const touchSession = sid => {
   if (!s) return;
   s.seenEventAt = now(); s.eventCount = (s.eventCount || 0) + 1;
   const c = challengeBySession(sid); if (!c) return;
+  if (s.connectionLost && zc.desktop && !zc.down) delete s.connectionLost; // An event through the live connection proves it.
+  if (s.unpersisted) { delete s.unpersisted; indexer.updateTask(c); }
   startSolve(c, s);
   if (s.stall) { s.stall = null; sseSend({ type: 'stall', challengeId: c.id, data: null }); }
 };
@@ -2211,6 +2238,7 @@ async function startSession(c) {
     if (ex !== zc) c.remoteSession = { id: sid, executor: ex.id, engine: 'zcode', dir: c.dir, root: ex.cfg.remoteRoot, native: true,
       workspace: { ...workspace, ...r.result.workspace } };
     const s = trackSession(sid, c);
+    s.unpersisted = true;
     if (native) s.nativeSettings = applied;
     s.turnGeneration = (s.turnGeneration || 0) + 1;
     s.turnOpen = true;
@@ -2514,9 +2542,12 @@ async function feedRemote(c, ex, text, options = {}) {
   }
 }
 
-async function dispatchChallenge(c, force) {
+function assertDispatchable(c) {
   if (c.archived) throw httpError(409, '题目已归档，请恢复后再派发');
   if (nativeRecoveries || zc.connecting) throw httpError(503, '正在恢复桌面会话，请稍后派发。');
+}
+async function dispatchChallenge(c, force) {
+  assertDispatchable(c);
   if (turnActive(c) || dispatches.has(c.id)) throw { status: 409, message: '正在派发或回合进行中，先停止再重新派发' };
   if (c.status === 'queued') throw { status: 409, message: '已在队列中' };
   if (hasPendingUploads(c)) throw httpError(409, '附件仍在上传，请上传完成后派发');
@@ -2691,10 +2722,18 @@ async function stopChallenge(c) {
     return;
   }
   if (!c.sessionId) return;
-  if (['pending', 'sending'].includes(c.pendingAction?.status)) {
-    if (c.pendingAction.kind === 'writeup') c.wpFed = false;
+  // Dropped up front so a turn ending during the stop cannot send it; put back if the stop itself fails.
+  const dropped = ['pending', 'sending'].includes(c.pendingAction?.status) ? { action: c.pendingAction, wpFed: c.wpFed } : null;
+  if (dropped) {
+    if (dropped.action.kind === 'writeup') c.wpFed = false;
     c.pendingAction = null; c.verdictRevision = (c.verdictRevision || 0) + 1;
   }
+  const revision = c.verdictRevision;
+  const restore = () => {
+    // A send already in flight is not put back: its outcome can no longer be matched to the action.
+    if (dropped?.action.status !== 'pending' || challengeById(c.id) !== c || c.sessionId !== dropped.action.sessionId || c.pendingAction || c.verdictRevision !== revision) return;
+    dropped.action.revision = revision; c.pendingAction = dropped.action; c.wpFed = dropped.wpFed;
+  };
   if (executorIdOf(c) !== 'local' && !c.remoteSession?.native) { // Headless SSH owns a separate process group.
     const ex = remoteExecutors.get(executorIdOf(c));
     stopping.add(c.id);
@@ -2734,7 +2773,8 @@ async function stopChallenge(c) {
     setStatus(c, 'failed', 'stopped', procDown ? 'app-server 未运行，本地停止' : '');
     if (wasOpen && !procDown && c.remoteSession?.native) pullRemoteArtifacts(c, remoteExecutors.get(executorIdOf(c)));
     if (s) { pushLine(c, '\n■ 已手动停止\n'); flushLogBuf(c); }
-  } finally { stopping.delete(c.id); pump(); }
+  } catch (error) { restore(); throw error; }
+  finally { stopping.delete(c.id); pump(); }
 }
 
 // Remote recovery must also run when the local app-server is unavailable.
@@ -2907,6 +2947,7 @@ async function checkStaleRunning() {
       await read(zc.desktop ? { runtimePolicy: 'existing-only' } : {}).then(r => r.error && zc.desktop ? read({}) : r).then(r => {
         if (r.error) throw r.error;
         if (!stillCurrent()) return;
+        delete s.connectionLost; // The session answered: a recovery that failed earlier no longer blocks stop or timing.
         if (r.result.projection?.pendingPermissions?.length) { setStall(c, s, 'permission'); return; }
         if (r.result?.session?.status !== 'idle' || r.result.runtime?.activeTurnId || r.result.projection?.activeToolCalls?.length) {
           if (now() - s.seenEventAt > STALL_SILENT_MS) setStall(c, s, 'silent');
@@ -3172,6 +3213,12 @@ async function stateResponse(req, res, m, urlObj) {
     if (issue?.errors.size) o.logWriteError = [...issue.errors].join('; ');
     if (issue?.dropped) o.logDropped = issue.dropped;
     if (queuePositions.has(c.id)) o.queuePos = queuePositions.get(c.id);
+    // Runtime figures for MCP reads only: the page derives its own and must not re-render on every event.
+    if (!wantLogs) {
+      o.lastEventAt = s?.seenEventAt || null;
+      o.turnPurpose = s?.turnOpen ? s.turnPurpose || 'solve' : null;
+      o.solveSeconds = Math.round(((Number(c.solveMs) || 0) + (c.solveStartedAt != null ? Math.max(0, now() - c.solveStartedAt) : 0)) / 1000);
+    }
     return o;
   };
   const variants = {};
@@ -3180,6 +3227,8 @@ async function stateResponse(req, res, m, urlObj) {
   }
   const cfg = store.config;
   const metadata = JSON.stringify({
+    // Cards are serialized in batches after this point; events stamped later belong to the next read.
+    timelineAt: lastTimelineAt,
     boards: store.boards, variants, contests: store.contests,
     config: { port: cfg.port, zcodeCli: cfg.zcodeCli, workspace: cfg.workspace, defaultModel: cfg.defaultModel,
       defaultMode: cfg.defaultMode, maxConcurrent: cfg.maxConcurrent, flagRegex: cfg.flagRegex, flagFormats: cfg.flagFormats, flagAuto: cfg.flagAuto !== false, ringBufferKB: cfg.ringBufferKB,
@@ -3252,20 +3301,19 @@ route('POST', /^\/api\/challenges$/, async (req, res) => {
   const body = await readJsonBody(req);
   const board = boardById(body.boardId);
   if (!board) throw httpError(400, '板块不存在');
-  const title = String(body.title || '').trim();
+  let title = String(body.title || '').trim();
   if (!title) throw httpError(400, '题名必填');
-  const dir = sanitizeTitle(title);
+  const contest = body.contest === undefined ? '' : validateContest(body.contest);
+  // 不同比赛可以有同名题;同一场比赛里重名则题名也加 (2),列表里分得清
+  const taken = new Set(store.challenges.filter(x => (x.contest || '') === contest).map(x => x.title.toLowerCase()));
+  for (let n = 2, base = title; taken.has(title.toLowerCase()); n++) title = `${base} (${n})`;
   const c = newChallenge(board.id, title);
-  c.contest = body.contest === undefined ? '' : validateContest(body.contest);
+  c.contest = contest;
   if (body.platformId !== undefined) c.platformId = validatePlatformId(body.platformId);
   const selection = validateExecutorSelection(c, body);
+  c.dir = uniqueDir(sanitizeTitle(title), taskRoot(c));
   const dirPath = challengeDir(c);
-  if (store.challenges.some(x => x.dir.toLowerCase() === dir.toLowerCase())) throw httpError(409, '题目录名已被其他题目使用，请换一个题名');
-  if (fs.existsSync(dirPath)) throw httpError(409, store.challenges.some(x => x.dir === dir)
-    ? `目录 tasks/${dir}/ 已存在（重名题目？）`
-    : `目录 tasks/${dir}/ 已存在但没有对应卡片（删除题目时保留了现场），删除该目录后重试或换个题名`);
   releaseExecutorSession(c, applyExecutorSelection(c, selection));
-  c.dir = dir;
   c.desc = String(body.desc || '');
   c.url = String(body.url || '');
   c.extra = validateExtra(board, body.extra);
@@ -3428,12 +3476,11 @@ route('PUT', /^\/api\/challenges\/(c_[0-9a-f]+)$/, async (req, res, m) => {
   if (body.title !== undefined) {
     const title = String(body.title).trim();
     if (!title) throw httpError(400, '题名不能为空');
-    const newDir = sanitizeTitle(title);
-    if (newDir !== c.dir && !(process.platform === 'win32' && newDir.toLowerCase() === c.dir.toLowerCase())) {
+    // 题名没变就不动目录(目录可能带着建题时加的 (2));变了则目录跟着改,撞名同样自动加序号
+    const newDir = title === c.title ? c.dir : uniqueDir(sanitizeTitle(title), taskRoot(c), c);
+    if (newDir !== c.dir) {
       if (turnActive(c) || hasPendingUploads(c) || artifactPulls.has(c.id)) throw httpError(409, '回合、上传或产物回收进行中，请结束后改名');
       const newPath = path.join(taskRoot(c), newDir);
-      if (store.challenges.some(x => x !== c && x.dir.toLowerCase() === newDir.toLowerCase())) throw httpError(409, '题目录名已被其他题目使用，请换一个题名');
-      if (fs.existsSync(newPath)) throw httpError(409, `目录 tasks/${newDir}/ 已存在`);
       const exists = fs.existsSync(challengeDir(c));
       if (exists) checkedTaskDir(c);
       previous = { ...c, attachments: c.attachments.map(a => ({ ...a })), timeline: c.timeline.slice() };
@@ -3481,7 +3528,8 @@ route('PUT', /^\/api\/challenges\/(c_[0-9a-f]+)$/, async (req, res, m) => {
 route('GET', /^\/api\/challenges\/(c_[0-9a-f]+)\/output$/, (req, res, m, urlObj) => {
   const c = challengeById(m[1]); if (!c) throw httpError(404, '题目不存在');
   const limit = Math.min(200000, Math.max(4, Math.trunc(Number(urlObj.searchParams.get('limit'))) || 20000));
-  const rawOffset = Math.trunc(Number(urlObj.searchParams.get('offset'))) || 0;
+  const offsetParam = urlObj.searchParams.get('offset');
+  const rawOffset = offsetParam === null ? -limit : Math.trunc(Number(offsetParam)) || 0;
   const stat = fs.statSync(sessionLogPath(c), { throwIfNoEntry: false });
   const size = stat ? stat.size : 0;
   const from = Math.max(0, Math.min(size, rawOffset < 0 ? size - Math.min(-rawOffset, limit) : rawOffset));
@@ -3503,6 +3551,13 @@ route('GET', /^\/api\/challenges\/(c_[0-9a-f]+)\/output$/, (req, res, m, urlObj)
   json(res, 200, { size, offset: next, next, text: buf.subarray(start, end).toString('utf8'), eof: next >= size });
 });
 
+// 派发提示词预览:改完模板、变体、描述或靶机后,不派发就能核对解题 Agent 会收到的首条消息
+route('GET', /^\/api\/challenges\/(c_[0-9a-f]+)\/prompt$/, async (req, res, m) => {
+  const c = challengeById(m[1]); if (!c) throw httpError(404, '题目不存在');
+  const ex = executorIdOf(c) === 'local' ? zc : remoteExecutors.get(executorIdOf(c));
+  if (!ex) throw httpError(503, `执行器 ${executorIdOf(c)} 不可用，无法生成提示词`);
+  json(res, 200, { prompt: ex === zc ? renderPrompt(c) : renderPrompt(c, remotePromptCtx(ex, c)) + REMOTE_PROMPT_APPENDIX });
+});
 route('GET', /^\/api\/challenges\/(c_[0-9a-f]+)\/log$/, async (req, res, m) => {
   const c = challengeById(m[1]); if (!c) throw httpError(404, '题目不存在');
   await downloadTaskFile(req, res, c, sessionLogPath(c), c.title + '-session.log', 'text/plain; charset=utf-8');
@@ -3512,6 +3567,25 @@ route('GET', /^\/api\/challenges\/(c_[0-9a-f]+)\/attachments\/(\d+)$/, async (re
   const a = c.attachments[Number(m[2])]; if (!a) throw httpError(404, '附件不存在');
   if (urlObj.searchParams.has('name') && urlObj.searchParams.get('name') !== a.origName) throw httpError(409, '附件列表已变化，请刷新后重试');
   await downloadTaskFile(req, res, c, path.resolve(ROOT, a.diskPath), a.origName, 'application/octet-stream');
+});
+
+// 导出 WP:一场比赛里已确认 flag 的题目,writeup 复制到 exports/<比赛名>-wp/;ids / boardIds 可只导一部分
+route('POST', /^\/api\/wp-export$/, async (req, res) => {
+  const body = await readJsonBody(req);
+  const contest = validateContest(body.contest ?? '');
+  for (const key of ['ids', 'boardIds'])
+    if (body[key] !== undefined && (!Array.isArray(body[key]) || body[key].some(value => typeof value !== 'string'))) throw httpError(400, key + ' 需为字符串数组');
+  const picked = store.challenges.filter(c => (c.contest || '') === contest
+    && (!body.ids || body.ids.includes(c.id)) && (!body.boardIds || body.boardIds.includes(c.boardId)));
+  const solved = picked.filter(c => c.flag);
+  if (!solved.length) throw httpError(404, `${contest ? `比赛「${contest}」` : '未分组题目'}在所选范围内没有已确认 flag 的题目`);
+  const dir = path.join(EXPORT_DIR, sanitizeTitle(contest || '未分组') + '-wp');
+  let result;
+  try { result = exportWriteups({ challenges: solved, outDir: dir, dirOf: checkedTaskDir, boardName: c => boardById(c.boardId)?.name || c.boardId }); }
+  catch (error) { throw httpError(507, '导出目录无法写入：' + error.message); }
+  if (body.open === true && result.exported.length && process.platform === 'win32')
+    runProcess(path.join(path.dirname(SYSTEM32), 'explorer.exe'), [dir]); // 资源管理器打开导出目录,退出码无意义
+  json(res, 200, { ok: true, dir, ...result, unsolved: picked.length - solved.length });
 });
 
 // 删除题目默认保留磁盘目录(解题现场);purgeDir=1 时连目录一起删。
@@ -3782,6 +3856,7 @@ route('POST', /^\/api\/challenges\/(c_[0-9a-f]+)\/dispatch$/, async (req, res, m
   const c = challengeById(m[1]); if (!c) throw httpError(404, '题目不存在');
   const body = await readJsonBody(req);
   if (challengeById(c.id) !== c) throw httpError(404, '题目已删除');
+  assertDispatchable(c); // Before the executor switch below, which discards the current session.
   releaseExecutorSession(c, applyExecutorSelection(c, validateExecutorSelection(c, body)));
   saveChallenges();
   const r = await dispatchChallenge(c, !!(body && body.force));

@@ -43,14 +43,16 @@ test('the server completes the handshake and lists tools with schemas', async t 
   child.stdin.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n\nnot json\n');
   assert.deepEqual((await rpc('ping')).result, {});
   const { tools } = (await rpc('tools/list')).result;
-  assert.deepEqual(tools.map(tool => tool.name).sort(), ['add_attachments', 'archive_challenges', 'create_board', 'create_contest', 'delete_board',
-    'delete_challenge', 'dispatch_challenge', 'get_challenge', 'get_config', 'get_contest', 'get_messages', 'get_output', 'get_status', 'get_templates',
-    'import_challenges', 'judge_flag', 'list_challenges', 'list_contests', 'list_models', 'push_challenge', 'remove_attachment', 'reorder_challenges', 'retry_followup',
+  assert.deepEqual(tools.map(tool => tool.name).sort(), ['add_attachments', 'archive_challenges', 'continue_challenge', 'create_board', 'create_contest', 'delete_board',
+    'delete_challenge', 'dispatch_challenge', 'export_writeups', 'get_challenge', 'get_config', 'get_contest', 'get_messages', 'get_output', 'get_status', 'get_templates',
+    'import_challenges', 'judge_flag', 'list_challenges', 'list_contests', 'list_models', 'preview_prompt', 'push_challenge', 'remove_attachment', 'reorder_challenges', 'retry_followup',
     'run_diagnostics', 'send_message', 'stop_challenge', 'test_flag_format', 'update_board', 'update_challenge', 'update_config', 'update_templates', 'wait_for_events']);
   for (const tool of tools) { assert.equal(tool.inputSchema.type, 'object'); assert.ok(tool.description); assert.equal(tool.run, undefined); }
   const hints = name => tools.find(tool => tool.name === name).annotations;
   assert.deepEqual(hints('get_contest'), { readOnlyHint: true, destructiveHint: false }, 'read-only tools are marked so clients can skip confirmation');
   assert.deepEqual(hints('wait_for_events'), { readOnlyHint: true, destructiveHint: false });
+  assert.deepEqual(hints('preview_prompt'), { readOnlyHint: true, destructiveHint: false });
+  assert.deepEqual(hints('continue_challenge'), { readOnlyHint: false, destructiveHint: false });
   assert.deepEqual(hints('import_challenges'), { readOnlyHint: false, destructiveHint: false });
   assert.deepEqual(hints('delete_challenge'), { readOnlyHint: false, destructiveHint: true });
   assert.equal((await rpc('nope')).error.code, -32601);
@@ -109,13 +111,25 @@ test('an agent can start, stop and judge a challenge, and failures come back as 
   assert.deepEqual([again.data.existed, again.data.id, again.data.flag], [true, c.id, 'flag{mcp}'], 'pushing a challenge that is already there returns it untouched');
   assert.equal(app.store.challenges.length, 1, 'a repeated push creates nothing');
   const clash = await call('push_challenge', { board: 'web', title: 'Runner', contest: 'Other Cup' });
-  assert.equal(clash.error, true); assert.match(clash.text, /未分组里的题目重名.*Runner \(Other Cup\)/, 'a title taken by another competition gets a rename suggestion');
+  assert.equal(clash.error, false, clash.text);
+  assert.deepEqual([clash.data.title, clash.data.contest, clash.data.directory], ['Runner', 'Other Cup', 'Runner (2)'], 'another competition may reuse a title; only the directory gets a number');
+
+  // 导出 WP:只导已确认 flag 的题;没有 writeup 的列在 missing 里
+  assert.match((await call('export_writeups', { contest: 'Other Cup' })).text, /没有已确认 flag/);
+  const bare = await call('export_writeups', {});
+  assert.equal(bare.error, false, bare.text); assert.deepEqual(bare.data.exported, []); assert.equal(bare.data.missing[0].id, c.id);
+  fs.writeFileSync(path.join(app.root, 'tasks', c.dir, 'writeup.md'), '# runner writeup\n');
+  const exported = await call('export_writeups', { board: 'web', ids: [c.id] });
+  assert.equal(exported.error, false, exported.text); assert.deepEqual(exported.data.exported.map(x => x.file), ['Web-runner.md']);
+  assert.equal(fs.readFileSync(path.join(exported.data.dir, 'Web-runner.md'), 'utf8'), '# runner writeup\n');
+  assert.equal(path.basename(exported.data.dir), '未分组-wp');
   for (const [name, args, pattern] of [
     ['push_challenge', { board: 'nope', title: 'x' }, /板块/], ['push_challenge', { board: 'web' }, /title/],
     ['push_challenge', { board: 'web', title: 'relative', attachments: ['relative.bin'] }, /绝对路径/],
     ['push_challenge', { board: 'web', title: 'missing', attachments: [path.join(app.root, 'absent.bin')] }, /不存在/],
     ['get_challenge', { id: '../config' }, /id 非法/], ['stop_challenge', { id: 'c_00/../../config' }, /id 非法/],
     ['dispatch_challenge', { id: 'c_ffffffffffffffffffffffff' }, /题目不存在/], ['create_contest', { name: '' }, /name/],
+    ['export_writeups', { ids: [] }, /非空/], ['export_writeups', { ids: ['../x'] }, /id 非法/], ['export_writeups', { board: 'nope' }, /板块/],
     ['judge_flag', { id: c.id, value: 'flag{mcp}', correct: 'yes' }, /布尔/],
   ]) {
     const result = await call(name, args);
@@ -140,6 +154,12 @@ test('an agent picks the session model and thinking level for push and dispatch'
   const c = app.store.challenges.find(x => x.id === pushed.data.id);
   assert.deepEqual({ ...c.model }, { providerId: 'zai-api', modelId: 'glm-flash', reasoningLevel: 'max' });
   assert.deepEqual(pushed.data.model, { ...c.model });
+  app.store.config.defaultModel.reasoningLevel = 'max';
+  const defaulted = await call('push_challenge', { board: 'web', title: 'default-level', providerId: 'zai-api', modelId: 'glm-flash' });
+  assert.equal(defaulted.data.model.reasoningLevel, 'max', 'an omitted thinking level uses the console default, as documented');
+  app.store.config.defaultModel.reasoningLevel = 'ultra';
+  assert.equal((await call('push_challenge', { board: 'web', title: 'unsupported-default', providerId: 'zai-api', modelId: 'glm-flash' })).data.model.reasoningLevel, undefined, 'a default the model does not support is left to the console');
+  app.store.config.defaultModel.reasoningLevel = 'high';
 
   for (const [args, pattern] of [
     [{ board: 'web', title: 'bad-provider', providerId: 'nope', modelId: 'x' }, /list_models/],
@@ -316,7 +336,7 @@ test('an upper-layer agent syncs a platform challenge list idempotently and foll
   const base = 'http://127.0.0.1:' + platform.address().port, login = { Cookie: 'session=abc' };
 
   const list = [
-    { board: 'Web', title: 'alpha', platformId: '101', desc: 'login form', target: 'http://10.0.0.9/', attachments: [base + '/files/7', base + '/dl/task.bin?token=1'] },
+    { board: 'Web', title: 'alpha', platformId: '101', desc: 'login form', target: 'http://10.0.0.9/', attachments: [base + '/files/7', base + '/dl/task.bin?token=1', base + '/other/task.bin'] },
     { board: 'crypto', title: 'beta', platformId: '102' },
     { board: 'Reverse Engineering', title: 'gamma', platformId: '103' },
   ];
@@ -326,7 +346,7 @@ test('an upper-layer agent syncs a platform challenge list idempotently and foll
   assert.match(first.data.results[2].error, /可用：.*Reverse/, 'an unknown category lists the boards to map it to');
   const alpha = app.store.challenges.find(c => c.title === 'alpha');
   assert.deepEqual([alpha.contest, alpha.platformId, alpha.status, alpha.extra.target], ['Sync Cup', '101', 'draft', 'http://10.0.0.9/']);
-  assert.deepEqual(alpha.attachments.map(a => a.origName).join(), 'chall src.zip,task.bin', 'download names come from the response header, then from the link');
+  assert.deepEqual(alpha.attachments.map(a => a.origName).join(), 'chall src.zip,task.bin,task (2).bin', 'download names come from the response header, then from the link; a repeated name is numbered, not overwritten');
   assert.deepEqual([...fs.readFileSync(path.join(app.root, 'tasks', alpha.dir, 'chall src.zip'))], [80, 75, 3, 4], 'downloaded bytes arrive intact');
   assert.ok(!fs.readFileSync(path.join(app.root, 'tasks', alpha.dir, 'meta.json'), 'utf8').includes('101'), 'the platform id stays out of the directory the solver reads');
 
@@ -335,7 +355,7 @@ test('an upper-layer agent syncs a platform challenge list idempotently and foll
   const second = await call('import_challenges', { contest: 'Sync Cup', attachmentHeaders: login, challenges: list });
   assert.deepEqual([second.data.created, second.data.existed, second.data.failed], [1, 2, 0], second.text);
   assert.deepEqual([second.data.results[0].id, second.data.results[0].title, second.data.results[0].existed], [alpha.id, 'alpha', true], 'the platform id finds the challenge again after a rename');
-  assert.equal(second.data.results[0].attachments.map(a => a.name).join(), 'chall src.zip,task.bin');
+  assert.equal(second.data.results[0].attachments.map(a => a.name).join(), 'chall src.zip,task.bin,task (2).bin');
   assert.equal(app.store.challenges.filter(c => c.contest === 'Sync Cup').length, 3, 'a repeated import creates no duplicates');
   assert.equal((await call('get_contest', { name: 'Sync Cup' })).data.challenges[1].platformId, '102', 'the competition view maps cards back to platform challenges');
 
@@ -360,6 +380,13 @@ test('an upper-layer agent syncs a platform challenge list idempotently and foll
   const beta = app.store.challenges.find(c => c.title === 'beta');
   const idle = await call('wait_for_events', { timeoutSeconds: 0 });
   assert.equal(idle.error, false, idle.text); assert.deepEqual([idle.data.timedOut, idle.data.changed.length], [true, 0]);
+  // 快照分批生成期间落下的事件(时间晚于快照时钟)留给下一次读取,游标不能越过它
+  beta.timeline.push({ t: idle.data.cursor + 3600000, event: 'candidate', note: 'flag{late}' });
+  const early = await call('wait_for_events', { since: idle.data.cursor, timeoutSeconds: 0 });
+  assert.deepEqual([early.data.timedOut, early.data.cursor], [true, idle.data.cursor], 'an event newer than the snapshot clock is not consumed');
+  beta.timeline.pop();
+  const samePush = await call('push_challenge', { board: 'crypto', title: 'BETA', contest: 'Sync Cup' });
+  assert.deepEqual([samePush.data.existed, samePush.data.id], [true, beta.id], 'a title differing only in case is the same challenge, not a numbered copy');
   assert.equal((await call('dispatch_challenge', { id: beta.id })).error, false);
   const started = await call('wait_for_events', { since: idle.data.cursor, timeoutSeconds: 0 });
   assert.deepEqual([started.data.changed.length, started.data.changed[0].title, started.data.changed[0].running], [1, 'beta', true], started.text);
@@ -386,4 +413,82 @@ test('a wrong token or an unreachable console is reported without crashing the s
   const down = await call('list_challenges', {});
   assert.equal(down.error, true); assert.match(down.text, /连不上控制台/);
   assert.deepEqual((await rpc('ping')).result, {}, 'the server stays alive');
+});
+
+test('an agent reads runtime state, changes a running challenge and resumes it the way an operator would', async t => {
+  const { app, call } = await setup(t);
+  const draft = (await call('push_challenge', { board: 'web', title: 'lifecycle', desc: 'first description', target: 'http://old/' })).data;
+  const c = app.store.challenges.find(x => x.id === draft.id);
+  const seen = async () => (await call('get_challenge', { id: c.id, logChars: 0 })).data;
+  assert.deepEqual((await seen()).runtime, { sessionId: null, next: 'dispatch_challenge 开跑' }, 'a draft says how to start it');
+
+  const before = await call('preview_prompt', { id: c.id });
+  assert.equal(before.error, false, before.text); assert.match(before.data.prompt, /first description/); assert.match(before.data.prompt, /http:\/\/old\//);
+  assert.ok(!c.sessionId, 'previewing the prompt dispatches nothing');
+
+  // 续跑一道草稿 = 派发;回合进行中默认不打断
+  const started = await call('continue_challenge', { id: c.id });
+  assert.equal(started.error, false, started.text); assert.deepEqual([started.data.action, started.data.status], ['dispatched', 'running']);
+  const first = c.sessionId; assert.ok(first);
+  const live = (await seen()).runtime;
+  assert.equal(live.sessionId, first); assert.equal(live.turn, 'solve'); assert.match(live.next, /interrupt=true/);
+  assert.ok(Date.parse(live.dispatchedAt) && Date.parse(live.lastEventAt), 'timestamps are readable');
+  assert.deepEqual((await call('continue_challenge', { id: c.id, text: 'hint' })).data, { id: c.id, action: 'none', status: 'running', note: '回合进行中；要打断并续喂请传 interrupt=true' });
+
+  // 平台放出提示:一步改题并续喂。不带 interrupt 时修改照常保存,续喂的失败如实返回
+  const refused = await call('update_challenge', { id: c.id, desc: 'second description', message: '平台新提示：看 robots.txt' });
+  assert.equal(refused.error, false, refused.text); assert.equal(refused.data.desc, 'second description');
+  assert.equal(refused.data.message.sent, false); assert.match(refused.data.message.error, /回合进行中/);
+  const told = await call('update_challenge', { id: c.id, target: 'http://new/', message: '靶机换成 http://new/', interrupt: true });
+  assert.equal(told.error, false, told.text); assert.deepEqual(told.data.message, { sent: true, interrupted: true });
+  assert.equal(told.data.extra.target, 'http://new/'); assert.equal(told.data.running, true); assert.equal(c.sessionId, first, 'the same session keeps its context');
+  assert.ok(c.timeline.some(e => e.event === 'manual-message' && /靶机换成/.test(e.note)));
+  const after = (await call('preview_prompt', { id: c.id })).data.prompt;
+  assert.match(after, /second description/); assert.match(after, /http:\/\/new\//); assert.doesNotMatch(after, /http:\/\/old\//);
+
+  // 插话 + 换模型:从这条消息起用新模型
+  fs.mkdirSync(path.join(app.root, '.zcode', 'v2'), { recursive: true });
+  fs.writeFileSync(path.join(app.root, '.zcode', 'v2', 'provider_config.json'), JSON.stringify({ config: {
+    providerOrder: ['zai-api'],
+    providerConfigRules: { rule: { providerId: 'zai-api', providerName: 'ZAI', config: { personalModelIds: ['glm-flash'] } } } } }));
+  const switched = await call('send_message', { id: c.id, text: '换个思路', interrupt: true, providerId: 'zai-api', modelId: 'glm-flash' });
+  assert.equal(switched.error, false, switched.text); assert.equal(switched.data.interrupted, true);
+  assert.deepEqual({ ...c.model }, { providerId: 'zai-api', modelId: 'glm-flash', reasoningLevel: 'high' }, 'the thinking level left out is the console default');
+
+  // 停下后续跑:原会话还在就续喂,默认带「继续解题」提示;空 interrupt 不会多停一次
+  assert.equal((await call('stop_challenge', { id: c.id })).error, false);
+  assert.match((await seen()).runtime.next, /continue_challenge/);
+  const stops = c.timeline.filter(e => e.event === 'stopped').length;
+  const resumed = await call('continue_challenge', { id: c.id, interrupt: true });
+  assert.equal(resumed.error, false, resumed.text); assert.deepEqual([resumed.data.action, resumed.data.interrupted], ['continued', undefined]);
+  assert.equal(c.timeline.filter(e => e.event === 'stopped').length, stops, 'an idle challenge is not stopped again');
+  assert.ok(c.timeline.some(e => e.event === 'manual-message' && /继续解题/.test(e.note)));
+
+  // 原会话失效:allowNewSession=false 报错,默认重新派发新会话
+  await call('stop_challenge', { id: c.id });
+  const request = app.zc.req;
+  app.zc.req = async (method, params, ...rest) => ['session/send', 'session/read', 'session/resume'].includes(method) && params.sessionId === first
+    ? { error: { code: -32004, message: 'session not resident' } } : request.call(app.zc, method, params, ...rest);
+  const kept = await call('continue_challenge', { id: c.id, allowNewSession: false });
+  assert.equal(kept.error, true); assert.match(kept.text, /重新派发/);
+  const fresh = await call('continue_challenge', { id: c.id, text: 'lost hint' });
+  assert.equal(fresh.error, false, fresh.text); assert.equal(fresh.data.action, 'redispatched'); assert.match(fresh.data.note, /text 未送达/);
+  assert.notEqual(c.sessionId, first, 'a lost session is replaced');
+
+  // 批量派发:逐题结果,坏的不拖累好的
+  const other = (await call('push_challenge', { board: 'web', title: 'batch-two' })).data;
+  const batch = await call('dispatch_challenge', { ids: [other.id, 'c_ffffffffffffffffffffffff'] });
+  assert.equal(batch.error, false, batch.text); assert.deepEqual([batch.data.dispatched, batch.data.failed], [1, 1]);
+  assert.match(batch.data.results[1].error, /题目不存在/);
+  for (const [name, args, pattern] of [['dispatch_challenge', {}, /二选一/], ['dispatch_challenge', { id: c.id, ids: [c.id] }, /二选一/],
+    ['dispatch_challenge', { ids: [] }, /非空/], ['send_message', { id: c.id, text: 'x', interrupt: 'yes' }, /布尔/],
+    ['update_challenge', { id: c.id, message: '' }, /没有要修改|message/], ['preview_prompt', { id: 'c_ffffffffffffffffffffffff' }, /题目不存在/]]) {
+    const result = await call(name, args);
+    assert.equal(result.error, true, name + ' ' + JSON.stringify(args)); assert.match(result.text, pattern);
+  }
+
+  c.alert = { event: 'candidate', note: 'flag{x}', t: 5 };
+  assert.match((await call('list_challenges', {})).data.find(x => x.id === c.id).alert, /candidate/);
+  assert.equal((await call('update_challenge', { id: c.id, clearAlert: true })).error, false);
+  assert.equal(c.alert, null, 'an agent can dismiss an alert like the operator');
 });

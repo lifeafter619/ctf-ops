@@ -6,12 +6,12 @@ const fs = require('node:fs');
 const { DesktopClient, installDesktopBridge } = require('../desktop-client.cjs');
 
 async function bridgeFixture(sessionsById, timings = true, methods = {}, setup = {}) {
-  const baseServices = { zcodeAgentService: { createSession: async () => ({ session: { sessionId: 'local' } }), ...methods } };
+  const baseServices = { zcodeAgentService: { createSession: async () => ({ session: { sessionId: 'local' } }), ...methods }, ...setup.base };
   const context = vm.createContext({
     setTimeout: () => 0, clearTimeout() {},
     performance: { getEntriesByType: () => timings ? [{ name: 'file:///fixture/subagentsStore-fixture.js' }] : [] },
     document: { querySelectorAll: () => [{ href: 'file:///fixture/subagentsStore-fixture.js' }] },
-    fixtureModule: { store: { getState: () => ({ baseServices, sessionsById }) } }, ...setup,
+    fixtureModule: { store: { getState: () => ({ baseServices, sessionsById, unregisterSession: id => { delete sessionsById[id]; } }) } }, ...setup,
   });
   // Replace only the installed renderer module import; exercise the actual bridge routing.
   const source = installDesktopBridge.toString().replace('const module = await import(resource);', 'const module = fixtureModule;');
@@ -481,4 +481,63 @@ test('remote workspace loading returns a retryable error through the actual brid
     workspacePath: '/fixture', remote: true, remoteTarget: { host: 'fixture.invalid', username: 'fixture', port: 22 },
   } });
   assert.equal(response.error.code, 'REMOTE_PROJECT_NOT_READY');
+});
+
+test('an online host whose project tab was never shown is opened on demand, once', async () => {
+  const identity = 'remote:server:fixture:/srv/ctf', sessionsById = {}, calls = [];
+  const project = remoteFixture(identity, 'opened');
+  const target = { kind: 'ssh', host: 'example.test', username: 'ctf', port: 22, passwordCredentialKey: 'key' };
+  const host = { id: 'remote:server:fixture', target };
+  const base = {
+    remoteProjectService: {
+      readDirectory: async () => ({ hosts: [host, { id: 'remote:server:other', target: { ...target, username: 'other' } }], entries: [
+        { hostId: host.id, projectId: 'project_opened', roots: [{ rootPath: '/srv/ctf' }] },
+        { hostId: 'remote:server:other', projectId: 'project_other', roots: [{ rootPath: '/srv/ctf' }] }] }),
+      connectHost: async id => { calls.push('host:' + id); return host; },
+    },
+    projectService: { prepareSession: async args => { calls.push('prepare:' + args.projectId); return { workspacePath: '/srv/ctf', workspaceIdentity: identity }; } },
+  };
+  const zcode = {
+    connectRemote: async wanted => { calls.push('connect:' + wanted.username); sessionsById.s1 = { ...project, workspacePath: '/', workspaceIdentity: 'remote:server:fixture:/' }; return { success: true, sessionId: 's1' }; },
+    bindRemoteWorkspaceSessionContext: async bound => { calls.push('bind:' + bound.workspaceIdentity); sessionsById.s1 = { ...project, target }; return { success: true }; },
+    disposeRemoteSession: async id => { calls.push('dispose:' + id); }, // the host closes it; the store entry is the bridge's to remove
+  };
+  const bridge = await bridgeFixture(sessionsById, true, {}, { zcode, base });
+  const workspace = () => ({ workspacePath: '/srv/ctf', remote: true, remoteTarget: { host: 'EXAMPLE.test', username: 'ctf', port: 22 } });
+  const [first, second] = await Promise.all([workspace(), workspace()].map(ws => bridge.request({ method: 'session/create', params: {}, workspace: ws })));
+  assert.equal(first.result?.session.sessionId, 'opened', first.error?.message);
+  assert.equal(second.result?.workspaceIdentity, identity);
+  assert.deepEqual(calls, ['host:remote:server:fixture', 'prepare:project_opened', 'connect:ctf', 'bind:' + identity], 'concurrent requests share one open');
+  // A project the desktop does not know is a configuration fault, reported at once rather than retried as "connecting".
+  for (const [ws, pattern] of [[{ ...workspace(), workspacePath: '/srv/absent' }, /没有远程项目 \/srv\/absent/],
+    [{ ...workspace(), remoteTarget: { host: 'unknown.test', username: 'ctf', port: 22 } }, /没有 SSH 连接 ctf@unknown\.test:22/]]) {
+    const missing = await bridge.request({ method: 'workspace/check', params: {}, workspace: ws });
+    assert.equal(missing.error.code, 'REMOTE_PROJECT_MISSING'); assert.match(missing.error.message, pattern);
+  }
+  // A failed bind releases the half-open session and stays retryable.
+  delete sessionsById.s1; calls.length = 0;
+  zcode.bindRemoteWorkspaceSessionContext = async () => ({ success: false, error: 'bind refused' });
+  const failed = await bridge.request({ method: 'workspace/check', params: {}, workspace: workspace() });
+  assert.equal(failed.error.code, 'REMOTE_PROJECT_NOT_READY'); assert.match(failed.error.message, /bind refused/);
+  assert.equal(calls.at(-1), 'dispose:s1'); assert.equal(sessionsById.s1, undefined);
+});
+
+test('a remote host that never finishes connecting does not hold up another host', async () => {
+  const sessionsById = {}, hosts = ['stuck', 'fine'].map(name => ({ id: 'remote:server:' + name, target: { kind: 'ssh', host: name + '.test', username: 'ctf', port: 22 } }));
+  const base = {
+    remoteProjectService: {
+      readDirectory: async () => ({ hosts, entries: hosts.map(h => ({ hostId: h.id, projectId: 'project_' + h.target.host, roots: [{ rootPath: '/srv/ctf' }] })) }),
+      connectHost: id => id === hosts[0].id ? new Promise(() => {}) : Promise.resolve(hosts[1]),
+    },
+    projectService: { prepareSession: async args => ({ workspacePath: '/srv/ctf', workspaceIdentity: args.hostId + ':/srv/ctf' }) },
+  };
+  const zcode = {
+    connectRemote: async target => { sessionsById.s2 = { ...remoteFixture(hosts[1].id + ':/srv/ctf', 'fine-session'), target }; return { success: true, sessionId: 's2' }; },
+    bindRemoteWorkspaceSessionContext: async () => ({ success: true }), disposeRemoteSession: async () => {},
+  };
+  const bridge = await bridgeFixture(sessionsById, true, {}, { zcode, base });
+  const request = host => bridge.request({ method: 'session/create', params: {}, workspace: { workspacePath: '/srv/ctf', remote: true, remoteTarget: { host, username: 'ctf', port: 22 } } });
+  request('stuck.test'); // never settles: bridgeFixture's setTimeout stub means its "still connecting" timer never fires either
+  const fine = await request('fine.test');
+  assert.equal(fine.result?.session.sessionId, 'fine-session', fine.error?.message);
 });

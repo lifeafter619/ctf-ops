@@ -245,10 +245,19 @@ details.adv summary:hover,details.tline summary:hover{color:var(--tx)}
 .alertbar time{font:11.5px var(--mono);opacity:.8;flex:none}
 .alertbar .x{color:inherit;flex:none}
 .alertbar [name=error-details]{flex:none;white-space:nowrap}
-#error-dialog,#contest-dialog{margin:auto;width:min(760px,calc(100vw - 32px));max-height:calc(100dvh - 32px);padding:20px;border:1px solid var(--line2);border-radius:12px;background:var(--bg1);color:var(--tx);box-shadow:0 16px 64px #0004}
-#error-dialog[open],#contest-dialog[open]{display:flex;flex-direction:column;gap:12px}
-#error-dialog::backdrop,#contest-dialog::backdrop{background:#0006}
+#error-dialog,#contest-dialog,#wp-dialog{margin:auto;width:min(760px,calc(100vw - 32px));max-height:calc(100dvh - 32px);padding:20px;border:1px solid var(--line2);border-radius:12px;background:var(--bg1);color:var(--tx);box-shadow:0 16px 64px #0004}
+#error-dialog[open],#contest-dialog[open],#wp-dialog[open]{display:flex;flex-direction:column;gap:12px}
+#error-dialog::backdrop,#contest-dialog::backdrop,#wp-dialog::backdrop{background:#0006}
 #contest-dialog{width:min(460px,calc(100vw - 32px))}
+#wp-dialog{width:min(520px,calc(100vw - 32px))}
+#wp-list{min-height:0;overflow:auto;display:flex;flex-direction:column}
+#wp-list .checkrow{padding:5px 0;min-width:0}
+#wp-list .checkrow span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.wp-group{font-weight:600}
+.wp-group:not(:first-child){margin-top:8px}
+.wp-item{padding-left:24px!important;color:var(--dim)}
+#wp-result{font-size:12px;color:var(--dim);overflow-wrap:anywhere}
+#wp-dialog .error-dialog-actions{gap:8px}
 .contest-choices{display:flex;flex-wrap:wrap;gap:6px;overflow:auto}
 .contest-choices:empty{display:none}
 .contest-choices button{display:block;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -420,6 +429,7 @@ details.adv summary:hover,details.tline summary:hover{color:var(--tx)}
     <span class="s-run">进行中<b id="st-run">0</b></span>
     <span class="s-flag">解出<b id="st-solved">0</b></span>
     <button class="tbtn" id="btn-contest" aria-haspopup="dialog">比赛：未分组</button>
+    <button class="tbtn" id="btn-wp" aria-haspopup="dialog" title="把当前比赛里已确认 flag 的题目的 WP 导出到一个文件夹">导出 WP</button>
   </div>
   <div class="top-actions">
     <button class="tbtn" id="btn-theme" aria-label="切换主题"></button>
@@ -496,6 +506,13 @@ details.adv summary:hover,details.tline summary:hover{color:var(--tx)}
   <div id="error-context"></div>
   <pre id="error-raw" tabindex="0" aria-label="完整错误信息"></pre>
   <div class="error-dialog-actions"><button class="btn ghost" id="error-copy">复制错误</button></div>
+</dialog>
+<dialog id="wp-dialog" aria-labelledby="wp-title" aria-describedby="wp-hint">
+  <div class="error-dialog-head"><h2 id="wp-title">导出 WP</h2><button class="x" id="wp-close" aria-label="关闭">✕</button></div>
+  <p class="hint" id="wp-hint"></p>
+  <div id="wp-list" role="group" aria-label="要导出的题目"></div>
+  <div id="wp-result" role="status" hidden></div>
+  <div class="error-dialog-actions"><button class="btn ghost" id="wp-all">全不选</button><button class="btn acc" id="wp-go">导出</button></div>
 </dialog>
 <dialog id="contest-dialog" aria-labelledby="contest-title" aria-describedby="contest-current">
   <div class="error-dialog-head"><h2 id="contest-title">进入比赛</h2><button class="x" id="contest-close" aria-label="关闭，保持当前比赛">✕</button></div>
@@ -808,7 +825,7 @@ async function uploadAttachment(id, file) {
     const base = `/api/challenges/${id}/uploads`;
     const request = async (method, url, body, raw) => {
       for (let attempt = 0; ; attempt++) {
-        const controller = new AbortController(), timer = setTimeout(() => controller.abort(), url.endsWith('/complete') ? 20 * 60000 : 120000);
+        const controller = new AbortController(), timer = setTimeout(() => controller.abort(), 20 * 60000);
         try { return await api(method, url, body, raw, undefined, controller.signal); }
         catch (e) {
           if (attempt >= 3 || (e.status && ![408, 409, 429, 500, 502, 503, 504].includes(e.status))) throw e;
@@ -1022,7 +1039,7 @@ async function loadState(revision) {
     if (terminal && terminal.revision > revision && terminal.streamId !== c.streamId) {
       c.streamId = terminal.streamId; c.logOffset = terminal.offset; c.logTail = '';
     }
-    if (old) { delete old.queuePos; delete old.logError; delete old.logWriteError; delete old.logDropped; }
+    if (old) { delete old.queuePos; delete old.logError; delete old.logWriteError; delete old.logDropped; delete old.attachmentSyncError; }
     const edits = savedEdits.get(c.id);
     if (edits) {
       for (const [key, edit] of edits) {
@@ -1545,6 +1562,50 @@ $('#contest-form').onsubmit = e => {
     setCurrentContest(name); $('#contest-dialog').close(); fetchStateSoon();
   });
 };
+/* ---- 导出 WP:当前比赛里已确认 flag 的题目,整场 / 按方向 / 逐题勾选,复制到 exports/<比赛名>-wp/ ---- */
+const wpBoxes = () => [...$('#wp-list').querySelectorAll('input[data-cid]')];
+function syncWpDialog() {
+  const boxes = wpBoxes(), picked = boxes.filter(box => box.checked).length;
+  for (const group of $('#wp-list').querySelectorAll('input[data-bid]')) {
+    const members = boxes.filter(box => box.dataset.board === group.dataset.bid), on = members.filter(box => box.checked).length;
+    group.checked = on === members.length; group.indeterminate = on > 0 && on < members.length;
+  }
+  $('#wp-go').textContent = `导出 ${picked} 篇`; $('#wp-go').disabled = !picked;
+  $('#wp-all').textContent = picked === boxes.length ? '全不选' : '全选';
+}
+function openWpDialog() {
+  if (!ST) return;
+  const name = currentContest || '未分组', solved = ST.challenges.filter(c => (c.contest || '') === currentContest && c.flag);
+  if (!solved.length) { toast(`「${name}」还没有已确认 flag 的题目；确认 flag 后再导出 WP`, 'warn'); return; }
+  const row = (cls, label, data) => {
+    const line = el('label', 'checkrow ' + cls), box = el('input'), text = el('span');
+    box.type = 'checkbox'; box.checked = true; Object.assign(box.dataset, data); text.textContent = text.title = label;
+    line.append(box, text); return line;
+  };
+  const groups = Map.groupBy(solved, c => c.boardId);
+  $('#wp-list').replaceChildren(...[...groups].flatMap(([bid, members]) => [
+    row('wp-group', `${ST.boards.find(b => b.id === bid)?.name || bid} · ${members.length} 题`, { bid }),
+    ...members.map(c => row('wp-item', c.title, { cid: c.id, board: bid }))]));
+  $('#wp-title').textContent = '导出 WP · ' + name;
+  $('#wp-hint').textContent = `已确认 flag 的题目 ${solved.length} 道。默认整场导出；只勾某个方向或某几道题就是分批导出。文件放进 exports/${name}-wp/，重复导出覆盖同名文件。`;
+  $('#wp-result').hidden = true;
+  syncWpDialog();
+  if (!$('#wp-dialog').open) $('#wp-dialog').showModal();
+}
+$('#btn-wp').onclick = openWpDialog;
+$('#wp-close').onclick = () => $('#wp-dialog').close();
+$('#wp-list').onchange = e => {
+  if (e.target.dataset.bid) for (const box of wpBoxes()) if (box.dataset.board === e.target.dataset.bid) box.checked = e.target.checked;
+  syncWpDialog();
+};
+$('#wp-all').onclick = () => { const boxes = wpBoxes(), on = boxes.some(box => !box.checked); for (const box of boxes) box.checked = on; syncWpDialog(); };
+$('#wp-go').onclick = () => runAction($('#wp-go'), async () => {
+  const done = await api('POST', '/api/wp-export', { contest: currentContest, ids: wpBoxes().filter(box => box.checked).map(box => box.dataset.cid), open: true });
+  if (!done.missing.length) { $('#wp-dialog').close(); toast(`已导出 ${done.exported.length} 篇 WP 到 ${done.dir}`, 'ok'); return; }
+  $('#wp-result').hidden = false;
+  $('#wp-result').textContent = `已导出 ${done.exported.length} 篇到 ${done.dir}。${done.missing.length} 道没有导出：`
+    + done.missing.map(item => `${item.title}（${item.reason}）`).join('、') + '。可在题目卡片里让 Agent 补写 writeup.md 后再导出。';
+});
 // 拖到卡片以外的任何位置、或焦点不在输入框时粘贴:都交给录入台,不必瞄准小目标
 let fileDragTimer = 0;
 document.addEventListener('dragover', e => {
@@ -2999,7 +3060,7 @@ function renderBoardTab(body) {
     del.title = '删除板块';
     del.onclick = async () => {
       if (!confirm(`删除板块「${b.name}」？（板块内须无题目）`)) return;
-      try { await api('DELETE', '/api/boards/' + b.id); await fetchState(true); renderCurrent(); } catch (e) { toast(e.message, 'err'); }
+      try { await api('DELETE', '/api/boards/' + b.id); TPL = null; await fetchState(true); renderCurrent(); } catch (e) { toast(e.message, 'err'); }
     };
     h.append(nm, vis, del);
     const orderRow = el('div', 'boardrow');
@@ -3055,7 +3116,7 @@ function renderBoardTab(body) {
   const addb = el('button', 'btn ghost', '+ 新建题型');
   addb.onclick = async () => {
     const name = prompt('新题型名称（如 Malbio）'); if (!name) return;
-    try { await api('POST', '/api/boards', { name }); await fetchState(true); renderCurrent(); } catch (e) { toast(e.message, 'err'); }
+    try { await api('POST', '/api/boards', { name }); TPL = null; await fetchState(true); renderCurrent(); } catch (e) { toast(e.message, 'err'); }
   };
   body.append(addb);
 }

@@ -8,3 +8,4 @@ output/
 .zcode-share/
 .zcode/
 __pycache__/
+exports/

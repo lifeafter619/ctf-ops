@@ -5,7 +5,7 @@
 
 ## 当前接入（2026-11-09）
 
-默认控制台通过 `desktop-client.cjs` 连接本机桌面调试端口 `9231`，使用桌面宿主的原生服务创建、配置、发送和停止会话；任务标题经原生任务服务更新。模型来自桌面账户与模型服务，包括 Start Plan。远程任务要求桌面已打开对应远程项目，并按主机、用户、端口、根目录精确匹配身份。
+默认控制台通过 `desktop-client.cjs` 连接本机桌面调试端口 `9231`，使用桌面宿主的原生服务创建、配置、发送和停止会话；任务标题经原生任务服务更新。模型来自桌面账户与模型服务，包括 Start Plan。远程任务按主机、用户、端口、根目录精确匹配身份；项目未在桌面打开时由桥接按需打开，见 3.2.2。
 
 完整历史通过 `conversationRowsRangeV4` 读取，用户输入、助手文本、工具结果各自保留；旧 `readSessionMessages` 在当前安装中存在消息字段校验不兼容，不能用其失败判定历史丢失。控制台只推送助手公开文本。送达核对只认带唯一标识的原始用户输入，不能把助手回显算作回执。
 
@@ -184,6 +184,27 @@ INSERT INTO tasks (
 旧版桥接遗漏身份时，先备份核心会话库与任务索引，校验精确会话 ID、原项目、主机和目录，再使用 CLI 自带的 `v4/conversation/subscribe`：主题为 `sessions-index/<workspaceIdentity>`，传完整 workspace 和 `legacyTaskIds: [精确会话ID]`，完成后取消订阅。该接口只认领显式名单中目录一致且身份为空的会话；不要自行批量重写核心会话库。随后补齐同一索引行的身份元数据。
 
 修复验收必须使用完整远程 workspace，在全新 `--surface desktop` 进程中执行恢复与 `session/lifecycle/ensureReady`，确认 `state: ready`、`lastError: null`；再关闭并重新打开桌面标签验证。不能用缺少身份的原桥接参数自证恢复成功。
+
+### 3.2.2 远程项目按需打开（2026-11-12）
+
+桌面只在远程项目的标签页首次显示时才建立 workspace 会话：主机显示在线、侧栏列出项目、桌面里一切正常，渲染进程服务仓库的 `sessionsById` 仍可以是空的。旧桥接只在 `sessionsById` 里找，于是报「未找到已连接的远程项目」并无限重试，直到有人在桌面点开该项目。
+
+现在 `desktop-client.cjs` 找不到会话时按桌面自己的步骤打开（与点击项目同一路径，`GI` → `open-project`）：
+
+1. `remoteProjectService.readDirectory()` 按 SSH 主机/账号/端口和根目录定位唯一的主机与项目条目；
+2. `remoteProjectService.connectHost(hostId)`、`projectService.prepareSession({ projectId, hostId })` 取得权威的 `workspaceIdentity`；
+3. `window.zcode.connectRemote(host.target)`（凭据由宿主按 `passwordCredentialKey` 解析，桥接不接触密码），会话先注册在 `/`；
+4. `window.zcode.bindRemoteWorkspaceSessionContext(...)` 绑定到项目目录，等 `sessionsById` 出现该身份。
+
+同一项目的并发请求共用一次打开，不同项目串行；失败时 `disposeRemoteSession` 并从仓库注销半开会话。此后在桌面点开该项目会复用这条会话。桌面没有该连接或该项目时返回 `REMOTE_PROJECT_MISSING`（配置问题，不重试）；连接中或打开失败返回 `REMOTE_PROJECT_NOT_READY`（控制台自动重试）。
+
+只调用 `disposeRemoteSession` 而不注销仓库条目，会留下服务调用永不返回的条目并让后续请求超时；诊断脚本也须成对执行。升级 zcode 后用 `probe/desktop-client-test.cjs` 的按需打开用例和真实桌面各验一次。
+
+### 3.2.3 原生标题同步的时机（2026-11-13）
+
+`session/create` 只在运行时里建会话，SQLite 的 `session` 行要到第一个回合开始（`ensureSessionPersisted`，早于 `turn.started` 事件）才写入。此前调用 `renameTask` 会走到 `updateSession` 的回读，报 `v4 command renameSession failed (fault.command.executionFailed): Session not found after write: <sid>`——旧实现派发后立即改名，每次派发都会打出这条错误，标题也没改成。
+
+现在 `startSession` 给新会话打 `unpersisted` 标记，`indexer.updateTask` 见到标记直接返回；会话的第一个事件到达时（`touchSession`）清标记并补发当前标题。实测（ZCode 3.17.2）：首回合前改名必失败，`turn.started` 到达后改名成功。恢复的旧会话没有该标记，行为不变。
 
 ### 3.3 操作红线
 

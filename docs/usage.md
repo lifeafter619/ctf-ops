@@ -109,7 +109,7 @@ CTF 控制台已启动: http://localhost:7891/?token=xxxxxxxx
 - 原生桌面路径直接使用模型配置与发送校验，不额外调用模型做连通性预检；保留的 headless 路径仍缓存预检成功结果 60 秒。上传中或仍有失败附件时派发被阻止。
 - 首次输出等待取决于队列、附件同步、模型与网络，不能用固定秒数判定正常。发送确认丢失时保留原生会话，不自动重发；先在桌面端核对该回合或停止后再操作。
 - “桌面连接繁忙”表示该次调用没有发出，稍后可重试；“发送确认丢失”表示送达情况未知，两者处理不同。大量页面同时刷新时，超出 16 个未完成状态请求会提示繁忙，请稍后刷新。
-- **远程派发**：卡片“解题项目”选择 zcode 远程项目，先在桌面端打开对应项目。原生连接按主机、用户、端口和项目根目录匹配身份；连接恢复后重新订阅会话，不能确认已停止时不会只修改页面状态冒充停止。
+- **远程派发**：卡片“解题项目”选择 zcode 远程项目。该目录须已在 zcode 里添加为这台主机下的项目，但不必事先点开：控制台派发或检查时会让桌面自己连上主机并打开项目（首次约 2~3 秒）。原生连接按主机、用户、端口和项目根目录匹配身份；zcode 里没有这个连接或这个项目时会直接说明缺哪一个；连接恢复后重新订阅会话，不能确认已停止时不会只修改页面状态冒充停止。
 
 ### 靶机受限工作流（核心场景）
 
@@ -151,7 +151,9 @@ CTF 控制台已启动: http://localhost:7891/?token=xxxxxxxx
 - **折叠 / 排序**：卡片「折叠」只留标题行（flag、提醒、待确认候选仍显示），折叠状态存在本浏览器；拖动标题左侧 `⋮⋮` 手柄（或聚焦后按方向键）调整板块内顺序，顺序保存在服务端。跨板块请用「所属板块」。
 - **转移板块**：题目详情改「所属板块」，目录、附件、会话、字段值全保留；模板切到目标板块默认变体。
 - **改名**：直接编辑题名，目录同步移动。目录变化后必须重新派发才能继续，避免旧会话按旧目录操作其他题目的文件；历史日志和已记录 flag 保留。
-- **删除**：默认保留磁盘目录（解题现场）；确认框第二步可选「同时删除磁盘目录」。保留目录时同名题名会被 `409` 拦住。
+- **删除**：默认保留磁盘目录（解题现场）；确认框第二步可选「同时删除磁盘目录」。保留下来的目录不挡同名新题：新题的目录自动加 `(2)`。
+- **同名题**：不同比赛的题可以同名，题名原样保留，只有题目录加 `(2)`、`(3)` 区分；同一场比赛里再建同名题，题名也自动加 `(2)`，不需要停下来改名。
+- **导出 WP**：顶栏「比赛」按钮旁的「导出 WP」列出当前比赛里已确认 flag 的题目，按方向分组、默认全选；取消勾选某个方向或某几道题就是分批导出。writeup 复制到控制台目录下的 `exports/<比赛名>-wp/`，每题一个 `<方向>-<题目录名>.md`，导出后自动打开该文件夹；重复导出覆盖同名文件，分批导出汇入同一个文件夹。没有 `writeup.md` 的题会逐一列出原因，可在卡片里让 Agent 补写后再导。
 - **日志/附件下载**：终端栏下载完整日志；点附件名下载原文件。
 
 ## 9. 用 Agent 控制（MCP）
@@ -177,39 +179,42 @@ claude mcp add ctf-ops -- node C:/Users/lenovo/Desktop/ctf-web-zcode/mcp-server.
 { "mcpServers": { "ctf-ops": { "command": "node", "args": ["C:/Users/lenovo/Desktop/ctf-web-zcode/mcp-server.cjs"] } } }
 ```
 
-主要工具（完整 32 个见下）：
+主要工具（完整 35 个见下）：
 
 | 工具 | 作用 |
 |---|---|
 | `get_status` | 题目统计、执行器是否就绪、可用板块及字段、已有比赛 |
 | `list_models` | 可用模型渠道、模型及各自支持的推理等级（思考强度） |
 | `list_challenges` | 按比赛 / 状态 / 板块列出题目、运行状态、flag 与候选；`archived: true` 看归档 |
-| `get_challenge` | 单题描述、附件、时间线和解题 Agent 输出末尾（最多 8000 字符） |
+| `get_challenge` | 单题描述、附件、模型与模式、运行状态 `runtime`（会话 id、派发时间、最近事件时间、累计解题秒数、当前回合类型、`next` 此刻可做的操作）、时间线和解题 Agent 输出末尾（最多 8000 字符） |
 | `get_output` | 完整解题输出，按字节分块：默认最近 8000 字节，传回上次的 `offset` 只取新输出，用于轮询进度 |
 | `create_contest` | 单独创建比赛 |
 | `push_challenge` | 建题 + 上传附件（本机绝对路径或下载链接），`start: true` 直接开跑；幂等——同一比赛里已有这道题时原样返回 `existed: true`；可带 `providerId` / `modelId` / `reasoningLevel` 指定会话模型和思考强度 |
 | `import_challenges` | 批量同步一场比赛的题目列表（幂等，可反复调用），逐题返回新建 / 已存在 / 失败原因 |
 | `wait_for_events` | 等待新动态（候选 flag、回合结束、派发失败、会话中断、判定结果）；带 `cursor` 接力不漏事件，代替反复轮询 |
-| `dispatch_challenge` | 派发草稿或重新派发；同样可指定模型和思考强度 |
-| `stop_challenge` / `send_message` | 打断当前回合（或取消排队）/ 在同一会话继续：补线索、换靶机、纠正方向 |
+| `dispatch_challenge` | 派发草稿或重新派发新会话；同样可指定模型和思考强度；传 `ids` 批量派发 |
+| `continue_challenge` | 续跑停下的题，自动选方式：草稿→派发，原会话还在→续喂（保留上下文），原会话失效→重新派发；可带 `text`、换模型，`interrupt: true` 打断进行中的回合 |
+| `stop_challenge` / `send_message` | 打断当前回合（或取消排队）/ 在同一会话继续：补线索、换靶机、纠正方向；`send_message` 带 `interrupt: true` 先停再发，带模型参数从这条消息起换模型 |
 | `judge_flag` | 判定候选 flag 对错；正确会标记已解出并按设置触发 WP，错误会让解题 Agent 继续 |
 
 模型参数需成对给出 `providerId` 与 `modelId`，取值来自 `list_models`；不存在的渠道、模型或该模型不支持的推理等级会在建题前被拒绝。不指定则沿用控制台默认模型。
 
-工具与页面功能一致，共 32 个：除上表外还有 `list_contests` / `get_contest`（列出全部比赛、看一场比赛下每道题的完整情况）、`update_challenge`（改题名/描述/比赛/板块/靶机/字段/模式/变体/模型）、`add_attachments` / `remove_attachment`、`archive_challenges`、`delete_challenge`（须给出与当前题名一致的 `confirmTitle`，默认保留题目录）、`reorder_challenges`、`get_messages`（会话历史原文）、`retry_followup`（核对/重发失败的收尾指令）、`create_board` / `update_board` / `delete_board`、`get_templates` / `update_templates`、`get_config` / `update_config`、`test_flag_format`（用当前规则试一段文本，判断本场比赛的 flag 形式认不认）、`run_diagnostics`（派发前自检）。
+工具与页面功能一致，共 35 个：除上表外还有 `export_writeups`（把一场比赛里已确认 flag 的题目的 writeup 汇总到 `exports/<比赛名>-wp/`，可用 `board` 只导一个方向、`ids` 只导指定题目，返回已导出与缺 writeup 的清单）、 `list_contests` / `get_contest`（列出全部比赛、看一场比赛下每道题的完整情况）、`update_challenge`（改题名/描述/比赛/板块/靶机/字段/模式/变体/模型，回合进行中也能改；带 `message` 改完立即续喂给解题 Agent，`clearAlert` 清提醒）、`add_attachments` / `remove_attachment`、`archive_challenges`、`delete_challenge`（须给出与当前题名一致的 `confirmTitle`，默认保留题目录）、`reorder_challenges`、`get_messages`（会话历史原文）、`retry_followup`（核对/重发失败的收尾指令）、`create_board` / `update_board` / `delete_board`、`get_templates` / `update_templates` / `preview_prompt`（不派发，直接看这道题会发出的首条提示词）、`get_config` / `update_config`、`test_flag_format`（用当前规则试一段文本，判断本场比赛的 flag 形式认不认）、`run_diagnostics`（派发前自检）。
 
 **上层 Agent 同步比赛平台**：MCP 也是给「自动从比赛平台取题、再从本控制台派发」的编排 Agent 准备的接入层。典型循环：
 
 1. `get_status` 确认就绪，`create_contest` 建比赛；拿到 flag 样例先 `test_flag_format`，识别不到用 `update_config` 加格式。
 2. `import_challenges` 把平台题目列表整份推进来：每题带 `platformId`（平台上的题目 id），附件直接给平台下载链接并用 `attachmentHeaders` 带上 Cookie / Authorization，`start: true` 直接开跑。它是幂等的——同一比赛里 `platformId` 相同（没给时按题名）的题原样返回 `existed`，所以每轮都可以重推整份列表，只会补上新题。
 3. `wait_for_events` 等动态，把返回的 `cursor` 作为下次的 `since`；候选 flag 在返回的 `candidates` 里，提交到平台后用 `judge_flag` 回填对错。
-4. 平台放出提示或新靶机：`update_challenge` 改题，回合结束后 `send_message` 续喂。
+4. 平台放出提示或新靶机：`update_challenge` 改题并带 `message`，一步完成改题和续喂（回合进行中加 `interrupt: true`）。题目停下了用 `continue_challenge` 续跑。
 
 几条约定：
 
 - `platformId` 只存在控制台里用于去重和回查（`get_contest` / `list_challenges` 会带出），不会进入解题提示词，也不写进题目录。
 - `target` 会作为授权目标交给解题 Agent：只填题目自己的靶机，不要填比赛平台的地址。
-- 题目录按题名建立、全局唯一：和别的比赛的题重名时会报错并给出改名建议（如「签到 (XCTF)」）；带了 `platformId` 的题改名后仍能被认回。
+- 不同比赛可以有同名题：题目录撞名时自动加 `(2)`、`(3)`，返回的 `directory` 是实际目录名；同一场比赛里按题名（不分大小写）认作同一道题。带了 `platformId` 的题改名后仍能被认回。
+- 同一批附件里重名的文件（例如两个下载链接都叫 `download`）后来的自动加序号，不会互相覆盖。
+- 模型参数里不填 `reasoningLevel` 时用控制台默认的思考强度。
 - 已存在的题不会被修改或重新派发：要更新用 `update_challenge` / `add_attachments`，要开跑用 `dispatch_challenge`。
 - 附件链接返回网页（多半是没带登录态的登录页）会被拒绝，不会存成附件；附件整体读进内存再转存，上 GB 的文件先下载到本机再传路径。
 - 平台分类名和板块对不上时，报错里会列出可用板块；没有合适的先 `create_board`。

@@ -138,22 +138,85 @@ async function installDesktopBridge(binding) {
   clients.get(binding)?.dispose();
   const subscriptions = new Map();
   let lease;
-  const servicesFor = workspace => {
-    const state = store.getState();
-    if (!workspace.workspaceIdentity && !workspace.remote) return state.baseServices;
-    if (!workspace.workspaceIdentity && !workspace.remoteTarget) throw new Error('远程项目缺少原生 workspace identity');
-    const root = value => typeof value === 'string' ? value.replace(/\/+$/, '') || '/' : '';
-    const matches = Object.values(state.sessionsById).filter(s => {
+  const root = value => typeof value === 'string' ? value.replace(/\/+$/, '') || '/' : '';
+  const sameTarget = (target, wanted) => target?.kind === 'ssh' && target.host?.toLowerCase() === wanted.host.toLowerCase()
+    && target.username === wanted.username && Number(target.port || 22) === Number(wanted.port || 22);
+  const notReady = (message, code = 'REMOTE_PROJECT_NOT_READY') => Object.assign(new Error(message), { code });
+  const findRemote = workspace => {
+    const matches = Object.values(store.getState().sessionsById).filter(s => {
       if (!s.workspaceIdentity || root(s.workspacePath) !== root(workspace.workspacePath)) return false;
       if (workspace.workspaceIdentity) return s.workspaceIdentity === workspace.workspaceIdentity;
-      const target = s.target, wanted = workspace.remoteTarget;
-      if (target?.kind === 'ssh') return target.host?.toLowerCase() === wanted.host.toLowerCase()
-        && target.username === wanted.username && Number(target.port || 22) === Number(wanted.port || 22);
+      if (s.target?.kind === 'ssh') return sameTarget(s.target, workspace.remoteTarget);
       return (workspace.remoteHostIds || []).some(id => s.workspaceIdentity === id + ':' + s.workspacePath);
     });
     if (matches.length > 1) throw new Error('多个原生项目具有相同身份，无法确定远程项目');
-    const remote = matches[0];
-    if (!remote?.services?.zcodeAgentService) throw Object.assign(new Error('未找到已连接的远程项目：' + workspace.workspacePath + '。请在 zcode 中打开此目录，并核对 SSH 主机、账号和端口。'), { code: 'REMOTE_PROJECT_NOT_READY' });
+    return matches[0];
+  };
+  // The desktop connects a remote project only when its tab is first shown, so an online host can still have no
+  // workspace session. Open it with the desktop's own steps (connect host, prepare, connect, bind) instead of asking for a click.
+  const openRemote = async workspace => {
+    const base = store.getState().baseServices, desktop = globalThis.zcode, wanted = workspace.remoteTarget;
+    if (!base.remoteProjectService?.readDirectory || !desktop?.connectRemote || !desktop.bindRemoteWorkspaceSessionContext) return;
+    const directory = await base.remoteProjectService.readDirectory();
+    const hosts = wanted ? directory.hosts.filter(h => sameTarget(h.target, wanted)) : directory.hosts;
+    const entries = directory.entries.filter(e => e.roots?.length === 1 && root(e.roots[0].rootPath) === root(workspace.workspacePath)
+      && (workspace.workspaceIdentity ? workspace.workspaceIdentity === e.hostId + ':' + e.roots[0].rootPath : hosts.some(h => h.id === e.hostId)));
+    if (entries.length > 1) throw new Error('多个原生项目具有相同身份，无法确定远程项目');
+    if (!entries.length) throw notReady(wanted && !hosts.length
+      ? `zcode 中没有 SSH 连接 ${wanted.username}@${wanted.host}:${wanted.port || 22}，无法打开远程项目 ${workspace.workspacePath}。请在 zcode 添加该连接，或核对设置里的主机、账号和端口。`
+      : `zcode 的这台主机下没有远程项目 ${workspace.workspacePath}。请在 zcode 中把此目录添加为项目，或核对设置里的项目目录。`, 'REMOTE_PROJECT_MISSING');
+    let sessionId;
+    try {
+      const host = await base.remoteProjectService.connectHost(entries[0].hostId);
+      const prepared = await base.projectService.prepareSession({ projectId: entries[0].projectId, hostId: host.id });
+      const ready = () => { const s = findRemote(prepared); return s?.services?.zcodeAgentService ? s : undefined; };
+      if (ready()) return ready();
+      const connected = await desktop.connectRemote(host.target);
+      if (!connected?.success || !connected.sessionId) throw new Error(connected?.error || '未返回远程会话');
+      sessionId = connected.sessionId;
+      const bound = await desktop.bindRemoteWorkspaceSessionContext({ remoteSessionId: sessionId,
+        workspacePath: prepared.workspacePath, workspaceIdentity: prepared.workspaceIdentity, workspacePurpose: 'project' });
+      if (bound?.success === false) throw new Error(bound.error || '绑定项目目录失败');
+      for (let i = 0; i < 100; i++) { if (ready()) return ready(); await new Promise(resolve => setTimeout(resolve, 50)); }
+      throw new Error('项目会话未在 5 秒内就绪');
+    } catch (error) {
+      // Release a half-open session the way the desktop does: close it in the host, then drop its dead services from the store.
+      if (sessionId) try { await desktop.disposeRemoteSession?.(sessionId); } catch {} finally {
+        const stale = store.getState().sessionsById[sessionId];
+        store.getState().unregisterSession?.(sessionId);
+        try { stale?.dispose?.(); } catch {}
+      }
+      throw notReady(`zcode 打开远程项目 ${workspace.workspacePath} 失败：${error.message || error}`);
+    }
+  };
+  // Shared by every bridge client in this renderer: one open per project, and one at a time per host, as the desktop does.
+  // Hosts queue separately so a connection that never settles cannot hold up the others.
+  const opens = globalThis.__ctfOpsRemoteOpens ||= { byKey: new Map() };
+  opens.tails ||= new Map();
+  const ensureRemote = workspace => {
+    const wanted = workspace.remoteTarget;
+    const host = wanted ? [wanted.host.toLowerCase(), wanted.username, Number(wanted.port || 22)].join('\n')
+      : workspace.workspaceIdentity.slice(0, -root(workspace.workspacePath).length);
+    const key = JSON.stringify([workspace.workspaceIdentity || wanted, root(workspace.workspacePath)]);
+    let pending = opens.byKey.get(key);
+    if (!pending) {
+      pending = (opens.tails.get(host) || Promise.resolve()).then(() => findRemote(workspace) || openRemote(workspace));
+      const tail = pending.catch(() => {});
+      opens.tails.set(host, tail);
+      opens.byKey.set(key, pending);
+      tail.then(() => { opens.byKey.delete(key); if (opens.tails.get(host) === tail) opens.tails.delete(host); });
+    }
+    // A cold SSH connect can outlast the caller's timeout; report "still connecting" while the open carries on.
+    let timer;
+    return Promise.race([pending, new Promise((_, reject) => {
+      timer = setTimeout(() => reject(notReady(`远程项目 ${workspace.workspacePath} 仍在连接，请稍后重试。`)), 12000);
+    })]).finally(() => clearTimeout(timer));
+  };
+  const servicesFor = async workspace => {
+    if (!workspace.workspaceIdentity && !workspace.remote) return store.getState().baseServices;
+    if (!workspace.workspaceIdentity && !workspace.remoteTarget) throw new Error('远程项目缺少原生 workspace identity');
+    const remote = findRemote(workspace) || await ensureRemote(workspace);
+    if (!remote?.services?.zcodeAgentService) throw notReady('未找到已连接的远程项目：' + workspace.workspacePath + '。请在 zcode 中打开此目录，并核对 SSH 主机、账号和端口。');
     workspace.workspacePath = remote.workspacePath;
     workspace.workspaceIdentity = remote.workspaceIdentity;
     return remote.services;
@@ -175,7 +238,7 @@ async function installDesktopBridge(binding) {
         return { result: {} };
       }
       try {
-        const services = servicesFor(workspace), agent = services.zcodeAgentService;
+        const services = await servicesFor(workspace), agent = services.zcodeAgentService;
         const args = { ...workspace, ...params }; delete args.workspace; delete args.workspaceKey;
         delete args.remote; delete args.nativeSessionId; delete args.remoteTarget; delete args.remoteHostIds;
         if (workspace.workspaceIdentity && ['workspace/check', 'session/create'].includes(method)) {
@@ -280,7 +343,7 @@ async function installDesktopBridge(binding) {
         if (method === 'session/events') return { result: { events: result } };
         if (method === 'session/list') return { result: { sessions: result } };
         return { result: result ?? {} };
-      } catch (error) { return { error: { code: typeof error.code === 'number' || ['ZCODE_REMOTE_WORKSPACE_DISCONNECTED', 'REMOTE_PROJECT_NOT_READY'].includes(error.code) ? error.code : -32000, message: error.message || String(error) } }; }
+      } catch (error) { return { error: { code: typeof error.code === 'number' || ['ZCODE_REMOTE_WORKSPACE_DISCONNECTED', 'REMOTE_PROJECT_NOT_READY', 'REMOTE_PROJECT_MISSING'].includes(error.code) ? error.code : -32000, message: error.message || String(error) } }; }
     },
   });
   clients.get(binding).touch();
