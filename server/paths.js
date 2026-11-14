@@ -4,7 +4,9 @@
 // 磁盘路径工具
 // ---------------------------------------------------------------------------
 function sanitizeTitle(t) {
-  let s = String(t || '').replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').trim();
+  // 全角引号在 Windows 合法,但会进题目录名并被远程同步拒绝(2026-11 实战:「Am-…-“扫描幽灵”」卡上传),
+  // 建题时直接剥掉,已存在的目录不受影响(改名才重算)
+  let s = String(t || '').replace(/[“”„‟«»「」『』]/g, '').replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').trim();
   s = s.replace(/^[. ]+|[. ]+$/g, '').slice(0, 80).trim().replace(/[. ]+$/g, '').toWellFormed();
   if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(s)) s = '_' + s;
   return s || 'untitled';

@@ -160,7 +160,9 @@ async function qSubmit(f, b, start = false) {
       contest: f.querySelector('[name=contest]').value.trim(),
       variantId: variant === ST.variants[b.id]?.[0]?.id ? null : variant || null, model: model ? JSON.parse(model) : null };
     if (!cid) {
-      cid = (await api('POST', '/api/challenges', fields)).challenge.id; f._createdChallenge = cid;
+      const created = await api('POST', '/api/challenges', fields);
+      cid = created.challenge.id; f._createdChallenge = cid;
+      if (created.dirWarning) toast(created.dirWarning, 'err');
       if (fields.model || fields.variantId) await api('PUT', '/api/challenges/' + cid, { model: fields.model, variantId: fields.variantId });
     }
     else {
@@ -175,7 +177,10 @@ async function qSubmit(f, b, start = false) {
     const failed = [];
     const results = await Promise.all(files.map(async file => {
       showComposerUpload({ name: file.name, stage: 'receiving', loaded: 0, total: file.size });
-      try { await uploadAttachment(cid, file); }
+      try {
+        const r = await uploadAttachment(cid, file);
+        if (r?.duplicateOf) toast(`「${file.name}」与已上传的「${r.duplicateOf}」内容相同，清单已保留两份；确认无用可删除其一`, 'warn');
+      }
       catch (e) { failed.push(file); toast(file.name + ' 上传失败: ' + e.message, 'err'); return e; }
     }));
     qfiles.set(f, failed); renderQAtts(f);

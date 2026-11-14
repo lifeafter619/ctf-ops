@@ -11,6 +11,10 @@
 
 <header id="top">
   <div id="brand">CTF<i>·</i>OPS</div>
+  <div id="mode-switch" role="tablist" aria-label="模式">
+    <button id="mode-ctf" role="tab" aria-selected="true" title="CTF 解题：派发给 zcode Agent">CTF</button>
+    <button id="mode-quiz" role="tab" aria-selected="false" tabindex="-1" title="理论题：粘贴题目或截图，直接问模型，回显答案">理论题</button>
+  </div>
   <div id="conn"><span id="srv-dot"></span><span id="connection-label" aria-live="polite">连接中</span></div>
   <div id="stats">
     <span>题目<b id="st-total">0</b></span>
@@ -86,6 +90,23 @@
   </section>
 </div>
 
+<section id="quiz" role="tabpanel" aria-labelledby="mode-quiz" hidden>
+  <div id="quiz-inner">
+    <div id="quiz-compose">
+      <div class="quiz-bar">
+        <input id="quiz-contest" class="combo-input" maxlength="120" placeholder="未分组" autocomplete="off" aria-label="理论题所属比赛" title="理论题的比赛分组，与 CTF 比赛互不相干；选择已有的，或直接输入新名称">
+        <select id="quiz-model" aria-label="答题模型"></select>
+        <select id="quiz-level" aria-label="思考强度" title="当前模型在 zcode 里支持的思考档位"></select>
+      </div>
+      <textarea id="quiz-text" rows="5" aria-label="题目" placeholder="Ctrl+V 粘贴题目文字或截图，可以继续编辑 · Enter 发送 · Shift+Enter 换行"></textarea>
+      <div id="quiz-shots" class="attrow"></div>
+      <div class="quiz-actions"><span class="hint" id="quiz-tip">单选、多选、判断、填空、简答都可以，题型由模型的回答自动识别；一张截图里有多道题会逐题作答。</span><button class="btn acc" id="quiz-send" title="Enter">发送</button></div>
+    </div>
+    <div id="quiz-empty" hidden>这场还没有题目 · 粘贴题目文字或截图后按 Enter</div>
+    <div id="quiz-list"></div>
+  </div>
+</section>
+
 <datalist id="contest-names"></datalist>
 
 <div id="drawer-backdrop" hidden></div>
@@ -142,6 +163,7 @@
 <script src="web/terminal.js"></script>
 <script src="web/theme-sound.js"></script>
 <script src="web/settings.js"></script>
+<script src="web/quiz.js"></script>
 <script src="web/main.js"></script>
 </body>
 </html>

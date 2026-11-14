@@ -202,7 +202,9 @@ route('POST', /^\/api\/challenges$/, async (req, res) => {
   }
   mirrorMeta(c);
   sseSend({ type: 'refresh' });
-  json(res, 200, { ok: true, challenge: c });
+  // 建题时即时提示题名是否会被远程执行器拒绝:赛时在附件同步 complete 阶段才发现(502)太晚
+  const dirWarning = remoteSafeNameOk(c.dir) ? null : `题目录「${c.dir}」含远程执行器不支持的字符（允许中英文、数字、括号、_-. 和空格），若用远程执行器派发会同步失败；建议现在改名`;
+  json(res, 200, { ok: true, challenge: c, ...(dirWarning ? { dirWarning } : {}) });
 });
 
 // 单独创建比赛:名称先入目录,之后新建题目即可归入;重复创建是幂等的
@@ -395,7 +397,9 @@ route('PUT', /^\/api\/challenges\/(c_[0-9a-f]+)$/, async (req, res, m) => {
   indexer.updateTask(c);
   mirrorMeta(c); saveChallenges();
   sseSend({ type: 'refresh' });
-  json(res, 200, { ok: true, challenge: { ...c, ...challengeLocation(c) } });
+  const dirWarning = renamedFrom && !remoteSafeNameOk(c.dir)
+    ? `题目录「${c.dir}」含远程执行器不支持的字符（允许中英文、数字、括号、_-. 和空格），若用远程执行器派发会同步失败；建议再次改名` : null;
+  json(res, 200, { ok: true, challenge: { ...c, ...challengeLocation(c) }, ...(dirWarning ? { dirWarning } : {}) });
 });
 
 // 输出分段读取:外部 Agent 按 offset 增量拉取解题输出,避免每次拉整个日志

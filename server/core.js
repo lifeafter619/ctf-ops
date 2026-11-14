@@ -74,6 +74,7 @@ const T_GLOBAL = `你是一名资深 CTF 选手，正在解决一道【{{分类}
 5. 出现候选 flag 时立即暂停其他动作，做最小回源验证。达到 Verified 后立刻独占一行输出 FLAG: <值>；尚未验证则用 CANDIDATE: <值> 并说明疑点，不能标记已解出。
 6. 返回 flag 后仅给简要路径并更新题目录笔记。只有操作员或控制台的独立收尾指令要求时才写 writeup；不删除或搬动已有工件。
 7. 已有图片读取能力时直接使用；工具只返回 URL 时用本地元数据和已安装 OCR 降级，不把 URL 当作看过像素，不为环境安装阻塞主线。
+8. 重计算任务（密码爆破、hashcat、暴力枚举、长扫描）开始前先报计划与预计时长；超过 3 分钟仍无结果就停下汇报进展与替代路径，不无限等待单个重计算。
 
 ${SEARCH_POLICY}
 
@@ -107,7 +108,8 @@ const DEFAULT_TEMPLATES = () => ({
 });
 
 const LEGACY_TEMPLATE_HASHES = {
-  global: '6b37428c0708e05a566bfb2ef38cd21a2c6ba5f9e9f4c52ee1e4c21194862cce',
+  // 旧 global 逐个列入,已保存的 templates.json 命中即升级到新默认(2026-11-14 加第 8 条重计算预算)
+  global: ['6b37428c0708e05a566bfb2ef38cd21a2c6ba5f9e9f4c52ee1e4c21194862cce', '29017d3a625fb1ea08fa8817b1b200f3cb4519ac23f389603b4b29b6901ff0f0'],
   web: { default: '2a4542ef4432d181b051a6ecdcca3e6418916df7b74458aca7b800d4f9cb072c', 'local-only': '095a456c74ad053d82830ec41d6328be38ece5230ff9bccade941846db05d471' },
   pwn: { default: 'fd1b93f9716e38ad04bed65c54a70b5c875414de365ac7097a0398f1bfcaae0b', 'local-only': '1f4b2bc43a1bd73ad7c36d14c48e2ba739213425833c20f0bb9cc9ea5c1abf1c' },
   misc: { default: '89196cf1381b44e902ff472d34054c1042c1f1f6422c050ae793d204c55709e8' },
@@ -119,7 +121,8 @@ function upgradeFactoryTemplates(templates) {
   const hash = text => crypto.createHash('sha256').update(String(text || '').replace(/\r\n/g, '\n')).digest('hex');
   const defaults = DEFAULT_TEMPLATES();
   let changed = false;
-  if ([LEGACY_TEMPLATE_HASHES.global, '77377990afa7d16cb204bc83432f61e8c14db5a3ea0a3afbb2e9f1e38c667eb3'].includes(hash(templates.global))) { templates.global = defaults.global; changed = true; }
+  const legacyGlobals = [...(Array.isArray(LEGACY_TEMPLATE_HASHES.global) ? LEGACY_TEMPLATE_HASHES.global : [LEGACY_TEMPLATE_HASHES.global]), '77377990afa7d16cb204bc83432f61e8c14db5a3ea0a3afbb2e9f1e38c667eb3'];
+  if (legacyGlobals.includes(hash(templates.global))) { templates.global = defaults.global; changed = true; }
   if (hash(templates.global) !== hash(defaults.global)) return changed; // Legacy category bodies contain facts that a custom global may omit.
   for (const [board, variants] of Object.entries(defaults.byBoard)) {
     for (const variant of variants) {

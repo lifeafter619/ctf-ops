@@ -115,7 +115,7 @@ function buildCard(c) {
   const tline = el('details', 'tline');
   tline.innerHTML = `<summary>历史动态 · 最近记录</summary><div class="timeline-current"></div><div class="tl-b"></div>`;
   const feed = el('div', 'feedrow');
-  feed.innerHTML = `<input aria-label="续喂指令" placeholder="续喂一句话，如：靶机已开放 nc 1.2.3.4 9999"><button class="btn ghost" name="send">发送</button>`;
+  feed.innerHTML = `<input aria-label="续喂指令" placeholder="续喂一句话，如：靶机已开放 nc 1.2.3.4 9999"><button class="btn ghost" name="pivot" title="让 Agent 停掉当前重计算并回退主假设（2026-11 实战：卡壳续喂「继续」只会原路重复）">换思路</button><button class="btn ghost" name="send">发送</button>`;
   const uploadState = el('div', 'upload-state attrow'); uploadState.setAttribute('role', 'status');
   body.append(project, detail, uploadState, disp, feed, term, logWarning, tline); // 操作集中在上方,输出在下
   card.append(body);
@@ -189,6 +189,7 @@ function buildCard(c) {
   disp.querySelector('[name=go]').onclick = () => doDispatch(c);
   term.querySelector('.tg').onclick = () => toggleTerm(c);
   feed.querySelector('[name=send]').onclick = () => doFeed(c);
+  feed.querySelector('[name=pivot]').onclick = () => doFeed(c, PIVOT_PROMPT);
   feed.querySelector('input').onkeydown = e => { if (matchesShortcut(e, 'feed')) { e.preventDefault(); doFeed(c); } };
 
   labelFields(card);
@@ -278,6 +279,7 @@ async function writeField(c, patch, submitted) {
     // PUT never changes archive state; a late edit must not undo a newer archive refresh.
     const archive = { archived: c.archived, ...(!!c.archived !== !!r.challenge.archived ? { timeline: c.timeline } : {}) };
     Object.assign(c, r.challenge, live, archive);
+    if (r.dirWarning) toast(r.dirWarning, 'err');
     const edits = savedEdits.get(c.id) || new Map(), revision = ++liveRevision;
     const keys = new Set(Object.keys(patch));
     if (keys.has('title')) { keys.add('dir'); keys.add('sessionDir'); keys.add('attachments'); keys.add('projectPath'); }
@@ -310,6 +312,7 @@ async function uploadFiles(c, files) {
       try {
         const result = await uploadAttachment(c.id, f);
         if (Array.isArray(result?.attachments)) c.attachments = result.attachments;
+        if (result?.duplicateOf) toast(`「${f.name}」与已上传的「${result.duplicateOf}」内容相同，清单已保留两份；确认无用可删除其一`, 'warn');
       } catch (e) { failed.push(f); toast(f.name + ' 上传失败: ' + e.message, 'err'); }
     }));
     if (batch.length > failed.length) toast(`已上传 ${batch.length - failed.length} 个附件到「${c.title}」${c.executor && c.executor !== 'local' ? '，远端已校验' : ''}`, 'ok');
@@ -326,6 +329,10 @@ async function doDispatch(c, reveal = true) {
     if (!reveal && !els.get(c.id)._dispatching) toast(`「${c.title}」已保存为草稿，暂不能开跑（附件未传完或执行器暂停），请在卡片上重试`, 'err');
     return;
   }
+  // 题面与靶机全空的弱确认:agent 只能靠附件盲猜题意(2026-11 实战 11 题里 6 题 desc 为空);
+  // 后台开跑(录入台自动开跑)不打断;precheck 失败的强制确认文案合并该提示,一次派发最多弹一个 confirm
+  const bareBriefing = !String(c.desc || '').trim() && !(c.extra && Object.values(c.extra).some(v => String(v || '').trim()));
+  if (reveal && bareBriefing && !confirm(`「${c.title}」没有题面描述和靶机地址，Agent 只能靠附件推断题意。\n建议取消后先在「详情」补一句描述。仍要派发？`)) return;
   const card = els.get(c.id); card._dispatching = true;
   if (go) { go.disabled = true; go.textContent = '派发中…'; }
   const sel = els.get(c.id)?.querySelector('.vsel');
@@ -340,7 +347,7 @@ async function doDispatch(c, reveal = true) {
     // 后台开跑时操作者正在录下一题:弹 confirm 会被回车/空格误确认成强制派发,只提示
     if (e.precheck && !reveal) toast(`「${c.title}」${e.message}；已保存为草稿，可在卡片上点「派发」确认后强制开跑`, 'err');
     else if (e.precheck) {
-      if (confirm(e.message + '\n\n仍要派发？')) {
+      if (confirm(e.message + (bareBriefing ? '\n\n另注：该题没有描述与靶机地址，Agent 只能靠附件推断题意。' : '') + '\n\n仍要派发？')) {
         try { requireAttachmentsReady(c); await api('POST', `/api/challenges/${c.id}/dispatch`, { force: true }); toast('已强制开跑：' + c.title, 'ok'); reveal ? setWorkspace('work', c.id) : revealCard(c.id, false); }
         catch (e2) { toast(e2.message, 'err'); }
       }
@@ -356,11 +363,15 @@ const canFeed = c => !continuationBlocked(c) && !c.turnActive && !['draft', 'que
   && (c.status !== 'interrupted' || !!(c.executor && c.executor !== 'local' && c.remoteSession?.id));
 // 运行中也能输入:发送 = 先中断当前回合,再在同一会话发新指令
 const canRedirect = c => !continuationBlocked(c) && isRunning(c) && !!c.sessionId;
-async function doFeed(c) {
+// 「换思路」固定指令:停止重计算 + 回退主假设 + 列备选路径(实战中 make_stego 卡 43 分钟,
+// 续喂「继续啊」只会让 agent 原路继续爆破;运行中发送会先中断再发,复用 doFeed 的 redirect 通道)
+const PIVOT_PROMPT = '操作员指令：当前方向疑似停滞。立即停止所有重计算任务（密码爆破/hashcat/长扫描），不要重复已验证无效的操作。先用三行总结：当前主假设、已验证证据、已排除项；然后提出 2 条与当前方向不同的备选路径及各自的最小验证步骤，选成本最低的一条开始执行。';
+async function doFeed(c, preset) {
   const card = els.get(c.id), inp = card?.querySelector('.feedrow input');
-  const text = inp?.value.trim(); if (!text || inp.disabled || card._feeding) return;
+  const text = preset ?? inp?.value.trim(); if (!text || inp?.disabled || card._feeding) return;
   // 回车即清空并保持焦点(只读而非禁用),失败放回原文;终端的 ▶ 续喂 行由服务端在送达后推送
-  card._feeding = text; inp.value = ''; refreshCardShell(c);
+  if (!preset) inp.value = '';
+  card._feeding = text; refreshCardShell(c);
   const redirect = isRunning(c);
   try {
     await waitForEdits(c);
@@ -371,7 +382,7 @@ async function doFeed(c) {
     await api('POST', `/api/challenges/${c.id}/message`, { text });
     if (redirect) toast('已中断并发送新指令：' + c.title, 'ok');
   }
-  catch (e) { if (!inp.value) inp.value = text; toast(e.message, 'err'); }
+  catch (e) { if (!preset && !inp.value) inp.value = text; toast(e.message, 'err'); }
   finally { card._feeding = false; refreshCardShell(c); fetchStateSoon(); } // SSE 已推状态;这里只兜底一次合并刷新
 }
 
@@ -390,6 +401,7 @@ function readableError(value) {
 }
 const alertText = a => (ALERT_TXT[a.event] || '已停止') + (a.note ? '：' + readableError(a.note) : '');
 const stallText = st => st.kind === 'permission' ? '等待权限确认 · 请到 zcode 桌面处理'
+  : st.kind === 'startup' ? '派发后长时间无任何输出 · 疑似未启动，可重派或停止'
   : `已 ${Math.max(1, Math.round((Date.now() - st.since) / 60000))} 分钟没有新事件 · 可能卡住，可在下方输入指令中断并重定向`;
 const hhmm = t => { const d = new Date(t); return String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0'); };
 function notify(c, text, kind = 'err') {
@@ -423,6 +435,17 @@ function renderAlert(c, card) {
   const time = el('time'); time.textContent = hhmm(alert ? alert.t : stall.since);
   const span = el('span'); span.textContent = text;
   bar.replaceChildren(time, span);
+  if (!alert && stall.kind === 'startup') {
+    // 疑似未启动:一键「停止并重派」,省去先找停止再点派发两步(2026-11 决赛-ColdChain 场景)
+    const rego = el('button', 'btn ghost', '停止并重派'); rego.name = 'startup-redispatch';
+    rego.onclick = () => runAction(rego, async () => {
+      const cur = challengesById.get(c.id);
+      if (cur && isRunning(cur)) { try { await api('POST', `/api/challenges/${cur.id}/stop`); } catch {} }
+      const again = challengesById.get(c.id);
+      if (again) await doDispatch(again);
+    });
+    bar.append(rego);
+  }
   if (alert) {
     if (alert.event !== 'turn-completed' && alert.note) {
       const details = el('button', 'btn ghost', '错误详情'); details.name = 'error-details';
@@ -707,20 +730,34 @@ function ensureStopBtn(card) {
   let b = card.querySelector('[name=stop]');
   if (!b) {
     b = el('button', 'btn red', '中断'); b.name = 'stop';
-    // 中断不删会话,随时可续喂,所以不弹确认
+    // 中断不删会话随时可续喂,所以不弹确认;顺带收一句可选卡点备注进时间线(2026-11 实战:放弃题零沉淀,赛后只能翻日志)
     b.onclick = () => runAction(b, async () => {
       const c = ST.challenges.find(x => x.id === b.closest('.card').dataset.cid);
-      await api('POST', `/api/challenges/${c.id}/stop`); await fetchState(true);
+      if (!c) return;
+      const note = prompt(`中断「${c.title}」。\n可选：一句话卡点备注（留空直接中断，取消则不中断）`) ?? null;
+      if (note === null) return;
+      await api('POST', `/api/challenges/${c.id}/stop`, { note }); await fetchState(true);
     });
     card.querySelector('.dispatchrow').append(b);
   }
   return b;
 }
 function updateSolveTimer(c, card) {
-  const total = Math.floor(((Number(c.solveMs) || 0) + (c.solveStartedAt ? Math.max(0, Date.now() - c.solveStartedAt) : 0)) / 1000);
-  const hours = Math.floor(total / 3600), minutes = Math.floor(total / 60) % 60, seconds = total % 60;
-  const value = (hours ? hours + ':' : '') + String(minutes).padStart(2, '0') + ':' + String(seconds).padStart(2, '0');
-  card.querySelector('.solve-timer').textContent = value;
+  const node = card.querySelector('.solve-timer');
+  // solved 后显示派发→确认 flag 的总墙钟耗时(flaggedAt):solveMs 只累计回合运行时间,
+  // 多回合+续喂等待的题会明显偏小(2026-11 实战:秘密图书馆 solveMs 2.4 分钟,实际 10.4 分钟)
+  if (c.status === 'solved' && c.flaggedAt && c.dispatchedAt) {
+    const total = Math.max(0, Math.floor((c.flaggedAt - c.dispatchedAt) / 1000));
+    node.textContent = fmtTimer(total);
+    node.title = '派发 → 确认 flag 总耗时';
+    return;
+  }
+  node.title = '累计解题时间';
+  node.textContent = fmtTimer(Math.floor(((Number(c.solveMs) || 0) + (c.solveStartedAt ? Math.max(0, Date.now() - c.solveStartedAt) : 0)) / 1000));
+}
+function fmtTimer(totalSeconds) {
+  const hours = Math.floor(totalSeconds / 3600), minutes = Math.floor(totalSeconds / 60) % 60, seconds = totalSeconds % 60;
+  return (hours ? hours + ':' : '') + String(minutes).padStart(2, '0') + ':' + String(seconds).padStart(2, '0');
 }
 setInterval(() => {
   if (document.hidden) return;

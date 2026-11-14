@@ -42,7 +42,7 @@ const idleStatus = c => c.flag ? 'solved' : c.candidates?.some(x => x.sessionId 
 
 function resetWorkflow(c) {
   pauseSolve(c);
-  c.flag = null; c.wpFed = false; c.pendingAction = null;
+  c.flag = null; c.wpFed = false; c.pendingAction = null; c.flaggedAt = null;
   c.verdictRevision = (c.verdictRevision || 0) + 1;
   c.solveMs = 0;
 }
@@ -90,6 +90,8 @@ function applyVerdict(c, body) {
   if (body.correct) {
     for (const other of c.candidates) if (other !== candidate && other.verdict === 'correct') other.verdict = 'pending';
     c.flag = candidate.value;
+    // 派发→确认 flag 的墙钟耗时:复盘口径(solveMs 只累计回合运行时间,续喂等待会失真)
+    c.flaggedAt = timelineStamp();
   } else if (c.flag === candidate.value) c.flag = null;
   // Rejecting another candidate while a flag stands changes nothing about that flag: its writeup follow-up stays
   // (same object, so a send in flight keeps tracking it) and only moves to the new revision.
@@ -154,18 +156,27 @@ function autoWriteup(c) {
   const current = () => challengeById(c.id) === c && c.sessionId === action.sessionId
     && c.pendingAction === action && c.verdictRevision === action.revision;
   const remote = executorIdOf(c) !== 'local';
+  // 远程会话的 cwd 在远端,本地题目录对 agent 不可见;收尾必须明确给远端本题目录,
+  // 并要求回贴 writeup 全文,否则文件落在远端、本地核验永远失败(2026-11 实战:Pm-android/转轮机 收尾 sent 但本地无 writeup.md)
+  let remoteDirText = '';
+  if (remote) {
+    try { remoteDirText = remoteExecutors.get(executorIdOf(c))?.remoteDir(c) || challengeDir(c); }
+    catch { remoteDirText = challengeDir(c); }
+  }
   const prompt = action.kind === 'correction'
     ? `操作员判定候选值 ${action.value} 不正确。保留已拒绝记录，不再重复提交此值；在本会话中依据现有证据继续解题，给出新的候选及置信度。不要写 writeup。`
     : remote
     ? `控制台收尾指令：Verified flag 已记录，解题回合已结束。只整理现有证据，不重新扫描或验证。
-1. 在本题目录(当前工作目录)写 writeup.md，引用原始证据路径、关键命令和最终验证；无法复现的部分明确标注。
-2. 新增 exp/payload/解题脚本仅放 artifacts/，不要搬动、删除或覆盖原始附件与已有工件；关键结论同步写 artifacts/notes.md。
-3. 不再输出 FLAG: 协议行；最后返回 writeup 路径和一句技术总结。`
+1. 在本题目录写 writeup.md（本题目录绝对路径：${remoteDirText}），引用原始证据路径、关键命令和最终验证；无法复现的部分明确标注。
+2. 新增 exp/payload/解题脚本仅放本题 artifacts/，不要搬动、删除或覆盖原始附件与已有工件；关键结论同步写 artifacts/notes.md。
+3. 不再输出 FLAG: 协议行，不派生子 Agent。
+4. writeup.md 写完后，把它的完整内容原样放进 \`\`\`writeup 围栏代码块输出在回复末尾（控制台据此核验落盘）；最后给一句技术总结。`
     : `控制台收尾指令：Verified flag 已记录，解题回合已结束。只整理现有证据，不重新扫描或验证。
 本题实际目录：${challengeDir(c)}
 1. 按 brain/prompt-modules/root/05-memory-writeup-env.md，在本题目录写 writeup.md，引用原始证据路径、关键命令和最终验证；无法复现的部分明确标注。
 2. 新增 exp/payload/解题脚本仅放本题 artifacts/，不要搬动、删除或覆盖原始附件与已有工件。
-3. 不再输出 FLAG: 协议行，不派生子 Agent；最后返回 writeup 路径和一句技术总结。`;
+3. 不再输出 FLAG: 协议行，不派生子 Agent。
+4. writeup.md 写完后，把它的完整内容原样放进 \`\`\`writeup 围栏代码块输出在回复末尾（控制台据此核验落盘）；最后给一句技术总结。`;
   action.inputId ||= 'ctf-ops-' + rid(24);
   action.prompt = prompt + `\n<!-- ctf-ops-action:${action.inputId} -->`;
   action.status = 'sending'; action.attemptedAt = now(); delete action.completedAt;
@@ -187,6 +198,34 @@ function autoWriteup(c) {
       if (action.kind === 'writeup') c.wpFed = action.status !== 'failed';
       store._save('challenges.json', store.challenges); sseSend({ type: 'refresh' });
     });
+}
+
+// 收尾回合结束后的落盘核验(2026-11 实战教训:remote 会话把 writeup 写到远端,sent 但本地永远没有文件):
+// 本地 writeup.md 已存在则通过;不存在时从回复尾部的 ```writeup 围栏兜底落盘;两者皆无则把收尾指令
+// 标记为 failed,操作员用已有的「重试发送」闭环,而不是等导出 WP 时才发现缺文件
+function extractWriteupBlock(text) {
+  const matches = [...String(text || '').matchAll(/```[ \t]*writeup[ \t]*\r?\n([\s\S]*?)```/g)];
+  const last = matches.at(-1);
+  return last ? last[1].replace(/\r\n/g, '\n').trim() + '\n' : '';
+}
+function verifyWriteupArtifact(c, s) {
+  const action = c.pendingAction;
+  if (!action || action.kind !== 'writeup') return;
+  try {
+    const file = checkedTaskWrite(c, 'writeup.md');
+    if (fs.existsSync(file)) return;
+    const text = extractWriteupBlock(s.rb.tail(Math.min(s.rb.cap, 200000)));
+    if (!text) {
+      action.status = 'failed'; action.error = 'writeup.md 未落盘，回复中也没有 ```writeup 代码块；可点「重试发送」重新收尾，或人工保存';
+      delete action.completedAt;
+      addTimeline(c, 'writeup-missing', 'writeup.md 未落盘且回复无 writeup 围栏');
+      saveChallenges(); sseSend({ type: 'refresh' });
+      return;
+    }
+    fs.writeFileSync(file, text);
+    addTimeline(c, 'writeup-saved', 'writeup.md 已从回复围栏兜底落盘');
+    saveChallenges(); sseSend({ type: 'refresh' });
+  } catch (e) { console.error('[writeup] 落盘核验失败:', e.message); }
 }
 
 async function reconcileActionDelivery(c) {
@@ -406,7 +445,10 @@ function turnCompleted(c, payload) {
   const line = `\n— 回合结束${dur} —\n`;
   pushLine(c, line);
   flushLogBuf(c); // 回合边界立即落盘:崩溃恢复时日志完整到回合末尾
-  if (s.turnPurpose === 'writeup' && c.pendingAction?.kind === 'writeup') c.pendingAction.completedAt = now();
+  if (s.turnPurpose === 'writeup' && c.pendingAction?.kind === 'writeup') {
+    c.pendingAction.completedAt = now();
+    verifyWriteupArtifact(c, s);
+  }
   s.turnPurpose = null;
   if (['running', 'solved', 'review'].includes(c.status)) setStatus(c, idleStatus(c), 'turn-completed');
   if (c.remoteSession?.native) pullRemoteArtifacts(c, remoteExecutors.get(executorIdOf(c)));
@@ -431,6 +473,22 @@ function setStall(c, s, kind) {
   sseSend({ type: 'stall', challengeId: c.id, data: s.stall });
 }
 
+// 派发后 90 秒无任何输出 → startup stall:比 5 分钟 silent 扫描更早介入,
+// 给操作员卡片上的「重派」入口(2026-11 实战:决赛-ColdChain 派发后 16 分钟零事件,
+// 期间没有任何告警,操作员只能肉眼发现后手动停止再重建卡片)
+const STARTUP_WATCH_MS = 90000;
+function armStartupWatch(c, delayMs = STARTUP_WATCH_MS) {
+  const sid = c.sessionId;
+  setTimeout(() => {
+    const s = sessions.get(sid);
+    if (!s || !s.turnOpen || s.eventCount || challengeById(c.id) !== c || c.sessionId !== sid
+      || c.status !== 'running' || starting.has(c.id) || stopping.has(c.id)) return;
+    setStall(c, s, 'startup');
+    addTimeline(c, 'dispatch-stalled', `派发后 ${Math.round(STARTUP_WATCH_MS / 1000)} 秒无任何输出，疑似未启动`);
+    saveChallenges();
+  }, delayMs);
+}
+
 function turnFailed(c, payload) {
   const s = sessions.get(c.sessionId);
   if (!s?.turnOpen) return;
@@ -448,6 +506,7 @@ function turnFailed(c, payload) {
 zc.notifyHandler = j => {
   const p = j.params || {};
   if (typeof p !== 'object' || Array.isArray(p)) return;
+  if (j.method === 'session/event' && quizSessionEvent(p)) return; // 理论题经桌面作答的会话(server/quiz.js),不属于任何题目
   const s = sessions.get(p.sessionId);
   const ending = (j.method === 'session/event' && p.type === 'turn.completed')
     || (j.method === 'state.updated' && p.reason === 'prompt_completed')
@@ -465,7 +524,8 @@ zc.notifyHandler = j => {
     if (!publicAgent(p.agent)) touchSession(p.sessionId);
     if (p.type === 'model.streaming') {
       const pl = p.payload || {};
-      if (pl.kind === 'text_delta' && typeof pl.delta === 'string') appendDelta(c, pl.delta, pl.partId, p.agent);
+      // Current runtimes identify each speech segment by assistantMessageId (not partId); either key must start a new section.
+      if (pl.kind === 'text_delta' && typeof pl.delta === 'string') appendDelta(c, pl.delta, pl.assistantMessageId ?? pl.partId, p.agent);
       else if (typeof pl.delta === 'string') { const s = sessions.get(c.sessionId); if (s) delete s.awaitingTurnStart; }
     } else if (p.type === 'agent.status' && publicAgent(p.agent)) {
       const status = { started: '开始执行', completed: '本轮完成', failed: '本轮失败', unavailable: '实时订阅不可用，可在结束后查看历史摘要' }[p.payload?.status];

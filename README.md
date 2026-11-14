@@ -46,7 +46,8 @@ powershell -NoProfile -File start-console.ps1  # 或双击「启动控制台.cmd
 - **靶机受限工作流**：「仅本地分析」变体先离线解题，靶机上线后续喂地址，同会话接着打。
 - **查找与整理**：`Ctrl+K` 全字段搜索 + 状态/比赛筛选；题目可设置所属比赛，支持单题或整场比赛归档、恢复；归档从首页隐藏并保留现场和会话。题目转移板块保留目录/附件/会话/字段；改名、删除（默认保留解题现场目录）。
 - **同名题与导出 WP**：不同比赛可以有同名题，题目录撞名自动加 `(2)`；同一场比赛里重名则题名也加 `(2)`。顶栏「导出 WP」把当前比赛里已确认 flag 的题目的 writeup 汇总到 `exports/<比赛名>-wp/`，可整场、按方向或逐题勾选分批导出。
-- **比赛入口与 MCP**：打开页面先选择或新建比赛，之后建题默认归入；`mcp-server.cjs` 的 35 个工具与页面功能对齐——看比赛与题目全貌、推题改题（改完可顺手续喂）、随时换模型与思考强度、派发（可批量）、打断/续喂/一键续跑、读取运行状态和解题输出、预览派发提示词、判定 flag、归档删除、附件、板块/提示词/配置；上层编排 Agent 可用 `import_challenges` 把比赛平台的题目幂等同步进来（`platformId` 对账、附件可直接给下载链接），用 `wait_for_events` 等新动态。「设置 → 接入」可一键导入 Claude Code、Codex 和 cc-switch，见操作手册第 9 节。
+- **比赛入口与 MCP**：打开页面先选择或新建比赛，之后建题默认归入；`mcp-server.cjs` 的 37 个工具与页面功能对齐——看比赛与题目全貌、推题改题（改完可顺手续喂）、随时换模型与思考强度、派发（可批量）、打断/续喂/一键续跑、读取运行状态和解题输出、预览派发提示词、判定 flag、归档删除、附件、板块/提示词/配置；上层编排 Agent 可用 `import_challenges` 把比赛平台的题目幂等同步进来（`platformId` 对账、附件可直接给下载链接），用 `wait_for_events` 等新动态。「设置 → 接入」可一键导入 Claude Code、Codex 和 cc-switch，见操作手册第 9 节。
+- **理论题模式**：顶栏「CTF | 理论题」切换，两边数据互不相干。理论题不进题目列表、不占解题并发：`Ctrl+V` 粘贴题目文字或截图、可继续编辑，`Enter` 直接发给模型接口，答案回显在输入框下方；单选、多选、判断、填空、简答的题型从模型回复自动识别，不用选。按比赛分组（与 CTF 比赛各管各的）。带 API Key 的渠道直连模型接口，Start Plan 等账号渠道经已连接的 zcode 桌面作答；每个模型可选的思考档位读 zcode 的配置，默认取中档。见操作手册第 10 节。
 - **恢复**：桌面连接断开后自动重连，重新订阅并核对原会话；暂停断线期间计时，明确失效才标 interrupted，连接恢复后队列续派。
 - **zcode 远程项目**：附件自动推送、产物回收至 `artifacts/remote-<执行器>/`，通过 `session/resume` 延续远端原生会话。独立并发池与探活只服务启用的 zcode 项目。见 **[远程项目与保留的旧实现](docs/remote-executors.md)**。
 - **Agent 大脑**：先初探，再说明搜索价值；有价值时派最多一个子 Agent 用 Exa 等已配置 MCP 搜索，主 Agent 立即继续解题。默认与自定义模板均携带该派发契约，见 `docs/agent-brain.md`。
@@ -92,9 +93,10 @@ probe/            已验证探针（事件捕获/SQLite 写库/API 冒烟/E2E/�
 | `server/routes-challenges.js` | 页面、状态快照、题目增删改、比赛、归档、输出、导出 WP |
 | `server/routes-uploads.js` | 附件上传、派发 / 停止 / 续喂路由 |
 | `server/routes-settings.js` | 提示词、板块、配置、MCP 导入、模型清单 |
+| `server/quiz.js` | 理论题模式：读 zcode 渠道与模型规则、直连模型接口、题型识别、路由 |
 | `server/boot.js` | HTTP 服务、监听、退出与崩溃落盘 |
 
-前端脚本同理，按 `console.html` 里 `<script src>` 的顺序：`base`（基础）、`dropdown`（统一下拉）、`auth-sse`（令牌与事件流）、`state`（状态拉取、筛选、分组）、`composer`（录入台）、`contest`（当前比赛、导出 WP）、`cards`（卡片）、`terminal`（输出终端）、`theme-sound`、`settings`（设置抽屉）、`main`。
+前端脚本同理，按 `console.html` 里 `<script src>` 的顺序：`base`（基础）、`dropdown`（统一下拉）、`auth-sse`（令牌与事件流）、`state`（状态拉取、筛选、分组）、`composer`（录入台）、`contest`（当前比赛、导出 WP）、`cards`（卡片）、`terminal`（输出终端）、`theme-sound`、`settings`（设置抽屉）、`quiz`（理论题模式）、`main`。
 
 ## 文档索引
 

@@ -74,7 +74,7 @@ function connectSSE() {
   if (sse) sse.close();
   streamConnected = false; streamFailed = false; updateHealth();
   sse = new EventSource('/api/stream?token=' + linkAuth());
-  sse.onopen = () => { streamConnected = true; streamFailed = false; updateHealth(); fetchStateSoon(); };
+  sse.onopen = () => { streamConnected = true; streamFailed = false; updateHealth(); fetchStateSoon(); if (quizMode()) loadQuiz(); };
   sse.onerror = () => { streamConnected = false; streamFailed = true; updateHealth(); $('#connection-label').textContent = '连接已断开，自动重连'; fetchStateSoon(); };
   sse.onmessage = ev => {
     let m; try { m = JSON.parse(ev.data); } catch { return; }
@@ -87,6 +87,7 @@ function refreshStatusSummary() {
   if (!statusFilterFrame) statusFilterFrame = requestAnimationFrame(() => { statusFilterFrame = 0; applyTaskFilters(); });
 }
 function handleSSE(m) {
+  if (m.type === 'quiz') { quizEvent(m); return; }
   const c = challengesById.get(m.challengeId);
   if (c && (m.type === 'status' || m.type === 'flag' || m.type === 'stall' || m.type === 'upload')) {
     liveRevisions.set(c.id, ++liveRevision);

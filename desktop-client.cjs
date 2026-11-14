@@ -293,7 +293,7 @@ async function installDesktopBridge(binding) {
                 if (message.type !== 'session.event') return;
                 const event = message.event, part = event.payload;
                 if (event.type === 'model.streaming' && part?.kind === 'text_delta')
-                  forward('model.streaming', { kind: 'text_delta', delta: part.delta, partId: part.partId }, child);
+                  forward('model.streaming', { kind: 'text_delta', delta: part.delta, partId: part.partId, assistantMessageId: part.assistantMessageId }, child);
                 else if (['turn.started', 'turn.completed', 'turn.failed'].includes(event.type))
                   forward('agent.status', { status: event.type.slice(5) }, child);
               });
@@ -321,7 +321,8 @@ async function installDesktopBridge(binding) {
             }
             // Forward only fields the console reads; envelope metadata would be serialized for every text delta.
             const payload = event.type === 'model.streaming'
-              ? { kind: 'text_delta', delta: event.payload.delta, partId: event.payload.partId } : event.payload;
+              // assistantMessageId starts a fresh console section per speech segment; older runtimes only send partId.
+              ? { kind: 'text_delta', delta: event.payload.delta, partId: event.payload.partId, assistantMessageId: event.payload.assistantMessageId } : event.payload;
             globalThis[binding](JSON.stringify({ method: 'session/event', params: { type: event.type, payload, sessionId: args.sessionId } }));
           });
           subscriptions.set(args.sessionId, { agent, listener: { dispose() {

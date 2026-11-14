@@ -4,7 +4,7 @@
 // 顶层代码只能调用前面分片里的声明;函数体内部的引用不受顺序限制。
 const fs = require('fs');
 const path = require('path');
-const PARTS = ['core.js', 'paths.js', 'zcclient.js', 'remote-executor.js', 'indexer.js', 'flags.js', 'sessions.js', 'queue.js', 'dispatch.js', 'reconcile.js', 'http.js', 'routes-challenges.js', 'routes-uploads.js', 'routes-settings.js', 'boot.js'];
+const PARTS = ['core.js', 'paths.js', 'zcclient.js', 'remote-executor.js', 'indexer.js', 'flags.js', 'sessions.js', 'queue.js', 'dispatch.js', 'reconcile.js', 'http.js', 'routes-challenges.js', 'routes-uploads.js', 'routes-settings.js', 'quiz.js', 'boot.js'];
 const partFile = (root, name) => path.join(root, 'server', name);
 // 整份源码拼成一个字符串:只给按旧单文件方式取源码的性能探针用
 const source = root => PARTS.map(name => fs.readFileSync(partFile(root, name), 'utf8')).join('\n');

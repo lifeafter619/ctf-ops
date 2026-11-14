@@ -73,8 +73,8 @@ async function readJsonBody(req) {
 let tokenHash = null, linkTokenValue = null; // 常驻缓存:token 仅在启动/reset-token 时变,免每请求重复计算
 const invalidateTokenHash = () => { tokenHash = null; linkTokenValue = null; };
 // 浏览器无法带请求头的链接(EventSource、日志/附件下载)只携带派生的只读令牌:它只能打开这些 GET 路由,
-// 下载记录或文件来源信息泄露后不能写入、派发或读取配置;主令牌只走 Authorization 头
-const LINK_ROUTES = /^\/api\/(stream|challenges\/c_[0-9a-f]+\/(log|attachments\/\d+))$/;
+// 理论题截图同理;下载记录或文件来源信息泄露后不能写入、派发或读取配置;主令牌只走 Authorization 头
+const LINK_ROUTES = /^\/api\/(stream|challenges\/c_[0-9a-f]+\/(log|attachments\/\d+)|quiz\/q_[0-9a-f]+\/images\/\d+)$/;
 const linkToken = () => linkTokenValue ||= crypto.createHmac('sha256', store.config.token).update('ctf-ops-link').digest('base64url');
 // 双方先哈希成定长再 timingSafeEqual:常数时间比较,防逐字节定时推测 token
 const sha256 = value => crypto.createHash('sha256').update(value, 'utf8').digest();

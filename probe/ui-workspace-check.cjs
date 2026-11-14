@@ -251,6 +251,8 @@ module.exports = async page => {
     await clearToasts(); precheckFail = true;
     await current.evaluate(() => { window.__confirms = 0; window.confirm = () => { window.__confirms++; return true; }; });
     await composer.locator('[name=title]').fill('precheck-bg');
+    // fill desc so the empty-briefing dispatch confirm does not fire; this section tests the precheck force prompt only
+    await composer.locator('[name=desc]').fill('fixture briefing');
     await composer.locator('[name=title]').press('Enter');
     await current.waitForFunction(() => document.querySelector('#toasts').textContent.includes('fixture precheck failed'));
     const precheck = state.challenges.find(c => c.title === 'precheck-bg');

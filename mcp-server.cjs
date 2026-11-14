@@ -167,6 +167,10 @@ const uploadFiles = async (id, files, headers) => {
   }
 };
 
+const quizBrief = item => ({ id: item.id, contest: item.contest || '', status: item.status, question: item.text.slice(0, 2000), images: item.images.length,
+  answers: (item.answers || []).map(found => ({ ...(found.no ? { no: found.no } : {}), kind: found.kind, value: found.value })),
+  ...(item.status === 'failed' ? { error: item.error } : { reply: item.reply }), model: item.model?.modelId, seconds: Math.round((item.ms || 0) / 100) / 10 });
+
 const ID = { id: { type: 'string', description: '题目 id，取自 list_challenges 或 push_challenge 的返回' } };
 const MODEL_PROPS = {
   providerId: { type: 'string', description: '模型渠道 id，取自 list_models；与 modelId 成对使用' },
@@ -595,6 +599,31 @@ const TOOLS = [
       const { ok } = await api('POST', '/api/diagnostics', {}), { st } = await state();
       return { ok, executors: st.executors.map(e => ({ id: e.id, name: e.name, ready: e.ok, restartRequired: e.restartRequired || undefined,
         detail: e.readiness?.msg || undefined, error: e.error || undefined })) };
+    } },
+  { name: 'ask_quiz', description: '理论题模式：把一道理论题（文字和/或截图）发给模型并等待答案，不建 CTF 题目、不经解题 Agent（Start Plan 等账号渠道经已连接的 zcode 桌面作答）。单选、多选、判断、填空、简答都可以，题型由回答自动识别。返回 answers（每题的题型 kind 与答案 value）和模型回复全文 reply。用页面「理论题」里选定的模型与思考档位（档位取自 zcode 对该模型的定义）。',
+    inputSchema: { type: 'object', properties: {
+      text: { type: 'string', description: '题目文字；与 images 至少给一个' },
+      images: { type: 'array', items: { type: 'string' }, description: '题目截图的本机绝对路径（PNG / JPEG / WebP / GIF，最多 8 张，单张不超过 5 MB）' },
+      contest: { type: 'string', description: '理论题的比赛分组名，与 CTF 比赛互不相干；不填为未分组' } } },
+    async run(a) {
+      const images = a.images === undefined ? [] : a.images;
+      if (!Array.isArray(images) || images.some(file => typeof file !== 'string' || !path.isAbsolute(file))) throw new Error('images 需为本机绝对路径的数组');
+      const types = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif' };
+      const body = { text: text(a.text, 'text', false), contest: text(a.contest, 'contest', false), wait: true, images: images.map(file => {
+        const type = types[path.extname(file).toLowerCase()];
+        if (!type) throw new Error('截图需为 PNG / JPEG / WebP / GIF：' + file);
+        return `data:${type};base64,` + fs.readFileSync(file).toString('base64');
+      }) };
+      // 作为原始请求体发送:等整段答案可能超过普通请求的 60 秒时限
+      const { item } = await api('POST', '/api/quiz', undefined, JSON.stringify(body));
+      if (item.status !== 'done') throw new Error('作答失败：' + (item.error || item.status));
+      return quizBrief(item);
+    } },
+  { name: 'list_quiz', description: '列出理论题模式里已问过的题及答案。contest 只看某一场（空字符串为未分组），不填返回全部。',
+    inputSchema: { type: 'object', properties: { contest: { type: 'string', description: '理论题的比赛分组名' } } },
+    async run(a) {
+      const contest = text(a.contest, 'contest', false), { items } = await api('GET', '/api/quiz');
+      return items.filter(item => contest === undefined || (item.contest || '') === contest.trim()).map(quizBrief);
     } },
 ];
 // 客户端据此决定哪些调用可以免确认:只读的放行,删除类的提示

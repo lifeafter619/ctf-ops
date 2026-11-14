@@ -53,7 +53,7 @@ function harness(t, options = {}) {
   const boundary = source.lastIndexOf('\nstore.load();');
   assert.ok(boundary > 0);
   const context = vm.createContext({
-    __dirname: root, Buffer, URL,
+    __dirname: root, Buffer, URL, fetch, AbortSignal,
     console: { log: (...args) => output.push(['log', ...args]), error: (...args) => output.push(['error', ...args]) },
     process: proc,
     require: name => name.startsWith('./') ? require(path.join(__dirname, '..', name)) : name === 'os' ? { ...os, homedir: () => root }
@@ -65,7 +65,7 @@ function harness(t, options = {}) {
     clearTimeout, setInterval: (fn, ms) => { intervals.set(ms, fn); return 0; }, clearInterval,
   });
   // Baseline comparisons (performance-check, load-check) evaluate older sources that predate some of these names.
-  const exported = 'store zc ZcClient RingBuf sessions queue pump indexer server INDEX_REQUIRED_COLS T_GLOBAL SEARCH_POLICY DEFAULT_TEMPLATES renderPrompt precheckModel makeFlagWindow newChallenge mirrorMeta dispatchChallenge stopChallenge feedChallenge turnStarted turnCompleted appendDelta flushAllLogs setStatus reconcile correctStaleRunning sseClients sseSend autoWriteup nativeWorkspace pauseNativeSessions killOrphanAppServer sidIndex challengeBySession RemoteCliExecutor remoteExecutors executorIdOf startupRemoteExecutors cleanupCancelledUploads'.split(' ');
+  const exported = 'store zc ZcClient RingBuf sessions queue pump indexer server INDEX_REQUIRED_COLS T_GLOBAL SEARCH_POLICY DEFAULT_TEMPLATES renderPrompt precheckModel makeFlagWindow newChallenge mirrorMeta dispatchChallenge stopChallenge feedChallenge turnStarted turnCompleted appendDelta flushAllLogs setStatus reconcile correctStaleRunning sseClients sseSend autoWriteup nativeWorkspace pauseNativeSessions killOrphanAppServer sidIndex challengeBySession RemoteCliExecutor remoteExecutors executorIdOf startupRemoteExecutors cleanupCancelledUploads parseQuizAnswers quizChannels quizLevelParams armStartupWatch verifyWriteupArtifact extractWriteupBlock sanitizeTitle remoteSafeNameOk'.split(' ');
   if (!monolith) for (const name of PARTS.slice(0, -1)) vm.runInContext(readPart(name), context, { filename: partFile(repo, name) });
   const app = vm.runInContext(source.slice(0, boundary)
     + `\n({${exported.map(name => `${name}: typeof ${name} === 'undefined' ? undefined : ${name}`).join(', ')}})`, context);
@@ -2602,6 +2602,31 @@ test('public text parts keep message boundaries for explicit flags and snapshot 
   assert.equal(state.logMessages.filter(m => m.kind === 'assistant').length, 2);
   app.turnCompleted(c);
   assert.equal(c.status, 'review'); assert.equal(c.alert, null);
+});
+
+test('streaming without partId splits sections per assistantMessageId, including subagent turns', async t => {
+  const app = harness(t), c = app.add('speech-boundary');
+  await app.dispatchChallenge(c, true);
+  const events = [];
+  app.sseClients.add({ write(data) { events.push(JSON.parse(data.slice(6))); } });
+  // Current runtime shape (2026-11 capture): text_delta carries assistantMessageId and no partId.
+  const emit = (assistantMessageId, delta, agent) => app.zc.notifyHandler({ method: 'session/event', params: {
+    sessionId: c.sessionId, type: 'model.streaming', payload: { kind: 'text_delta', assistantMessageId, delta }, ...(agent ? { agent } : {}) } });
+  emit('msg_1', 'First speech.');
+  emit('msg_2', 'Second speech, same agent.');
+  emit('msg_3', 'child research', { id: 'search-1', name: 'search', sessionId: 'sess_child' });
+  emit('msg_4', 'Third speech back on the main agent.');
+  const speech = text => events.find(e => e.type === 'delta' && e.data.startsWith(text));
+  const ids = ['First', 'Second', 'child', 'Third'].map(text => speech(text)?.message?.id);
+  assert.ok(ids.every(id => id != null), 'every speech segment must stream with a message identity');
+  assert.equal(new Set(ids).size, 4, 'each speech segment must start its own message section');
+  assert.equal(speech('child').message.agent?.name, 'search', 'subagent speech must carry the child agent identity');
+  assert.equal(speech('Third').message.agent, undefined, 'returning to the main agent must drop the child identity');
+  const messages = app.sessions.get(c.sessionId).outputMessages.filter(m => m.kind === 'assistant');
+  // The harness serves state through a vm realm, so spread cross-realm arrays before deepEqual.
+  const owners = messages.map(m => m.agent?.sessionId ?? null);
+  assert.deepEqual([...owners], [null, null, 'sess_child', null], 'each speech must belong to the right agent session');
+  app.turnCompleted(c);
 });
 
 test('a late continuation echo does not reset a partially streamed flag', async t => {
@@ -6500,3 +6525,294 @@ test('output without an offset reads the tail, and a refused dispatch does not s
   assert.deepEqual([c.sessionId, c.executor], [sid, 'local'], 'the session survives a dispatch that was never going to run');
 });
 
+
+test('theory questions go straight to the model API and the reply decides the question type', async t => {
+  const app = harness(t), seen = [];
+  const parse = text => JSON.parse(JSON.stringify(app.parseQuizAnswers(text))); // plain arrays: the server runs in its own realm
+  assert.deepEqual(parse('答案：B\n依据…').map(a => [a.kind, a.value]), [['单选', 'B']]);
+  assert.deepEqual(parse('**答案：** A、C，D').map(a => [a.kind, a.value]), [['多选', 'ACD']]);
+  assert.deepEqual(parse('第1题 答案：错误。\n2. 答案：√\n第3题 答案：CBC\n- 答案: B. TCP').map(a => [a.no, a.kind, a.value]),
+    [['1', '判断', '错误'], ['2', '判断', '正确'], ['3', '填空', 'CBC'], ['', '单选', 'B']]);
+  assert.deepEqual(parse('答案：对称加密使用同一密钥'.padEnd(60, '。')).map(a => a.kind), ['简答']);
+  assert.deepEqual(parse('没有按格式作答'), []);
+  // Level maps come from a config file: anything beyond literals, comparisons and ternaries is never evaluated.
+  const params = (map, level) => JSON.parse(JSON.stringify(app.quizLevelParams(map, level)));
+  assert.deepEqual(params('{"reasoning_effort": reasoningLevel == "enabled" ? "high" : reasoningLevel}', 'enabled'), { reasoning_effort: 'high' });
+  for (const unsafe of ['reasoningLevel["constructor"]["constructor"]("return process")()', '{"a": process.exit()}', '{"a": reasoningLevel.length}', '(() => ({a: 1}))()', '{"a": `x`}'])
+    assert.deepEqual(params(unsafe, 'high'), {}, unsafe);
+
+  // A provider that rejects thinking parameters on the first try, for both supported protocols.
+  const provider = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', d => chunks.push(d)).on('end', () => {
+      const body = JSON.parse(Buffer.concat(chunks)), anthropic = req.url === '/anthropic/v1/messages';
+      seen.push({ url: req.url, key: req.headers['x-api-key'] || req.headers.authorization, body });
+      if (body.thinking || body.reasoning_effort || body.output_config) { res.writeHead(400, { 'Content-Type': 'application/json' }); return res.end('{"error":{"message":"unknown parameter"}}'); }
+      if (body.model === 'broken') { res.writeHead(500); return res.end('upstream down'); }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(anthropic ? { content: [{ type: 'thinking', thinking: 'x' }, { type: 'text', text: '答案：ACD\n因为……' }], stop_reason: 'end_turn' }
+        : { choices: [{ message: { content: '答案：正确' } }] }));
+    });
+  });
+  await new Promise(resolve => provider.listen(0, '127.0.0.1', resolve));
+  t.after(() => provider.close());
+  const base = 'http://127.0.0.1:' + provider.address().port;
+  // zcode's own files are the only source of channels, thinking levels per model, and how a level maps onto the request.
+  app.store.config.zcodeCli = path.join(app.root, 'zcode', 'glm', 'zcode.cjs');
+  const level = (values, map) => ({ optionSpecs: { reasoningLevel: { ...(values ? { values } : {}), ...(map ? { map } : {}) } } });
+  fs.mkdirSync(path.join(app.root, 'zcode', 'config', 'provider'), { recursive: true });
+  fs.writeFileSync(path.join(app.root, 'zcode', 'config', 'provider', 'zcode-builtin.json'), JSON.stringify({ config: {
+    providerConfigRules: { templateRules: [{ templateId: 'tpl', templateNameMap: { 'zh-CN': '模板渠道' },
+      config: { api: { type: 'anthropic-messages', baseUrl: base + '/anthropic' }, builtinModelIds: ['tm'] } }], providerRules: [] },
+    modelConfigRules: {
+      modelRules: [{ modelMatch: '.*', config: { ...level(['disabled', 'enabled'], '{}'), properties: { inputFormat: { supportsImage: false } } } },
+        { modelMatch: 'M1', config: { ...level(['low', 'high', 'max']), properties: { inputFormat: { supportsImage: true } } } }],
+      modelApiRules: [
+        { modelMatch: '.*', apiTypeMatch: 'anthropic-messages', config: level(null, 'reasoningLevel == "disabled"\n ? {"thinking": {"type": "disabled"}}\n : {"thinking": {"type": "adaptive"}, "output_config": {"effort": reasoningLevel == "enabled" ? "high" : reasoningLevel}}') },
+        { modelMatch: '.*', apiTypeMatch: 'openai-chat-completions', config: level(null, "{'reasoning_effort': reasoningLevel == \"enabled\" ? \"high\" : reasoningLevel}") }],
+      providerSiteRules: [{ modelMatch: 'm2', apiTypeMatch: 'openai-chat-completions', baseUrlMatch: base.replace(/\./g, '\\.') + '/v1/?', config: level(['none', 'low', 'medium', 'high']) },
+        { modelMatch: 'm2', baseUrlMatch: 'https://elsewhere\\.example/v1', config: level(['max']) }],
+      templateModelRules: [{ templateId: 'tpl', modelId: 'tm', config: level(['enabled']) }, { templateId: 'other', modelId: 'm1', config: level(['max']) }],
+      builtinProviderModelRules: [],
+    } } }));
+  fs.mkdirSync(path.join(app.root, '.zcode', 'v2'), { recursive: true });
+  fs.writeFileSync(path.join(app.root, '.zcode', 'v2', 'provider_config.json'), JSON.stringify({ config: { providerConfigRules: { providerRules: [
+    { providerId: 'p-anthropic', providerName: 'A', config: { access: { type: 'api-key', apiKey: 'sk-secret-a' }, api: { type: 'anthropic-messages', baseUrl: base + '/anthropic' }, personalModelIds: ['m1', 'broken'] } },
+    { providerId: 'p-openai', config: { access: { type: 'api-key', apiKey: 'sk-secret-o' }, api: { type: 'openai-chat-completions', baseUrl: base + '/v1/' }, personalModelIds: ['m2'] } },
+    { providerId: 'p-tpl', templateId: 'tpl', config: { access: { type: 'api-key', apiKey: 'sk-secret-t' } } },
+    { providerId: 'p-nokey', config: { access: { type: 'account' }, api: { type: 'anthropic-messages', baseUrl: base }, personalModelIds: ['m3'] } },
+  ] }, modelConfigRules: { providerModelRules: [{ providerId: 'p-anthropic', modelId: 'broken', config: level(['disabled', 'enabled', 'max']) }], manualProviderModelRules: [] } } }));
+
+  const listed = await api(app, 'GET', '/api/quiz');
+  assert.deepEqual(listed.body.channels, [
+    { providerId: 'p-anthropic', providerName: 'A', models: [{ id: 'm1', levels: ['low', 'high', 'max'], image: true }, { id: 'broken', levels: ['disabled', 'enabled', 'max'], image: false }] },
+    { providerId: 'p-openai', providerName: 'p-openai', models: [{ id: 'm2', levels: ['none', 'low', 'medium', 'high'], image: false }] },
+    { providerId: 'p-tpl', providerName: '模板渠道', models: [{ id: 'tm', levels: ['enabled'], image: false }] },
+  ], 'only channels with an API key and a supported protocol; levels and image support resolved per model the way zcode layers its rules');
+  assert.deepEqual(listed.body.model, { providerId: 'p-anthropic', modelId: 'm1', reasoningLevel: 'high' }, 'no medium on this model: the middle of its levels is the default');
+  assert.ok(!JSON.stringify(listed.body).includes('sk-secret'), 'API keys never leave the server');
+
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=', 'base64');
+  const asked = await api(app, 'POST', '/api/quiz', { contest: '理论赛', text: '以下哪些是对称算法？', images: ['data:image/png;base64,' + png.toString('base64')], wait: true });
+  assert.equal(asked.status, 200);
+  const item = asked.body.item;
+  assert.deepEqual([item.status, item.contest, item.answers.map(a => a.kind + a.value).join()], ['done', '理论赛', '多选ACD']);
+  assert.deepEqual(seen.map(r => [r.url, r.key, r.body.thinking, r.body.output_config]), [['/anthropic/v1/messages', 'sk-secret-a', { type: 'adaptive' }, { effort: 'high' }],
+    ['/anthropic/v1/messages', 'sk-secret-a', undefined, undefined]], "the level is sent the way zcode's rule maps it; a gateway that rejects it gets one retry without");
+  assert.deepEqual(seen[1].body.messages[0].content.map(b => b.type), ['image', 'text']);
+  assert.equal(seen[1].body.messages[0].content[0].source.data, png.toString('base64'));
+  const image = await api(app, 'GET', `/api/quiz/${item.id}/images/0`);
+  assert.deepEqual([image.headers['content-type'], image.bytes.equals(png)], ['image/png', true]);
+  assert.ok(!JSON.stringify(asked.body).includes('sk-secret'));
+  assert.equal(app.store.challenges.length, 0, 'theory questions never become CTF challenges');
+
+  // Levels are per model: one the model lacks is refused, and switching models falls back to that model's own default.
+  assert.equal((await api(app, 'PUT', '/api/quiz/model', { reasoningLevel: 'medium' })).status, 400, 'm1 has no medium');
+  assert.equal((await api(app, 'PUT', '/api/quiz/model', { providerId: 'p-nokey', modelId: 'm3' })).status, 400);
+  assert.equal((await api(app, 'PUT', '/api/quiz/model', { providerId: 'p-tpl', modelId: 'tm' })).body.model.reasoningLevel, 'enabled');
+  assert.equal((await api(app, 'PUT', '/api/quiz/model', { providerId: 'p-openai', modelId: 'm2' })).body.model.reasoningLevel, 'medium', 'thinking defaults to medium where the model has it');
+  assert.equal((await api(app, 'PUT', '/api/quiz/model', { reasoningLevel: 'max' })).status, 400);
+  seen.length = 0;
+  const judged = (await api(app, 'POST', '/api/quiz', { text: 'TLS 1.3 移除了 RSA 密钥交换。', wait: true })).body.item;
+  assert.deepEqual([judged.contest, judged.answers[0].kind, judged.answers[0].value, judged.model.reasoningLevel], ['', '判断', '正确', 'medium']);
+  assert.deepEqual(seen.map(r => [r.url, r.key, r.body.reasoning_effort]), [['/v1/chat/completions', 'Bearer sk-secret-o', 'medium'], ['/v1/chat/completions', 'Bearer sk-secret-o', undefined]]);
+  assert.equal(typeof seen[1].body.messages[1].content, 'string', 'text-only questions use a plain string body');
+
+  assert.equal((await api(app, 'PUT', '/api/quiz/model', { providerId: 'p-anthropic', modelId: 'broken', reasoningLevel: 'disabled' })).status, 200);
+  seen.length = 0;
+  const failed = (await api(app, 'POST', '/api/quiz', { text: 'x', wait: true })).body.item;
+  assert.deepEqual(seen[0].body.thinking, { type: 'disabled' });
+  assert.equal(failed.status, 'failed'); assert.match(failed.error, /HTTP 500/);
+  assert.equal((await api(app, 'PUT', '/api/quiz/model', { modelId: 'm1' })).body.model.reasoningLevel, 'high');
+  assert.equal((await api(app, 'POST', `/api/quiz/${failed.id}/retry`, {})).status, 200);
+  await new Promise(resolve => setTimeout(resolve, 200));
+  assert.equal((await api(app, 'GET', '/api/quiz')).body.items.find(q => q.id === failed.id).status, 'done', 'retry reruns with the currently selected model');
+
+  for (const bad of [{}, { text: ' ' }, { text: 'q', images: ['data:text/html;base64,AAAA'] }, { text: 'q', images: Array(9).fill('data:image/png;base64,AAAA') }, { text: 'q', contest: 'a\nb' }])
+    assert.equal((await api(app, 'POST', '/api/quiz', bad)).status, 400);
+  const saved = JSON.parse(fs.readFileSync(path.join(app.root, 'data', 'quiz.json'), 'utf8'));
+  assert.equal(saved.items.length, 3);
+  assert.equal((await api(app, 'DELETE', '/api/quiz/' + item.id)).status, 200);
+  assert.equal((await api(app, 'GET', `/api/quiz/${item.id}/images/0`)).status, 404);
+  assert.deepEqual(fs.readdirSync(path.join(app.root, 'data', 'quiz')).sort(), [], 'deleting a question removes its screenshots');
+});
+
+test('account channels such as Start Plan answer theory questions through the zcode desktop', async t => {
+  const app = harness(t), calls = [];
+  app.store.config.zcodeCli = path.join(app.root, 'zcode', 'glm', 'zcode.cjs'); // no built-in rules: capabilities come from the desktop's list alone
+  // No API-key channel at all: the only way to a model is the connected desktop, which owns the account login.
+  const view = { providers: [{ providerId: 'account:zai-start-plan', providerName: 'Start Plan', models: [
+    { modelId: 'GLM-5.3-Flash', config: { optionSpecs: { reasoningLevel: { values: ['low', 'high', 'max'] } }, properties: { inputFormat: { supportsImage: true } } } },
+    { modelId: 'GLM-5.2', config: { optionSpecs: { reasoningLevel: { values: ['disabled', 'high', 'max'] } } } }] }] };
+  let reply = '答案：B\n依据……', fail = null;
+  const event = (sessionId, type, payload, agent) => app.zc.notifyHandler({ method: 'session/event', params: { sessionId, type, payload, ...(agent ? { agent } : {}) } });
+  const desktop = { workspaces: new Map(), socket: new EventTarget(),
+    models: async () => ({ result: view }), forget: async sid => { calls.push(['forget', sid]); },
+    request: async (method, params, workspace) => {
+      calls.push([method, JSON.parse(JSON.stringify(params)), workspace]); // plain copies: the server runs in its own realm
+      if (method === 'session/create') return { result: { session: { sessionId: 'sess_quiz_' + calls.length } } };
+      if (method === 'session/send') {
+        if (fail === 'send') return { error: { code: -32000, message: 'provider rejected' } };
+        setImmediate(() => {
+          event(params.sessionId, 'model.streaming', { kind: 'text_delta', delta: '子代理的话' }, { id: 'a1', name: 'sub', sessionId: 'child' });
+          event(params.sessionId, 'activity');
+          for (const part of reply.match(/[\s\S]{1,4}/g)) event(params.sessionId, 'model.streaming', { kind: 'text_delta', delta: part });
+          if (fail === 'turn') event(params.sessionId, 'turn.failed', { message: '额度不足' }); else event(params.sessionId, 'turn.completed', {});
+        });
+      }
+      return { result: {} };
+    } };
+  app.zc.desktop = desktop;
+
+  const listed = await api(app, 'GET', '/api/quiz');
+  assert.deepEqual(listed.body.channels, [{ providerId: 'account:zai-start-plan', providerName: 'Start Plan', via: 'zcode',
+    models: [{ id: 'GLM-5.3-Flash', levels: ['low', 'high', 'max'], image: true }, { id: 'GLM-5.2', levels: ['disabled', 'high', 'max'], image: false }] }]);
+  assert.deepEqual([listed.body.desktop, listed.body.model], [true, { providerId: 'account:zai-start-plan', modelId: 'GLM-5.3-Flash', reasoningLevel: 'high' }]);
+
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=', 'base64');
+  const asked = (await api(app, 'POST', '/api/quiz', { text: 'SSH 默认端口？', images: ['data:image/png;base64,' + png.toString('base64')], wait: true })).body.item;
+  assert.deepEqual([asked.status, asked.reply, asked.answers.map(a => a.kind + a.value).join()], ['done', '答案：B\n依据……', '单选B'], 'only the main agent\'s public text is the answer');
+  const quizDir = path.join(app.root, 'data', 'quiz');
+  const [create, subscribe, send] = calls.filter(call => /create|subscribe|send/.test(call[0]));
+  assert.deepEqual(create[1], { workspace: { workspacePath: quizDir, workspaceKey: quizDir }, mode: 'plan', thoughtLevel: 'high',
+    model: { providerId: 'account:zai-start-plan', modelId: 'GLM-5.3-Flash', options: { reasoningLevel: 'high' } } }, 'a read-only session with the level zcode lists for the model');
+  assert.equal(subscribe[1].sessionId, 'sess_quiz_1');
+  assert.match(send[1].content, /答案：[\s\S]*SSH 默认端口？/);
+  assert.deepEqual(send[1].attachments, [{ type: 'image', path: path.join(quizDir, asked.images[0].file) }], 'screenshots go as zcode image attachments');
+  assert.ok(fs.readFileSync(path.join(quizDir, 'AGENTS.md'), 'utf8').includes('理论题'), 'the session workspace carries its own rules, not the CTF ones');
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.deepEqual(calls.slice(-2).map(call => call[0]), ['session/close', 'forget'], 'the session runtime is released after the answer');
+  assert.equal(app.store.challenges.length, 0);
+
+  // Failures surface on the question; an unfinished turn is stopped before the session is closed.
+  fail = 'turn'; calls.length = 0;
+  const failed = (await api(app, 'POST', '/api/quiz', { text: 'x', wait: true })).body.item;
+  assert.deepEqual([failed.status, failed.error], ['failed', '额度不足']);
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.deepEqual(calls.map(call => call[0]).slice(-3), ['session/stop', 'session/close', 'forget']);
+  fail = 'send';
+  assert.match((await api(app, 'POST', '/api/quiz', { text: 'x', wait: true })).body.item.error, /session\/send: provider rejected/);
+  fail = null;
+
+  // A dropped desktop keeps the chosen account channel selected and says why it cannot answer; it never falls back to another channel.
+  assert.equal((await api(app, 'PUT', '/api/quiz/model', { modelId: 'GLM-5.2', reasoningLevel: 'max' })).status, 200);
+  app.zc.desktop = null; app.zc.down = true;
+  const offline = await api(app, 'GET', '/api/quiz');
+  assert.deepEqual([offline.body.desktop, offline.body.model, offline.body.channels[0].offline], [false, { providerId: 'account:zai-start-plan', modelId: 'GLM-5.2', reasoningLevel: 'max' }, true]);
+  const refused = (await api(app, 'POST', '/api/quiz', { text: 'x', wait: true })).body.item;
+  assert.equal(refused.status, 'failed'); assert.match(refused.error, /zcode 桌面/);
+  app.zc.desktop = desktop; app.zc.down = false; reply = '答案：正确';
+  await api(app, 'POST', `/api/quiz/${refused.id}/retry`, {});
+  await new Promise(resolve => setTimeout(resolve, 100));
+  const retried = (await api(app, 'GET', '/api/quiz')).body.items.find(q => q.id === refused.id);
+  assert.deepEqual([retried.status, retried.answers[0].kind, retried.model.reasoningLevel], ['done', '判断', 'max'], 'once the desktop is back the same question answers');
+});
+
+/* ---- 2026-11 奇安信杯实战复盘修复(决赛-ColdChain 静默卡死 / remote 收尾 writeup 落空 / 占位符候选等) ---- */
+
+test('placeholder flag echoes never reach the operator', t => {
+  const app = harness(t);
+  const window = app.makeFlagWindow('flag\\{[^}\\s]{1,64}\\}', [], true);
+  const values = [...window.feed('题目示例是 flag{...} 和 flag{xxx}，说明文字 flag{你的flag} 与 flag{占位}，真值 flag{abc123_def}\n')].map(hit => hit.value);
+  assert.deepEqual(values, ['flag{abc123_def}']);
+  assert.equal(app.extractWriteupBlock('没有围栏'), '');
+  assert.equal(app.extractWriteupBlock('前文\n```writeup\n内容一\n```\n中段\n```writeup\n内容二\n```'), '内容二\n', 'takes the last fence');
+});
+
+test('a writeup turn without a local file falls back to the reply fence, or fails loudly', async t => {
+  const app = harness(t), c = app.add('wp-fallback');
+  Object.assign(c, { sessionId: 'sess_wp_fallback', flag: 'flag{abc}', status: 'solved', wpFed: true,
+    pendingAction: { kind: 'writeup', sessionId: 'sess_wp_fallback', revision: 1, value: 'flag{abc}', status: 'sent' } });
+  c.verdictRevision = 1;
+  app.turnStarted(c);
+  app.appendDelta(c, '\n```writeup\n# 测试 WP\n关键命令已验证。\n```\n');
+  app.sessions.get(c.sessionId).turnPurpose = 'writeup';
+  app.turnCompleted(c);
+  await tick();
+  assert.match(fs.readFileSync(path.join(app.root, 'tasks', c.dir, 'writeup.md'), 'utf8'), /# 测试 WP/);
+  assert.ok(c.timeline.some(e => e.event === 'writeup-saved'));
+  assert.equal(c.pendingAction.status, 'sent');
+
+  // 回复里也没有围栏 → 收尾标 failed,操作员用「重试发送」闭环,而不是导出 WP 时才发现缺文件
+  const c2 = app.add('wp-missing');
+  Object.assign(c2, { sessionId: 'sess_wp_missing', flag: 'flag{def}', status: 'solved', wpFed: true,
+    pendingAction: { kind: 'writeup', sessionId: 'sess_wp_missing', revision: 1, value: 'flag{def}', status: 'sent' } });
+  c2.verdictRevision = 1;
+  app.turnStarted(c2);
+  app.appendDelta(c2, 'writeup 路径：C:\nowhere\writeup.md\n');
+  app.sessions.get(c2.sessionId).turnPurpose = 'writeup';
+  app.turnCompleted(c2);
+  await tick();
+  assert.equal(c2.pendingAction.status, 'failed');
+  assert.match(c2.pendingAction.error, /writeup\.md 未落盘/);
+  assert.ok(c2.timeline.some(e => e.event === 'writeup-missing'));
+});
+
+test('a dispatch with no output raises the startup stall, and any event clears it', async t => {
+  const app = harness(t), c = app.add('startup-watch');
+  c.sessionId = 'sess_startup'; c.status = 'running';
+  app.turnStarted(c);
+  app.armStartupWatch(c, 30);
+  await new Promise(r => setTimeout(r, 60));
+  assert.equal(app.sessions.get(c.sessionId).stall.kind, 'startup');
+  assert.ok(c.timeline.some(e => e.event === 'dispatch-stalled'));
+  // 工具事件同样算"活着":touchSession 撤掉 stall
+  app.zc.notifyHandler({ method: 'session/event', params: { sessionId: c.sessionId, type: 'tool.started', payload: {} } });
+  assert.equal(app.sessions.get(c.sessionId).stall, null);
+});
+
+test('a remote writeup prompt names the remote dir and demands the fence', t => {
+  const app = harness(t), c = app.add('remote-wp-prompt');
+  const cfg = { id: 'fixture', engines: ['zcode'], remoteRoot: '/opt/fixture' };
+  const ex = new app.RemoteCliExecutor(cfg);
+  app.remoteExecutors.set(cfg.id, ex); app.store.config.executors = [cfg];
+  Object.assign(c, { executor: cfg.id, engine: 'zcode', status: 'solved', flag: 'flag{x}', remoteSession: { id: null, executor: cfg.id, engine: 'zcode', dir: c.dir, root: cfg.remoteRoot } });
+  c.pendingAction = { kind: 'writeup', sessionId: 'r_x', revision: 1, value: 'flag{x}', status: 'pending' };
+  c.verdictRevision = 1; c.sessionId = 'r_x';
+  app.autoWriteup(c);
+  assert.ok(c.pendingAction.prompt.includes('/opt/fixture/tasks/' + c.dir), 'remote prompt names the remote task dir');
+  assert.match(c.pendingAction.prompt, /```writeup/);
+});
+
+test('a manual stop can carry an operator knot note into the timeline and log', async t => {
+  const app = harness(t), c = app.add('stop-note');
+  c.sessionId = 'sess_stop_note'; c.status = 'running';
+  app.turnStarted(c);
+  await app.stopChallenge(c, 'hashcat 跑满 GPU 无结果，先回退');
+  assert.ok(c.timeline.some(e => e.event === 'stopped' && e.note.includes('hashcat')));
+  assert.match(app.sessions.get(c.sessionId).rb.tail(500), /hashcat/);
+});
+
+test('confirming a flag records the dispatch-to-flag wall clock', async t => {
+  const app = harness(t), c = app.add('flagged-at');
+  c.sessionId = 'sess_flagged'; c.dispatchedAt = Date.now() - 60000;
+  c.candidates = [{ value: 'flag{wall_clock}', confidence: null, verdict: 'pending', observedAt: Date.now(), sessionId: c.sessionId }];
+  const r = await verdict(app, c);
+  assert.ok(r.body.challenge.flaggedAt >= c.dispatchedAt);
+  assert.equal(r.body.challenge.flaggedAt - c.dispatchedAt >= 60000, true);
+});
+
+test('quote marks are stripped from dir names; unusable remote names surface a warning', async t => {
+  const app = harness(t);
+  assert.equal(app.sanitizeTitle('Am-时间域隐蔽通道-“扫描幽灵”'), 'Am-时间域隐蔽通道-扫描幽灵');
+  assert.equal(app.remoteSafeNameOk('Am-时间域隐蔽通道-扫描幽灵'), true);
+  const created = await api(app, 'POST', '/api/challenges', { boardId: 'web', title: 'Pwn 😀 题', executor: 'local', contest: '' });
+  assert.equal(created.status, 200);
+  assert.match(created.body.dirWarning, /远程执行器不支持/);
+});
+
+test('re-uploading identical content reports the existing attachment', async t => {
+  const app = harness(t), c = app.add('dup-upload');
+  const { CHUNK_SIZE } = require('../upload-store.cjs');
+  const digest = bytes => require('node:crypto').createHash('sha256').update(bytes).digest('hex');
+  const body = 'identical-payload-bytes';
+  const hashes = Array.from({ length: Math.ceil(body.length / CHUNK_SIZE) }, (_, i) =>
+    digest(body.slice(i * CHUNK_SIZE, (i + 1) * CHUNK_SIZE)));
+  const uploadOne = async name => {
+    const u = (await api(app, 'POST', `/api/challenges/${c.id}/uploads`, { name, size: body.length, hashes })).body.upload;
+    await api(app, 'PUT', `/api/challenges/${c.id}/uploads/${u.id}?offset=0`, body);
+    return (await api(app, 'POST', `/api/challenges/${c.id}/uploads/${u.id}/complete`, {})).body;
+  };
+  assert.equal((await uploadOne('a.zip')).duplicateOf, undefined);
+  assert.equal((await uploadOne('a (1).zip')).duplicateOf, 'a.zip', 'same bytes, different name → duplicate hint');
+});

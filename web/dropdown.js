@@ -81,10 +81,10 @@ function openSelectCombo(select) {
 // 比赛输入框:点开列出全部比赛,打字后按名称筛选;不在列表里的名称就是新比赛
 function openContestCombo(input, query = '') {
   if (!ST) return;
-  const names = contestNames(), current = input.value.trim();
+  const quiz = input.id === 'quiz-contest', names = quiz ? quizContests() : contestNames(), current = input.value.trim();
   openCombo(input, { items: [{ value: '', label: '未分组', on: !current }, ...names.map(name => ({ value: name, label: name, on: name === current }))],
     pick: value => { input.value = value; fireChange(input); },
-    note: text => { const name = text.trim(); return name && !names.includes(name) ? `新比赛 <b>${esc(name)}</b> · 保存题目时自动创建` : ''; } });
+    note: text => { const name = text.trim(); return name && !names.includes(name) ? `新比赛 <b>${esc(name)}</b> · ${quiz ? '发送题目' : '保存题目'}时自动创建` : ''; } });
   if (query) { combo.query = query; renderCombo(); }
 }
 comboPop.addEventListener('mousedown', e => { if (!e.target.matches('.combo-q')) e.preventDefault(); }); // 点选项不让控件失焦

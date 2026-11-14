@@ -78,6 +78,8 @@ async function run() {
       result = await require('./ui-settings-check.cjs')(page);
     } else if (process.argv.includes('--mcp-only')) {
       result = await require('./ui-mcp-check.cjs')(page);
+    } else if (process.argv.includes('--quiz-only')) {
+      result = await require('./ui-quiz-check.cjs')(page);
     } else if (process.argv.includes('--workspace-only')) {
       result = await require('./ui-workspace-check.cjs')(page);
     } else {
@@ -92,6 +94,8 @@ async function run() {
       result.checks += dispatch.checks; result.failures.push(...dispatch.failures);
       const mcp = await require('./ui-mcp-check.cjs')(page);
       result.checks += mcp.checks; result.failures.push(...mcp.failures);
+      const quiz = await require('./ui-quiz-check.cjs')(page);
+      result.checks += quiz.checks; result.failures.push(...quiz.failures);
       const settings = await require('./ui-settings-check.cjs')(page);
       result.checks += settings.checks; result.failures.push(...settings.failures);
       const regex = await require('./ui-regex-check.cjs')(page);

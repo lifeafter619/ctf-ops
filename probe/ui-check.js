@@ -706,6 +706,8 @@ async (page) => {
       ? (JSON.parse(options.body).variantId !== undefined ? (variant = JSON.parse(options.body).variantId, Promise.resolve(json({ challenge: { ...c, variantId: variant } })))
         : new Promise(resolve => release = resolve))
       : url.endsWith('/dispatch') ? (sends++, Promise.resolve(json({ ok: true }))) : original(url, options);
+    // 派发弱确认(desc/target 全空时弹 confirm)与本测试无关,自动接受防止 headless 挂起
+    const originalConfirm = window.confirm; window.confirm = () => true;
     try {
       const edit = saveField(c, { desc: 'pending dispatch clue' }), dispatch = doDispatch(c);
       await new Promise(resolve => setTimeout(resolve, 30)); const waited = sends === 0;
@@ -717,7 +719,7 @@ async (page) => {
       await new Promise(resolve => setTimeout(resolve, 30));
       release(json({ challenge: { ...c, desc: 'saved dispatch clue' } })); await retry; await successfulDispatch;
       return { waited, abortedFailed, bulkAbortedFailed, sentAfterSave: sends === 1 };
-    } finally { window.fetch = original; }
+    } finally { window.fetch = original; window.confirm = originalConfirm; }
   });
   check(dispatchSaves.waited && dispatchSaves.sentAfterSave, 'dispatch must await task saves before sending the prompt');
   check(dispatchSaves.abortedFailed && dispatchSaves.bulkAbortedFailed, 'single and bulk dispatch must abort tasks whose edits failed to save');
@@ -784,6 +786,8 @@ async (page) => {
     await fetchState();
     const original = window.fetch, c = ST.challenges[0], json = value => new Response(JSON.stringify(value), { headers: { 'Content-Type': 'application/json' } });
     let dispatches = 0;
+    // 本测试会把 desc/target 清成空再派发,派发弱确认与本测试无关:自动接受防止 headless 挂起
+    const originalConfirm = window.confirm; window.confirm = () => true;
     window.fetch = (url, options) => {
       if (url === '/api/state') return Promise.resolve(json(ST));
       if (url.endsWith('/dispatch')) { dispatches++; return Promise.resolve(json({ ok: true })); }
@@ -805,7 +809,7 @@ async (page) => {
       await fetchState(); await doDispatch(c);
       return movedDispatch && dispatches === 2;
     } finally {
-      window.fetch = original; await fetchState(); await saveField(c, { extra: { target: 'restored target' } });
+      window.fetch = original; window.confirm = originalConfirm; await fetchState(); await saveField(c, { extra: { target: 'restored target' } });
     }
   });
   check(orphanDrafts, 'failed custom-field drafts must stop blocking dispatch when moving to a board without the field or removing the field');

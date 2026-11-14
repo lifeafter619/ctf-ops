@@ -58,12 +58,12 @@ test('public stream events forward only the fields the console reads', async () 
   const request = { method: 'session/subscribe', params: { sessionId: 'sess_fixture' }, workspace: { workspacePath: 'C:/fixture' } };
   await bridge.request(request);
   const envelope = { id: 'evt_1', seq: 7, traceId: 'trace_'.repeat(20), timestamp: '2026-11-10T00:00:00Z', turnId: 'turn_1' };
-  listener({ type: 'session.event', event: { ...envelope, type: 'model.streaming', payload: { kind: 'text_delta', delta: 'hi', partId: 'part_1' } } });
+  listener({ type: 'session.event', event: { ...envelope, type: 'model.streaming', payload: { kind: 'text_delta', delta: 'hi', partId: 'part_1', assistantMessageId: 'msg_1' } } });
   listener({ type: 'session.event', event: { ...envelope, type: 'turn.completed', payload: { duration: 1200 } } });
   listener({ type: 'session.event', event: { ...envelope, type: 'session.updated', payload: { mode: 'plan', previousMode: 'yolo' } } });
   listener({ type: 'session.event', event: { ...envelope, type: 'session.updated', payload: { usage: { input: 1 } } } });
   assert.deepEqual(events.map(e => e.params), [
-    { type: 'model.streaming', payload: { kind: 'text_delta', delta: 'hi', partId: 'part_1' }, sessionId: 'sess_fixture' },
+    { type: 'model.streaming', payload: { kind: 'text_delta', delta: 'hi', partId: 'part_1', assistantMessageId: 'msg_1' }, sessionId: 'sess_fixture' },
     { type: 'turn.completed', payload: { duration: 1200 }, sessionId: 'sess_fixture' },
     { type: 'settings', sessionId: 'sess_fixture' },
   ]);
@@ -454,11 +454,12 @@ test('subagent streams keep their identity and cannot finish their parent turn',
     source: 'subagent', agentId: 'search-1', agentType: 'search', childSessionId: 'sess_child', kind: 'started', toolName: 'web_search', input: 'private args',
   } } });
   assert.ok(listeners.has('sess_child'), 'actual child session must be subscribed');
-  listeners.get('sess_child')({ type: 'session.event', event: { type: 'model.streaming', payload: { kind: 'text_delta', delta: 'public research', partId: 'part_1' } } });
+  listeners.get('sess_child')({ type: 'session.event', event: { type: 'model.streaming', payload: { kind: 'text_delta', delta: 'public research', partId: 'part_1', assistantMessageId: 'msg_child_1' } } });
   listeners.get('sess_child')({ type: 'session.event', event: { type: 'turn.completed', payload: { response: 'private payload' } } });
   const output = events.find(e => e.params.payload?.delta === 'public research');
   assert.equal(output.params.sessionId, 'sess_parent');
   assert.deepEqual(output.params.agent, { id: 'search-1', name: 'search', sessionId: 'sess_child' });
+  assert.equal(output.params.payload.assistantMessageId, 'msg_child_1', 'child speech segments must keep their message identity');
   assert.equal(events.filter(e => e.params.type === 'turn.completed').length, 0);
   assert.ok(!JSON.stringify(events).includes('private'));
   await bridge.request({ ...request, method: 'session/unsubscribe' });

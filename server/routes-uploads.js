@@ -105,6 +105,25 @@ route('POST', /^\/api\/challenges\/(c_[0-9a-f]+)\/uploads\/([0-9a-f]{64})\/compl
     const entry = { origName: s.name, diskPath: path.relative(ROOT, disk), size: s.size };
     const prior = c.attachments.find(a => a.origName.toLowerCase() === s.name.toLowerCase());
     if (prior) Object.assign(prior, entry); else c.attachments.push(entry);
+    // 内容重复检测(2026-11 实战:浏览器重复下载产生 "GhostPlatoon (1).zip" 这类脏副本):
+    // 只对同 size 的旧附件补算 hash 比对;同名覆盖(prior)不算重复。本地上传 install 不算
+    // fullHash,新文件 hash 在这里现算;超大附件(>512MB)跳过,避免为提示读两遍大文件
+    let duplicateOf = '';
+    if (!prior && s.size <= 512 * 1048576) {
+      const sameSize = c.attachments.filter(a => a !== entry && a.size === s.size);
+      if (sameSize.length) {
+        const newHash = crypto.createHash('sha256');
+        for await (const chunk of fs.createReadStream(disk)) newHash.update(chunk);
+        const newHex = newHash.digest('hex');
+        for (const a of sameSize) {
+          try {
+            const hash = crypto.createHash('sha256');
+            for await (const chunk of fs.createReadStream(path.resolve(ROOT, a.diskPath))) hash.update(chunk);
+            if (hash.digest('hex') === newHex) { duplicateOf = a.origName; break; }
+          } catch {}
+        }
+      }
+    }
     mirrorMeta(c);
     if (!store._save('challenges.json', store.challenges)) throw httpError(507, '附件已保存，清单保存失败，请重试');
     const ex = executorIdOf(c) === 'local' ? null : resolveExecutor(c);
@@ -119,7 +138,7 @@ route('POST', /^\/api\/challenges\/(c_[0-9a-f]+)\/uploads\/([0-9a-f]{64})\/compl
       } finally { mirrorMeta(c); saveChallenges(); }
     }
     uploadStore.finish(s);
-    json(res, 200, { ok: true, remote: !!ex, attachments: c.attachments });
+    json(res, 200, { ok: true, remote: !!ex, attachments: c.attachments, ...(duplicateOf ? { duplicateOf } : {}) });
   });
   sseSend({ type: 'refresh' });
 });
@@ -243,7 +262,10 @@ route('POST', /^\/api\/challenges\/(c_[0-9a-f]+)\/dispatch$/, async (req, res, m
 
 route('POST', /^\/api\/challenges\/(c_[0-9a-f]+)\/stop$/, async (req, res, m) => {
   const c = challengeById(m[1]); if (!c) throw httpError(404, '题目不存在');
-  await stopChallenge(c);
+  let body = {};
+  try { body = await readJsonBody(req); } catch {}
+  if (body.note !== undefined && typeof body.note !== 'string') throw httpError(400, 'note 需为字符串');
+  await stopChallenge(c, body.note);
   json(res, 200, { ok: true });
 });
 

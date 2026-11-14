@@ -43,9 +43,9 @@ test('the server completes the handshake and lists tools with schemas', async t 
   child.stdin.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n\nnot json\n');
   assert.deepEqual((await rpc('ping')).result, {});
   const { tools } = (await rpc('tools/list')).result;
-  assert.deepEqual(tools.map(tool => tool.name).sort(), ['add_attachments', 'archive_challenges', 'continue_challenge', 'create_board', 'create_contest', 'delete_board',
+  assert.deepEqual(tools.map(tool => tool.name).sort(), ['add_attachments', 'archive_challenges', 'ask_quiz', 'continue_challenge', 'create_board', 'create_contest', 'delete_board',
     'delete_challenge', 'dispatch_challenge', 'export_writeups', 'get_challenge', 'get_config', 'get_contest', 'get_messages', 'get_output', 'get_status', 'get_templates',
-    'import_challenges', 'judge_flag', 'list_challenges', 'list_contests', 'list_models', 'preview_prompt', 'push_challenge', 'remove_attachment', 'reorder_challenges', 'retry_followup',
+    'import_challenges', 'judge_flag', 'list_challenges', 'list_contests', 'list_models', 'list_quiz', 'preview_prompt', 'push_challenge', 'remove_attachment', 'reorder_challenges', 'retry_followup',
     'run_diagnostics', 'send_message', 'stop_challenge', 'test_flag_format', 'update_board', 'update_challenge', 'update_config', 'update_templates', 'wait_for_events']);
   for (const tool of tools) { assert.equal(tool.inputSchema.type, 'object'); assert.ok(tool.description); assert.equal(tool.run, undefined); }
   const hints = name => tools.find(tool => tool.name === name).annotations;
@@ -491,4 +491,28 @@ test('an agent reads runtime state, changes a running challenge and resumes it t
   assert.match((await call('list_challenges', {})).data.find(x => x.id === c.id).alert, /candidate/);
   assert.equal((await call('update_challenge', { id: c.id, clearAlert: true })).error, false);
   assert.equal(c.alert, null, 'an agent can dismiss an alert like the operator');
+});
+
+test('an agent asks a theory question with a screenshot and reads the recognised answer back', async t => {
+  const { app, call } = await setup(t), http = require('node:http');
+  const provider = http.createServer((req, res) => {
+    req.resume().on('end', () => { res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ choices: [{ message: { content: '答案：C\n依据：……' } }] })); });
+  });
+  await new Promise(resolve => provider.listen(0, '127.0.0.1', resolve));
+  t.after(() => provider.close());
+  fs.mkdirSync(path.join(app.root, '.zcode', 'v2'), { recursive: true });
+  fs.writeFileSync(path.join(app.root, '.zcode', 'v2', 'provider_config.json'), JSON.stringify({ config: { providerConfigRules: { providerRules: [
+    { providerId: 'p', config: { access: { apiKey: 'sk-secret' }, api: { type: 'openai-chat-completions', baseUrl: `http://127.0.0.1:${provider.address().port}/v1` }, personalModelIds: ['m'] } }] } } }));
+  const shot = path.join(app.root, 'shot.png');
+  fs.writeFileSync(shot, Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=', 'base64'));
+
+  const asked = await call('ask_quiz', { text: '哪个端口是 HTTPS？', images: [shot], contest: '理论赛' });
+  assert.equal(asked.error, false, asked.text);
+  assert.deepEqual([asked.data.status, asked.data.contest, asked.data.images, asked.data.answers], ['done', '理论赛', 1, [{ kind: '单选', value: 'C' }]]);
+  assert.ok(!asked.text.includes('sk-secret'));
+  assert.deepEqual((await call('list_quiz', { contest: '理论赛' })).data.map(q => q.id), [asked.data.id]);
+  assert.deepEqual((await call('list_quiz', { contest: '' })).data, []);
+  assert.equal((await call('ask_quiz', {})).error, true, 'an empty question is refused');
+  assert.equal((await call('ask_quiz', { images: ['relative.png'] })).error, true);
+  assert.equal((await call('list_challenges', {})).data.length, 0, 'theory questions stay out of the CTF list');
 });

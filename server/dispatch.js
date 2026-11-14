@@ -87,7 +87,7 @@ async function checkNativeReadiness(c = { executor: 'local' }, workspace) {
   const checkedConfig = store.config, checkedDesktop = zc.desktop;
   let result;
   try {
-    if (executorIdOf(c) !== 'local' && executorRestartRequired(executorIdOf(c))) throw new Error('远程连接配置已保存但尚未生效，请重启控制台后重新检查。');
+    if (executorIdOf(c) !== 'local' && executorRestartRequired(executorIdOf(c))) throw Object.assign(new Error('远程连接配置已保存但尚未生效，请重启控制台后重新检查。'), { code: 'EXECUTOR_RESTART_REQUIRED' });
     if (!zc.desktop || zc.down) throw Object.assign(new Error(zc.error || '尚未连接 zcode 桌面；请通过启动控制台.cmd 启动，已有 zcode 需退出后再打开。'), { code: 'PROC_DOWN' });
     const response = await zc.req('workspace/check', { workspace: workspace || nativeWorkspace(c), model: modelSelection(c.model || store.config.defaultModel) }, 15000);
     if (response.error) throw Object.assign(new Error(response.error.message), { code: response.error.code });
@@ -142,7 +142,8 @@ async function configureSession(sessionId, model, mode, current, settings) {
 
 async function startSession(c) {
   const ex = resolveExecutor(c);
-  if (ex !== zc && !zc.desktop && zc.down && ex.engineOf(c) === 'zcode') throw httpError(503, 'zcode 桌面未连接，请先恢复桌面连接再派发远程项目。');
+  const remoteZcode = ex !== zc && ex.engineOf(c) === 'zcode';
+  if (remoteZcode && !zc.desktop && zc.down) throw httpError(503, 'zcode 桌面未连接，请先恢复桌面连接再派发远程项目。');
   if (ex !== zc && !zc.desktop) return startRemoteSession(c, ex);
   const desktop = zc.desktop, native = !!desktop;
   const previous = { sessionId: c.sessionId, sessionDir: c.sessionDir, nativeSession: c.nativeSession, status: c.status, flag: c.flag, dispatchedAt: c.dispatchedAt, wpFed: c.wpFed,
@@ -153,6 +154,12 @@ async function startSession(c) {
   sseSend({ type: 'refresh' });
   let sid, sendAttempted = false;
   try {
+    // 远程 zcode 引擎的运行时未就绪时当场拒绝:派发成功后桌面不产事件会静默挂 16+ 分钟,
+    // startup stall 只是兜底,预检才是主防线(2026-11 决赛-ColdChain 实测)。只拦运行时类失败:
+    // 模型不可用等连通性问题不算——该题有自己的模型覆盖时必须放行(有回归护栏)
+    const RUNTIME_UNREADY = new Set(['PROC_DOWN', 'REMOTE_PROJECT_NOT_READY', 'ZCODE_REMOTE_WORKSPACE_DISCONNECTED', 'EXECUTOR_RESTART_REQUIRED']);
+    if (remoteZcode && ex.readiness && !ex.readiness.ok && !ex.readiness.pending && RUNTIME_UNREADY.has(ex.readiness.code))
+      throw httpError(503, `远程执行器 ${ex.id} 的运行时未就绪：${ex.readiness.msg || '请先在设置里探活'}`, { code: 'REMOTE_NOT_READY' });
     checkedTaskDir(c, true);
     const workspace = nativeWorkspace({ ...c, remoteSession: null });
     const m = c.model || store.config.defaultModel;
@@ -190,6 +197,7 @@ async function startSession(c) {
     s.turnOpen = true;
     const qi = queue.indexOf(c.id); if (qi >= 0) queue.splice(qi, 1);
     setStatus(c, 'running');
+    armStartupWatch(c);
     const line = previous.sessionId ? '\n↻ 重新派发，新会话已建立…\n' : '\n⏳ 会话已建立，模型连接中…\n';
     pushLine(c, line);
     let se, sendError;
@@ -396,6 +404,7 @@ async function startRemoteSession(c, ex) {
   starting.add(c.id);
   sseSend({ type: 'refresh' });
   try {
+    if (ex.down) throw httpError(503, `远程执行器 ${ex.id} 的 SSH 探活失败：${ex.error || '请先在设置里探活'}`);
     ex.checkEngine(c);
     checkedTaskDir(c, true);
     const engine = ex.engineOf(c);
@@ -413,6 +422,7 @@ async function startRemoteSession(c, ex) {
     s.turnOpen = true;
     const qi = queue.indexOf(c.id); if (qi >= 0) queue.splice(qi, 1);
     setStatus(c, 'running');
+    armStartupWatch(c);
     pushLine(c, (previous.sessionId ? '\n↻ 重新派发' : '\n⏳') + ` 远程执行器 ${ex.id}(${engine})回合进程启动中…\n`);
     const spawned = await ex.spawnTurn(c, prompt);
     watchRemoteRun(c, ex, { ...spawned, engine, remoteSid: null });
@@ -660,8 +670,9 @@ async function feedChallenge(c, text, options = {}) {
   } finally { pump(); }
 }
 
-async function stopChallenge(c) {
+async function stopChallenge(c, note) {
   if (dispatches.has(c.id) || stopping.has(c.id)) throw httpError(409, '会话正在初始化或停止，请稍后重试');
+  const noteText = String(note || '').trim().slice(0, 160);
   if (c.status === 'queued') { // 取消排队
     const qi = queue.indexOf(c.id); if (qi >= 0) queue.splice(qi, 1);
     setStatus(c, queuedReturnStatus(c), 'unqueued');
@@ -688,8 +699,8 @@ async function stopChallenge(c) {
       if (c.sessionId) {
         const s = sessions.get(c.sessionId);
         if (s) { s.turnOpen = false; s.turnGeneration = (s.turnGeneration || 0) + 1; s.flagwin.reset(); }
-        setStatus(c, 'failed', 'stopped', 'SSH 已断开，远端监督进程将清理本回合进程组');
-        pushLine(c, '\n■ 已手动停止\n');
+        setStatus(c, 'failed', 'stopped', noteText || 'SSH 已断开，远端监督进程将清理本回合进程组');
+        pushLine(c, '\n■ 已手动停止' + (noteText ? '：' + noteText : '') + '\n');
         flushLogBuf(c);
       } else setStatus(c, 'failed', 'stopped');
     } finally { stopping.delete(c.id); pump(); }
@@ -716,9 +727,9 @@ async function stopChallenge(c) {
     }
     const s = sessions.get(sid), wasOpen = !!s?.turnOpen;
     if (s) { s.turnOpen = false; s.turnGeneration = (s.turnGeneration || 0) + 1; s.flagwin.reset(); }
-    setStatus(c, 'failed', 'stopped', procDown ? 'app-server 未运行，本地停止' : '');
+    setStatus(c, 'failed', 'stopped', procDown ? 'app-server 未运行，本地停止' : noteText);
     if (wasOpen && !procDown && c.remoteSession?.native) pullRemoteArtifacts(c, remoteExecutors.get(executorIdOf(c)));
-    if (s) { pushLine(c, '\n■ 已手动停止\n'); flushLogBuf(c); }
+    if (s) { pushLine(c, '\n■ 已手动停止' + (noteText ? '：' + noteText : '') + '\n'); flushLogBuf(c); }
   } catch (error) { restore(); throw error; }
   finally { stopping.delete(c.id); pump(); }
 }

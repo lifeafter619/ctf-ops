@@ -61,6 +61,8 @@ async function loadState(revision) {
   }
   ST = next;
   syncFlagHighlightSource();
+  // zcode 桌面连上或断开后,理论题可用的账号渠道随之变化
+  if (QUIZ && !!QUIZ.desktop !== !!(ST.serverOk && ST.nativeDesktop)) loadQuiz();
   startupError = '';
   challengesById.clear();
   for (const c of ST.challenges) challengesById.set(c.id, c);
@@ -79,7 +81,7 @@ async function loadState(revision) {
   syncCards();
   if (composer._submitting && composer._createdChallenge) showComposerUpload(challengesById.get(composer._createdChallenge)?.uploadProgress);
   if (rolledBackBoardFields && drawerTab === 'board' && $('#drawer').classList.contains('open')) renderDrawer('board');
-  if (!sessionStorage.getItem('ops-contest-asked')) { sessionStorage.setItem('ops-contest-asked', '1'); openContestDialog(); }
+  if (!quizMode() && !sessionStorage.getItem('ops-contest-asked')) { sessionStorage.setItem('ops-contest-asked', '1'); openContestDialog(); }
 }
 function updateStats() {
   if (!ST) return;
@@ -95,7 +97,8 @@ function updateStats() {
 
 // 宽屏录入台与题目并排常驻;窄屏才用两个标签切换
 const narrowLayout = matchMedia('(max-width: 999px)');
-const composerShown = () => !narrowLayout.matches || workspace === 'new';
+const quizMode = () => document.body.dataset.mode === 'quiz';
+const composerShown = () => !quizMode() && (!narrowLayout.matches || workspace === 'new');
 let workspace = 'new';
 function setWorkspace(next, cid) {
   workspace = next === 'work' ? 'work' : 'new';
@@ -213,7 +216,7 @@ $('#contest-archive').onclick = () => runAction($('#contest-archive'), async () 
   await archiveChallenges({ contest }, $('#task-view').value !== 'archived');
 }).finally(applyTaskFilters);
 document.addEventListener('keydown', e => {
-  if (e.defaultPrevented || e.isComposing || e.keyCode === 229 || e.repeat || document.querySelector('dialog[open]') || $('#drawer').classList.contains('open') || $('#boot').classList.contains('show')) return;
+  if (quizMode() || e.defaultPrevented || e.isComposing || e.keyCode === 229 || e.repeat || document.querySelector('dialog[open]') || $('#drawer').classList.contains('open') || $('#boot').classList.contains('show')) return;
   if (matchesShortcut(e, 'search')) { e.preventDefault(); setWorkspace('work'); $('#task-search').focus(); return; }
   // Alt+1…9 直接切换录入题型(用 code,不受键盘布局影响)
   if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && /^Digit[1-9]$/.test(e.code)) {
