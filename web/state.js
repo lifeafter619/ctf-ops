@@ -39,6 +39,14 @@ async function loadState(revision) {
     const old = oldChallenges.get(c.id);
     const newer = old && (liveRevisions.get(c.id) || 0) > revision
       ? { status: old.status, flag: old.flag, turnActive: old.turnActive, sessionId: old.sessionId, queuePos: old.queuePos, alert: old.alert, stall: old.stall, uploadProgress: old.uploadProgress } : null;
+    // 服务端给的是「已安静多久」,换算成本地时刻;不留在卡片对象上,免得每次刷新都被当成卡片内容变了
+    if (c.quietMs != null) {
+      const at = Date.now() - c.quietMs, entry = beats.get(c.id);
+      if (!entry) beats.set(c.id, { at, textAt: at }); // 刚打开页面:还不知道最近有没有文字,先不显示「处理中」
+      // 页面已知的最后一条事件是文字时,两个时刻一起挪:状态请求比 SSE 慢是常态,只挪 at 会把「文字之后再无动静」显示成「处理中」
+      else if (!(entry.at > at)) { if (entry.textAt === entry.at) entry.textAt = at; entry.at = at; }
+    }
+    delete c.quietMs;
     const terminal = terms.get(c.id);
     if (terminal && terminal.revision > revision && terminal.streamId !== c.streamId) {
       c.streamId = terminal.streamId; c.logOffset = terminal.offset; c.logTail = '';
@@ -67,6 +75,7 @@ async function loadState(revision) {
   challengesById.clear();
   for (const c of ST.challenges) challengesById.set(c.id, c);
   for (const id of liveRevisions.keys()) if (!challengesById.has(id)) liveRevisions.delete(id);
+  for (const id of beats.keys()) if (!challengesById.has(id)) beats.delete(id);
   for (const id of savedEdits.keys()) if (!challengesById.has(id)) savedEdits.delete(id);
   for (const id of unsavedEdits.keys()) if (!challengesById.has(id)) unsavedEdits.delete(id);
   updateHealth();

@@ -67,7 +67,8 @@ function buildCard(c) {
   const archive = el('button', 'iconbtn', '归档'); archive.name = 'archive';
   del.setAttribute('aria-label', '删除题目');
   const timer = el('span', 'solve-timer'); timer.setAttribute('aria-label', '累计解题时间');
-  h.append(grip, chip, timer, fold, edit, archive, del, ttl);
+  const beatNode = el('span', 'beat'); beatNode.title = '最近一次收到这道题的事件（文字、工具或推理活动）距今多久';
+  h.append(grip, chip, timer, beatNode, fold, edit, archive, del, ttl);
   card.append(h);
 
   const flagbar = el('div', 'flagbar', ''); flagbar.style.display = 'none';
@@ -440,7 +441,7 @@ function renderAlert(c, card) {
     const rego = el('button', 'btn ghost', '停止并重派'); rego.name = 'startup-redispatch';
     rego.onclick = () => runAction(rego, async () => {
       const cur = challengesById.get(c.id);
-      if (cur && isRunning(cur)) { try { await api('POST', `/api/challenges/${cur.id}/stop`); } catch {} }
+      if (cur && isRunning(cur)) await api('POST', `/api/challenges/${cur.id}/stop`);
       const again = challengesById.get(c.id);
       if (again) await doDispatch(again);
     });
@@ -531,6 +532,7 @@ function refreshCardShell(c) {
   renderCandidates(c, card);
   renderAlert(c, card);
   updateSolveTimer(c, card);
+  updateBeat(c, card);
   const desc = detail.querySelector('[name=desc]');
   if (document.activeElement !== desc) desc.value = editedValue(c, 'desc', c.desc || '');
   if (document.activeElement !== card.querySelector('[name=mode]')) card.querySelector('[name=mode]').value = editedValue(c, 'mode', c.mode || 'yolo');
@@ -755,6 +757,20 @@ function updateSolveTimer(c, card) {
   node.title = '累计解题时间';
   node.textContent = fmtTimer(Math.floor(((Number(c.solveMs) || 0) + (c.solveStartedAt ? Math.max(0, Date.now() - c.solveStartedAt) : 0)) / 1000));
 }
+// 运行中的卡片显示「最近活动」:没有文字输出不等于没在干活(长工具调用、推理),也不等于还活着。
+// 有事件但没文字 → 处理中;20 秒以上什么事件都没有 → 静默多久(满 1 分钟变色);5 分钟由服务端的卡住提醒接手
+function updateBeat(c, card) {
+  const node = card._beat ||= card.querySelector('.beat'), entry = beats.get(c.id);
+  let text = '', quiet = false;
+  if (isRunning(c) && c.status !== 'queued' && entry?.at) {
+    const silent = Date.now() - entry.at;
+    if (silent >= 60000) { text = '静默 ' + Math.floor(silent / 60000) + ' 分钟'; quiet = true; }
+    else if (silent >= 20000) text = '静默 ' + Math.floor(silent / 10000) * 10 + ' 秒';
+    else if (entry.at > (entry.textAt || 0) && Date.now() - (entry.textAt || 0) >= 8000) text = '处理中';
+  }
+  if (node.textContent !== text) node.textContent = text;
+  node.classList.toggle('quiet', quiet);
+}
 function fmtTimer(totalSeconds) {
   const hours = Math.floor(totalSeconds / 3600), minutes = Math.floor(totalSeconds / 60) % 60, seconds = totalSeconds % 60;
   return (hours ? hours + ':' : '') + String(minutes).padStart(2, '0') + ':' + String(seconds).padStart(2, '0');
@@ -765,6 +781,7 @@ setInterval(() => {
     const card = els.get(c.id); if (!card) continue;
     if (c.solveStartedAt) updateSolveTimer(c, card);
     if (c.stall) renderAlert(c, card); // 卡住的分钟数随时间更新
+    updateBeat(c, card);
   }
 }, 1000);
 

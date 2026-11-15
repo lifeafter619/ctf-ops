@@ -77,6 +77,11 @@ const flagValueOk = value => typeof value === 'string' && value.length >= 1 && v
 // 每次都排队等操作员判定(2026-11 决赛 ret2text/ColdChain111 都抓到过 "flag{...}")
 const PLACEHOLDER_FLAG = /^(?:flag|ctf)\{(?:\.{2,}|…+|\*{2,}|x{2,}|X{2,}|〇+|○+|××+|你的\s*flag|flag\s*值|示例|占位|placeholder|example|sample|xxxx?|XXXX?|\{+\}?|_+)\}$/i;
 const isPlaceholderFlag = value => PLACEHOLDER_FLAG.test(value);
+// 正文里顺带提到的 flag 不是新候选(2026-11 奇安信杯:四道题在 FLAG: 行之外各多出一条待判定):
+// 省略写法 flag{Modbus_...} / flag{0d6f…94d7},以及被行内代码拼接打断的 flag{Modbus_` + `502_2026_Ah}。
+// 只认这三种形状:开头或结尾的 ...、省略号字符 …、反引号;中间带 ... 的值(flag{wait...what})照常报为候选。
+// 只用于自动识别与正则命中;显式的 FLAG:/CANDIDATE: 行照收,真带这些字符的 flag 仍报得上来。
+const isProseFlag = value => isPlaceholderFlag(value) || /…|`|\{\.{3}|\.{3}\}$/.test(value);
 
 function validateFlagFormats(formats) {
   if (!Array.isArray(formats) || formats.length > 16) throw httpError(400, 'flagFormats 需为至多 16 个格式的数组');
@@ -133,7 +138,7 @@ function makeFlagWindow(regexStr, formats = [], auto = false) {
       // 显式归零,让"每 feed 从头全量扫"不依赖 exec 匹配失败时 lastIndex 自动归零的隐式语义
       // (未来若在循环内提前退出仍安全);跨 delta 的匹配靠 win 保留尾 1024 字符衔接,重复命中由 Set 去重。
       const suspect = match => {
-        if (isPlaceholderFlag(match)) return;
+        if (isProseFlag(match)) return;
         if (!sus.has(match) && !real.has(match)) { const value = copyText(match); remember(sus, value); out.push({ kind: 'suspect', value }); }
       };
       if (auto) for (const value of genericFlags(win, trimmed)) suspect(value);

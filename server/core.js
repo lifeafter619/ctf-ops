@@ -11,7 +11,7 @@ const { pipeline } = require('node:stream/promises');
 const { Transform } = require('node:stream');
 const { setImmediate: yieldToIO } = require('node:timers/promises');
 const { UploadStore, CHUNK_SIZE } = require('./upload-store.cjs');
-const { exportWriteups } = require('./wp-export.cjs');
+const { exportWriteups, findWriteup } = require('./wp-export.cjs');
 const { renderPage, pageFiles } = require('./web/page.cjs');
 
 const ROOT = __dirname;
@@ -74,7 +74,7 @@ const T_GLOBAL = `你是一名资深 CTF 选手，正在解决一道【{{分类}
 5. 出现候选 flag 时立即暂停其他动作，做最小回源验证。达到 Verified 后立刻独占一行输出 FLAG: <值>；尚未验证则用 CANDIDATE: <值> 并说明疑点，不能标记已解出。
 6. 返回 flag 后仅给简要路径并更新题目录笔记。只有操作员或控制台的独立收尾指令要求时才写 writeup；不删除或搬动已有工件。
 7. 已有图片读取能力时直接使用；工具只返回 URL 时用本地元数据和已安装 OCR 降级，不把 URL 当作看过像素，不为环境安装阻塞主线。
-8. 重计算任务（密码爆破、hashcat、暴力枚举、长扫描）开始前先报计划与预计时长；超过 3 分钟仍无结果就停下汇报进展与替代路径，不无限等待单个重计算。
+8. 重计算任务（密码爆破、hashcat、暴力枚举、长扫描）开始前先报计划与预计时长；这台机器同时跑着其他题目，必须低优先级运行并限制资源（nice 或 start /low，线程数不超过核数一半，显卡负载调到最低档），不占满 CPU/GPU；超过 3 分钟仍无结果就停下汇报进展与替代路径，不无限等待单个重计算。
 
 ${SEARCH_POLICY}
 
@@ -108,8 +108,10 @@ const DEFAULT_TEMPLATES = () => ({
 });
 
 const LEGACY_TEMPLATE_HASHES = {
-  // 旧 global 逐个列入,已保存的 templates.json 命中即升级到新默认(2026-11-14 加第 8 条重计算预算)
-  global: ['6b37428c0708e05a566bfb2ef38cd21a2c6ba5f9e9f4c52ee1e4c21194862cce', '29017d3a625fb1ea08fa8817b1b200f3cb4519ac23f389603b4b29b6901ff0f0'],
+  // 旧 global 逐个列入,已保存的 templates.json 命中即升级到新默认(2026-11-14 加第 8 条重计算预算,11-15 加资源限制)。
+  // 9dd2a3…是加第 8 条之前的默认:当时漏登记,已有安装一直没拿到第 8 条;7fea11…是第 8 条的首版
+  global: ['6b37428c0708e05a566bfb2ef38cd21a2c6ba5f9e9f4c52ee1e4c21194862cce', '29017d3a625fb1ea08fa8817b1b200f3cb4519ac23f389603b4b29b6901ff0f0',
+    '9dd2a3da9c959c87337b5eece2287e076290de3e8679789ebfcc98224c9722cd', '7fea11e813d78d1947e2bafc46662b49c7c15b79b4951c1d9b3ee765b95f58ff'],
   web: { default: '2a4542ef4432d181b051a6ecdcca3e6418916df7b74458aca7b800d4f9cb072c', 'local-only': '095a456c74ad053d82830ec41d6328be38ece5230ff9bccade941846db05d471' },
   pwn: { default: 'fd1b93f9716e38ad04bed65c54a70b5c875414de365ac7097a0398f1bfcaae0b', 'local-only': '1f4b2bc43a1bd73ad7c36d14c48e2ba739213425833c20f0bb9cc9ea5c1abf1c' },
   misc: { default: '89196cf1381b44e902ff472d34054c1042c1f1f6422c050ae793d204c55709e8' },

@@ -258,6 +258,18 @@ INSERT INTO tasks (
 
 早期完整行写入与深链实验脚本已清理。深链 `zcode://workspace/open?path=<目录>` 仅作为历史协议线索保留，当前控制台不使用。
 
+### 5.4 离线核对补充（2026-11-15，桌面 3.18.2 / CLI 0.17.1）
+
+以下只读了安装包（`D:/Zcode/resources/glm/zcode.cjs`），没有连接桌面，也没有发真实回合。
+
+**`session/send` 的附件字段。** 参数 schema 只要求 `attachments` 是对象数组，任何形状都能通过校验；真正决定附件去留的是提示词入口的归一化函数（`sendInput({ attachments: M4c(...) })`）。它按 `kind` 分支，读 `filename` / `mimeType` / `localPath` / `dataBase64`（文件类另读 `textContent`），`kind` 缺失或不认识时返回空、该附件被整条丢弃，不报错。因此：
+
+- 图片附件写 `{ kind: 'image', filename, mimeType, localPath }`（或 `dataBase64` 代替 `localPath`）。
+- `{ type: 'image', path }` 是归一化之后的内部形状，直接这样发会被丢掉。理论题经桌面作答的截图此前就是这样发的。
+- 这一结论只来自读代码；模型是否真的看到图，要用账号渠道实发一张截图确认。
+
+**会话事件里与文本增量相邻的类型。** 公开事件枚举包含 `session.updated`、`message.upserted`、`part.started` / `part.delta` / `part.upserted`、`tool.updated`、`permission.requested` / `permission.resolved` 等；`model.streaming` 的 `payload.kind` 除 `text_delta` 外还有 `reasoning_delta`、`tool_input_delta`。桥接只把 `model.streaming` 的 `text_delta` 当作公开文本，其余要么不转发、要么折算成每秒最多一条的 `activity`。合包逻辑不假设 token 之间没有别的事件：不转发的事件只放行已等满一个窗口的文本（见 internals §4）。真实回合里每个 token 之间到底穿插哪些事件，没有抓包数据（现有的 `probe/capture-sub2.jsonl` 只含 2 条文本增量）。
+
 ## 6. 已知限制(设计时绕开)
 
 1. **任务行状态是快照**:桌面端不会自动跟随会话实时变化,依赖调度器主动 UPDATE;

@@ -281,9 +281,48 @@ async function installDesktopBridge(binding) {
           prior?.listener.dispose();
           let activityAt = 0;
           const children = new Map();
-          const forward = (type, payload, child) => globalThis[binding](JSON.stringify({ method: 'session/event', params: {
-            type, payload, sessionId: args.sessionId, ...(child ? { agent: child } : {}),
+          const send = (type, payload, child) => globalThis[binding](JSON.stringify({ method: 'session/event', params: {
+            type, ...(payload === undefined ? {} : { payload }), sessionId: args.sessionId, ...(child ? { agent: child } : {}),
           } }));
+          // The model emits one text delta per token. Each one costs this renderer a serialization and a debugger message,
+          // then the console an event, a log append and a page update; with several sessions streaming that is hundreds a second.
+          // Deltas of one speech segment are joined and sent at most every 100 ms. The first goes out at once. While events keep
+          // arriving a batch leaves on arrival, by elapsed time; the timer only carries the last tokens of a burst, so text never
+          // waits on a throttled timer (a hidden window clamps timers to a second or more) for longer than the next event.
+          // Every event that is forwarded sends pending text first: order is unchanged.
+          // ponytail: the trailing timer runs in the zcode renderer; in a window hidden for minutes Chromium can fire it up to a
+          // minute late. Only the last 100 ms of a burst can wait on it, and only until the session's next event. If that ever
+          // shows, flush from the console's 30 s heartbeat (touch()).
+          const TEXT_WINDOW_MS = 100;
+          let batch = null, batchTimer = 0, sentAt = 0;
+          const flush = () => {
+            clearTimeout(batchTimer); batchTimer = 0;
+            if (!batch) return;
+            const { payload, child } = batch; batch = null; sentAt = Date.now();
+            send('model.streaming', payload, child);
+          };
+          const forward = (type, payload, child) => { flush(); send(type, payload, child); };
+          // An event that is not forwarded still releases text that has waited a full window; it must not end a younger batch,
+          // or a runtime that pairs each token with a bookkeeping event would get one message per token again.
+          const settle = () => { if (batch && Date.now() - sentAt >= TEXT_WINDOW_MS) flush(); };
+          // Tool and reasoning events carry private payloads: they become a signal without content, at most one a second.
+          // A subagent's count too (tagged with the child): while it works without text the parent emits nothing.
+          const activity = child => {
+            if (Date.now() - activityAt < 1000) { settle(); return; }
+            activityAt = Date.now(); forward('activity', undefined, child);
+          };
+          // ponytail: one batch per subscription. Two sources streaming at once (parent and a subagent, or two subagents)
+          // end each other's batch, so their tokens go out one message each, as before batching. Order stays exact.
+          // If parallel subagents become common, keep a batch per source and flush all of them in forward().
+          const text = (part, child) => {
+            const id = part.assistantMessageId ?? part.partId, joinable = typeof part.delta === 'string';
+            if (batch && (batch.child !== child || batch.id !== id || !joinable)) flush();
+            const payload = { kind: 'text_delta', delta: part.delta, partId: part.partId, assistantMessageId: part.assistantMessageId };
+            if (!joinable) { send('model.streaming', payload, child); return; }
+            if (batch) batch.payload.delta += part.delta; else batch = { id, child, payload };
+            if (Date.now() - sentAt >= TEXT_WINDOW_MS || batch.payload.delta.length > 16384) flush();
+            else batchTimer ||= setTimeout(flush, TEXT_WINDOW_MS);
+          };
           const watchChild = payload => {
             const id = payload.childSessionId;
             if (payload.source !== 'subagent' || typeof id !== 'string' || !id || id === args.sessionId || children.has(id) || children.size >= 32) return;
@@ -292,10 +331,10 @@ async function installDesktopBridge(binding) {
               const listener = agent.onDynamicSessionEvent({ ...args, sessionId: id, deliveryKind: 'desktop-continuous' })(message => {
                 if (message.type !== 'session.event') return;
                 const event = message.event, part = event.payload;
-                if (event.type === 'model.streaming' && part?.kind === 'text_delta')
-                  forward('model.streaming', { kind: 'text_delta', delta: part.delta, partId: part.partId, assistantMessageId: part.assistantMessageId }, child);
-                else if (['turn.started', 'turn.completed', 'turn.failed'].includes(event.type))
-                  forward('agent.status', { status: event.type.slice(5) }, child);
+                if (event.type === 'model.streaming' && part?.kind === 'text_delta') text(part, child);
+                else if (['turn.started', 'turn.completed', 'turn.failed'].includes(event.type)) forward('agent.status', { status: event.type.slice(5) }, child);
+                else if (event.type === 'model.streaming' || /tool/i.test(event.type)) activity(child);
+                else settle();
               });
               children.set(id, listener);
               forward('agent.status', { status: 'started' }, child);
@@ -304,28 +343,25 @@ async function installDesktopBridge(binding) {
           const listener = agent.onDynamicSessionEvent({ ...args, deliveryKind: 'desktop-continuous' })(message => {
             if (message.type !== 'session.event') return;
             const event = message.event;
+            // Forward only fields the console reads; envelope metadata would be serialized for every text delta.
+            // assistantMessageId starts a fresh console section per speech segment; older runtimes only send partId.
+            if (event.type === 'model.streaming' && event.payload?.kind === 'text_delta') { text(event.payload); return; }
             if (event.type === 'tool.updated' && event.payload) watchChild(event.payload);
             // Mode/model changes from any client invalidate the console's cached settings for this session.
             if (event.type === 'session.updated' && event.payload && ('mode' in event.payload || 'modelSelection' in event.payload)) {
-              globalThis[binding](JSON.stringify({ method: 'session/event', params: { type: 'settings', sessionId: args.sessionId } }));
+              forward('settings');
               return;
             }
             // Desktop retains the full conversation; the console receives only public output and turn boundaries.
-            if ((event.type === 'model.streaming' && event.payload?.kind !== 'text_delta')
-              || !['model.streaming', 'turn.started', 'turn.completed', 'turn.failed'].includes(event.type)) {
-              if (event.type !== 'model.streaming' && !/tool/i.test(event.type)) return;
-              if (Date.now() - activityAt < 1000) return;
-              activityAt = Date.now();
-              globalThis[binding](JSON.stringify({ method: 'session/event', params: { type: 'activity', sessionId: args.sessionId } }));
+            if (!['turn.started', 'turn.completed', 'turn.failed'].includes(event.type)) {
+              if (event.type !== 'model.streaming' && !/tool/i.test(event.type)) settle(); else activity();
               return;
             }
-            // Forward only fields the console reads; envelope metadata would be serialized for every text delta.
-            const payload = event.type === 'model.streaming'
-              // assistantMessageId starts a fresh console section per speech segment; older runtimes only send partId.
-              ? { kind: 'text_delta', delta: event.payload.delta, partId: event.payload.partId, assistantMessageId: event.payload.assistantMessageId } : event.payload;
-            globalThis[binding](JSON.stringify({ method: 'session/event', params: { type: event.type, payload, sessionId: args.sessionId } }));
+            forward(event.type, event.payload);
           });
-          subscriptions.set(args.sessionId, { agent, listener: { dispose() {
+          subscriptions.set(args.sessionId, { agent, flush, listener: { dispose() {
+            // Pending text goes out first; a binding that is already gone must not keep the listeners from being released.
+            try { flush(); } catch {}
             listener.dispose(); for (const child of children.values()) child.dispose(); children.clear();
           } } });
           return { result: { sessionId: args.sessionId } };
@@ -333,6 +369,9 @@ async function installDesktopBridge(binding) {
         const name = methods[method];
         if (!name || typeof agent[name] !== 'function') throw new Error(`Unsupported native method: ${method}`);
         const result = await agent[name](args);
+        // Text still held in a batch must reach the console before the stop's answer. After the answer the console writes its
+        // stop line and may send the next prompt; a late tail would land after that line, or be taken for the new turn's output.
+        if (method === 'session/stop') try { subscriptions.get(args.sessionId)?.flush(); } catch {}
         // These callers need settings/status only; serializing history blocks the desktop renderer on long sessions.
         if (['session/create', 'session/resume'].includes(method) || (method === 'session/read' && args.contentProfile === 'index')) {
           return { result: { session: result?.session, workspaceIdentity: workspace.workspaceIdentity,

@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
-const { spawnSync } = require('node:child_process');
+const { spawn, spawnSync } = require('node:child_process');
 
 test('double-click launcher handles spaces and Chinese paths without command parsing noise', { skip: process.platform !== 'win32' }, t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ctf-launcher-'));
@@ -35,4 +35,36 @@ test('PowerShell launcher reports a missing desktop concisely and retains the di
   assert.match(run.stdout, /启动失败/); assert.match(run.stdout, /zcode/);
   assert.equal(run.stderr, '', 'handled startup failures must not dump a PowerShell exception');
   assert.ok(fs.readFileSync(path.join(root, 'data/console-errors.log'), 'utf8').includes('ZCode.exe'));
+});
+
+test('PowerShell launcher restarts the console after a crash, not after a startup failure', { skip: process.platform !== 'win32' }, async t => {
+  const make = (name, body) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ctf-launcher-' + name + '-'));
+    t.after(() => { assert.equal(path.dirname(root), os.tmpdir()); fs.rmSync(root, { recursive: true, force: true }); });
+    fs.copyFileSync(path.join(__dirname, '../start-console.ps1'), path.join(root, 'start-console.ps1'));
+    // Stand-in desktop: a small program that exits by itself when started with the debugging arguments.
+    const desktop = path.join(root, 'app');
+    fs.mkdirSync(path.join(desktop, 'resources', 'glm'), { recursive: true });
+    fs.copyFileSync(path.join(process.env.SystemRoot, 'System32', 'where.exe'), path.join(desktop, 'ZCode.exe'));
+    fs.mkdirSync(path.join(root, 'data'));
+    fs.writeFileSync(path.join(root, 'data/config.json'), JSON.stringify({ zcodeCli: path.join(desktop, 'resources/glm/zcode.cjs') }));
+    // Stand-in console: counts its own runs, then behaves as the case requires.
+    fs.writeFileSync(path.join(root, 'console.js'), "const fs = require('fs'), file = require('path').join(__dirname, 'runs.txt');\n"
+      + "fs.appendFileSync(file, 'x'); const runs = fs.readFileSync(file, 'utf8').length;\n" + body);
+    return root;
+  };
+  const launch = root => new Promise(resolve => {
+    const child = spawn('powershell.exe', ['-NoProfile', '-File', path.join(root, 'start-console.ps1')], { windowsHide: true });
+    let output = '';
+    child.stdout.on('data', data => output += data); child.stderr.on('data', data => output += data);
+    const timer = setTimeout(() => child.kill(), 45000);
+    child.on('close', code => { clearTimeout(timer); resolve({ code, output, runs: fs.readFileSync(path.join(root, 'runs.txt'), 'utf8').length }); });
+  });
+  // The first run dies after the startup window; the second exits cleanly, as an operator's Ctrl+C would.
+  const crashed = make('crash', 'if (runs === 1) setTimeout(() => process.exit(1), 6000); else process.exit(0);');
+  const broken = make('broken', 'process.exit(1);');
+  const [restart, startup] = await Promise.all([launch(crashed), launch(broken)]);
+  assert.deepEqual([restart.runs, restart.code], [2, 0], restart.output);
+  assert.match(restart.output, /自动重启/);
+  assert.deepEqual([startup.runs, startup.code], [1, 1], 'a failure during startup is reported once, not retried: ' + startup.output);
 });

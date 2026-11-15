@@ -93,7 +93,8 @@ function handleSSE(m) {
     liveRevisions.set(c.id, ++liveRevision);
     if (m.sessionId && m.sessionId !== c.sessionId) { c.sessionId = m.sessionId; c.flag = null; delete c._stallNotified; }
   }
-  if (m.type === 'delta' && c) receiveDelta(c, m);
+  if (m.type === 'delta' && c) { beat(c.id, true); receiveDelta(c, m); }
+  else if (m.type === 'alive') { if (c) beat(c.id); } // 只记时刻,显示由每秒一次的 updateBeat 统一刷新
   else if (m.type === 'upload') {
     if (c) { c.uploadProgress = m.data; refreshCardShell(c); }
     if (composer._createdChallenge === m.challengeId && composer._submitting) showComposerUpload(m.data);
@@ -101,11 +102,12 @@ function handleSSE(m) {
   else if (m.type === 'status' && c) {
     // 已关闭的提醒可能被关闭请求落地前的状态事件带回,不再重复提示
     const dismissed = m.alert && m.alert.t === c._dismissedT;
-    const fresh = m.alert && m.alert.t !== c.alert?.t && !dismissed;
+    const fresh = m.alert && m.alert.t !== c.alert?.t && !dismissed, wasRunning = isRunning(c);
     c.status = m.data; c.turnActive = m.active ?? m.data === 'running'; if (m.data !== 'queued') delete c.queuePos;
     if (!c.turnActive) delete c._stallNotified;
     if ('alert' in m && !dismissed) c.alert = m.alert;
     if (m.data === 'running' || (!c.turnActive && c.status !== 'running')) c.stall = null; // 服务端进入 running 即清除卡住
+    if (!wasRunning && isRunning(c)) beat(c.id, true); // 新回合(解题或收尾)从头计时
     refreshCardShell(c); refreshStatusSummary(); fetchStateSoon();
     if (fresh) notify(c, alertText(m.alert));
   }

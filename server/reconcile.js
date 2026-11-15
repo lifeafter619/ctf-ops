@@ -165,7 +165,11 @@ async function checkStaleRunning() {
         delete s.awaitingTurnStart;
         turnCompleted(c, null);
       }).catch(e => {
-        if (isDeadSessionError(e, 'session/read') && stillCurrent()) { markSessionDead(c); pump(); }
+        if (!stillCurrent()) return;
+        if (isDeadSessionError(e, 'session/read')) { markSessionDead(c); pump(); }
+        // 状态读不出来(远程项目断开、桌面繁忙)同样提醒:否则这张卡一直「运行中」,既没有输出也没有任何提示
+        // 桌面整个断开时不逐卡提醒:顶部状态栏已经在报连接问题
+        else if (!zc.down && now() - s.seenEventAt > STALL_SILENT_MS) setStall(c, s, 'silent');
       }).finally(() => { s.checkingStale = false; });
     } else {
       c._reconciledAt = 0;

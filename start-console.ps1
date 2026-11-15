@@ -19,8 +19,20 @@ try {
     if (-not $desktopRunning) {
         Start-Process -FilePath $desktopExe -ArgumentList '--remote-debugging-address=127.0.0.1', '--remote-debugging-port=9231' -WindowStyle Hidden -RedirectStandardOutput (Join-Path $consoleLogDir 'zcode-startup.log') -RedirectStandardError (Join-Path $consoleLogDir 'zcode-startup-error.log')
     }
-    & node (Join-Path $PSScriptRoot 'console.js')
-    exit $LASTEXITCODE
+    # 运行中异常退出(未捕获异常、内存耗尽)时自动重启:原生会话留在 zcode 里继续跑,控制台重启后重新订阅,原因记在 data/console-errors.log。
+    # 启动 5 秒内就退出属于启动失败(端口被占、data/ 文件损坏),不重启;5 分钟内最多自动重启 5 次,避免反复崩溃刷屏。
+    $restarts = @()
+    while ($true) {
+        $startedAt = Get-Date
+        & node (Join-Path $PSScriptRoot 'console.js')
+        $consoleExit = $LASTEXITCODE
+        if ($consoleExit -eq 0 -or ((Get-Date) - $startedAt).TotalSeconds -lt 5) { break }
+        $restarts = @($restarts | Where-Object { ((Get-Date) - $_).TotalMinutes -lt 5 }) + (Get-Date)
+        if ($restarts.Count -gt 5) { Write-Host '控制台 5 分钟内异常退出超过 5 次，已停止自动重启；详情见 data/console-errors.log。'; break }
+        Write-Host ('控制台异常退出（退出码 ' + $consoleExit + '），2 秒后自动重启；zcode 里的会话不受影响。')
+        Start-Sleep -Seconds 2
+    }
+    exit $consoleExit
 } catch {
     Write-Host ('启动失败：' + $_.Exception.Message)
     try {

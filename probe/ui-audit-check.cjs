@@ -402,6 +402,7 @@ module.exports = async page => {
       };
       const clearFailure = () => { failedUploads.delete(c.id); refreshCardShell(c); };
       try {
+        window.confirm = () => true; // 夹具题没有题面:派发前的「题面为空」确认不在本用例范围内,不放行会永远等不到 PUT
         const pending = doDispatch(c);
         while (!releaseVariant) await new Promise(resolve => setTimeout(resolve, 0));
         await uploadFiles(c, [new File(['late'], 'late.zip')]);

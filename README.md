@@ -128,16 +128,17 @@ probe/            已验证探针（事件捕获/SQLite 写库/API 冒烟/E2E/�
 
 ```powershell
 node --check console.js; Get-ChildItem server/*.js, web/*.js | ForEach-Object { node --check $_.FullName }
-node --test probe/regression-test.cjs probe/brain-check.cjs probe/desktop-client-test.cjs probe/remote-cli-test.cjs
-node --test probe/archive-test.cjs probe/mcp-test.cjs
+node probe/run-tests.cjs
 python -I -B probe/zcode-bridge-check.py
 node probe/ui-check-run.cjs
 node --expose-gc probe/memory-check.cjs
 node probe/performance-check.cjs
 node probe/ui-performance-check.cjs
 node probe/load-check.cjs
+node probe/stream-load-check.cjs
 ```
 
+- `run-tests.cjs`：并行跑全部离线测试（约 11 秒）。主回归 `regression-test.cjs` 按 `CTF_TEST_SHARD` 拆成多份各占一个进程，其余测试文件各一个进程；单个进程超过 3 分钟按失败处理。仍可用 `node --test probe/<文件>` 单独跑某个文件。
 - `regression-test.cjs`：REST、调度并发、RPC 断开、状态与日志重试、流式候选/确认协议、模板升级、附件身份与路径边界、自定义字段合并、SQLite 写入范围。
 - `regex-check.cjs`：由主回归调用，也可单独执行；在有父进程超时的隔离进程中验证恶意正则中断、跨会话停用、告警与配置恢复。浏览器驱动另运行 `ui-regex-check.cjs` 检查后台高亮、页面响应和过期结果。
 - `brain-check.cjs`：模块引用、验旗工具契约、native 环境巡检。
@@ -147,7 +148,8 @@ node probe/load-check.cjs
 - `performance-check.cjs`：真实控制台/桥接代码配合合成原生服务，对比 `da99a78` 与工作区的 1/4/16 并发续喂；不调用真实模型。
 - `ui-performance-check.cjs`：隔离浏览器对比 80/500/1,000 卡片的状态事件、文本增量和状态刷新；不读取题目现场。
 - `load-check.cjs`：5,000 卡片调度、512 静默会话、64 路共 64,000 次日志增量、磁盘故障恢复及 16 个并发 HTTP 读者。可传入旧版本源码目录或 Git 版本比较；数据和边界见[高负载审计](docs/audit-2026-11-09-high-load.md)。
-- 浏览器回归：`node probe/ui-check-run.cjs`（零依赖驱动自起服务，依次跑 `ui-check.js`、`ui-audit`、项目/维护/派发/接入(MCP)/设置(下拉、flag 标签与自动保存)/正则/工作区/提醒/输出/布局/归档/比赛专项，覆盖 320–1920px 布局/主题/竞态/令牌/终端内存上限，截图写 `output/playwright/`；`--mcp-only` 等参数可只跑单个专项）。
+- `stream-load-check.cjs`：多路流式输出的两处开销。桥接部分用真实 `DesktopClient` 经真实调试连接对接一个替身渲染页，核对每个会话收到的文本与发出的完全一致、顺序与回合边界不变、增量确实被合并；页面部分用真实页面对接隔离服务，40 张卡片 12 路在流、CPU 降速 4 倍，核对每条增量到达页面、收起的预览不逐帧重排。约 20 秒，不需要桌面和模型。
+- 浏览器回归：`node probe/ui-check-run.cjs`（零依赖驱动自起服务，各专项各开一页并行跑、约 20 秒，单项超过 2 分钟按失败处理；包括 `ui-check.js`、`ui-audit`、项目/维护/派发/接入(MCP)/设置(下拉、flag 标签与自动保存)/正则/工作区/提醒/输出/布局/归档/比赛专项，覆盖 320–1920px 布局/主题/竞态/令牌/终端内存上限，截图写 `output/playwright/`；`--mcp-only` 等参数可只跑单个专项）。
 
 需要真实桌面或 app-server 的协议诊断（不属于自动回归）：
 

@@ -6,6 +6,9 @@ function restoreWorkflow(c) {
     if (c.flag) { c.flag = null; c.status = 'review'; }
     c.pendingAction = null;
   }
+  // 已确认 flag 的题目里,旧版本记下的正文误报(占位符/省略/拼接)重启时清掉,不再占着「待确认」;
+  // 未解出的题一条不动:候选没有记录来源,带这些字符的也可能是 FLAG: 行报上来的真值,留给操作员判定
+  if (c.flag) c.candidates = c.candidates.filter(x => x.verdict !== 'pending' || !isProseFlag(String(x.value)));
   c.solveMs = Math.max(0, Number(c.solveMs) || 0);
   c.solveStartedAt = null; // Last persisted checkpoint excludes unobserved downtime after a crash.
   c.verdictRevision = Number(c.verdictRevision) || 0;
@@ -83,7 +86,7 @@ function applyVerdict(c, body) {
     return;
   }
   const previous = { candidates: c.candidates.map(x => ({ ...x })), flag: c.flag, pendingAction: c.pendingAction,
-    verdictRevision: c.verdictRevision, wpFed: c.wpFed, status: c.status, solveMs: c.solveMs, solveStartedAt: c.solveStartedAt };
+    verdictRevision: c.verdictRevision, wpFed: c.wpFed, status: c.status, solveMs: c.solveMs, solveStartedAt: c.solveStartedAt, flaggedAt: c.flaggedAt };
   const priorAction = c.pendingAction, priorRevision = priorAction?.revision;
   c.verdictRevision = (c.verdictRevision || 0) + 1;
   candidate.verdict = next;
@@ -170,13 +173,13 @@ function autoWriteup(c) {
 1. 在本题目录写 writeup.md（本题目录绝对路径：${remoteDirText}），引用原始证据路径、关键命令和最终验证；无法复现的部分明确标注。
 2. 新增 exp/payload/解题脚本仅放本题 artifacts/，不要搬动、删除或覆盖原始附件与已有工件；关键结论同步写 artifacts/notes.md。
 3. 不再输出 FLAG: 协议行，不派生子 Agent。
-4. writeup.md 写完后，把它的完整内容原样放进 \`\`\`writeup 围栏代码块输出在回复末尾（控制台据此核验落盘）；最后给一句技术总结。`
+4. writeup.md 写完后，把它的完整内容原样放进四个反引号的 \`\`\`\`writeup 围栏输出在回复末尾，围栏之后只给一句技术总结（控制台据此核验落盘；writeup 正文里的代码块照常用三个反引号）。`
     : `控制台收尾指令：Verified flag 已记录，解题回合已结束。只整理现有证据，不重新扫描或验证。
 本题实际目录：${challengeDir(c)}
 1. 按 brain/prompt-modules/root/05-memory-writeup-env.md，在本题目录写 writeup.md，引用原始证据路径、关键命令和最终验证；无法复现的部分明确标注。
 2. 新增 exp/payload/解题脚本仅放本题 artifacts/，不要搬动、删除或覆盖原始附件与已有工件。
 3. 不再输出 FLAG: 协议行，不派生子 Agent。
-4. writeup.md 写完后，把它的完整内容原样放进 \`\`\`writeup 围栏代码块输出在回复末尾（控制台据此核验落盘）；最后给一句技术总结。`;
+4. writeup.md 写完后，把它的完整内容原样放进四个反引号的 \`\`\`\`writeup 围栏输出在回复末尾，围栏之后只给一句技术总结（控制台据此核验落盘；writeup 正文里的代码块照常用三个反引号）。`;
   action.inputId ||= 'ctf-ops-' + rid(24);
   action.prompt = prompt + `\n<!-- ctf-ops-action:${action.inputId} -->`;
   action.status = 'sending'; action.attemptedAt = now(); delete action.completedAt;
@@ -200,22 +203,36 @@ function autoWriteup(c) {
     });
 }
 
-// 收尾回合结束后的落盘核验(2026-11 实战教训:remote 会话把 writeup 写到远端,sent 但本地永远没有文件):
-// 本地 writeup.md 已存在则通过;不存在时从回复尾部的 ```writeup 围栏兜底落盘;两者皆无则把收尾指令
-// 标记为 failed,操作员用已有的「重试发送」闭环,而不是等导出 WP 时才发现缺文件
+// 取回复里最后一个 writeup 围栏的内容。收尾指令要求四个反引号的围栏:正文里三个反引号的代码块关不掉它,
+// 取其后第一个等长(或更长)的收尾。模型仍用三个反引号时,围栏和正文代码块同形,取其后最后一个独占一行的 ```
+// (按第一个 ``` 截断会只存下第一段代码块之前的内容,还被当成落盘成功)。
+// 围栏可以带缩进(模型常把它缩在编号条目下面),但要独占一行。
 function extractWriteupBlock(text) {
-  const matches = [...String(text || '').matchAll(/```[ \t]*writeup[ \t]*\r?\n([\s\S]*?)```/g)];
-  const last = matches.at(-1);
-  return last ? last[1].replace(/\r\n/g, '\n').trim() + '\n' : '';
+  text = String(text || '');
+  const opener = [...text.matchAll(/(?:^|\n)[ \t]*(`{3,})[ \t]*writeup[ \t]*\r?\n/g)].at(-1);
+  if (!opener) return '';
+  const body = text.slice(opener.index + opener[0].length - 1); // keep the opener's newline: an empty body closes right after it
+  const fences = [...body.matchAll(new RegExp('\\n[ \\t]*`{' + opener[1].length + ',}[ \\t]*(?=\\r?\\n|$)', 'g'))];
+  const close = opener[1].length > 3 ? fences[0] : fences.at(-1);
+  const content = close ? body.slice(0, close.index).replace(/\r\n/g, '\n').trim() : '';
+  return content ? content + '\n' : ''; // 空围栏不算 writeup:否则会落一个只有换行的 writeup.md 并记为成功
 }
-function verifyWriteupArtifact(c, s) {
-  const action = c.pendingAction;
-  if (!action || action.kind !== 'writeup') return;
+// 收尾回合结束后的落盘核验(2026-11 实战教训:remote 会话把 writeup 写到远端,sent 但本地永远没有文件):
+// 本轮写出的 writeup 已在则通过;没有时从回复尾部的 writeup 围栏兜底落盘;两者皆无则把收尾指令
+// 标记为 failed,操作员用已有的「重试发送」闭环,而不是等导出 WP 时才发现缺文件
+function verifyWriteupArtifact(c, action, reply) {
+  if (challengeById(c.id) !== c || c.pendingAction !== action || action.kind !== 'writeup') return;
   try {
     const file = checkedTaskWrite(c, 'writeup.md');
-    if (fs.existsSync(file)) return;
-    const text = extractWriteupBlock(s.rb.tail(Math.min(s.rb.cap, 200000)));
+    // 与导出 WP 同一套查找(题目录根 / artifacts/remote-* / artifacts);只认本次收尾之后写的:
+    // 上一轮(改判、重派前)留下的旧 writeup 不能冒充这一轮的
+    const found = findWriteup(checkedTaskDir(c));
+    if (found && fs.statSync(found).mtimeMs >= (action.attemptedAt || 0) - 2000) return;
+    const text = extractWriteupBlock(reply);
     if (!text) {
+      // 旧 writeup 还在、这轮也没给围栏:保留旧文件,不误报失败。
+      // ponytail: 题目录根的旧文件优先于 artifacts/remote-* 里本轮拉回的新文件(与导出同一顺序);两轮收尾且第二轮没给围栏时导出的是旧稿,真遇到再按修改时间挑
+      if (found) return;
       action.status = 'failed'; action.error = 'writeup.md 未落盘，回复中也没有 ```writeup 代码块；可点「重试发送」重新收尾，或人工保存';
       delete action.completedAt;
       addTimeline(c, 'writeup-missing', 'writeup.md 未落盘且回复无 writeup 围栏');
@@ -305,6 +322,7 @@ function appendDelta(c, delta, partId, origin, separator = false) {
   // Only actual parent output can acknowledge the next parent prompt.
   if (!agent && !separator) { delete s.awaitingTurnStart; s.eventCount = (s.eventCount || 0) + 1; }
   s.seenEventAt = now();
+  if (!separator) s.workSeen = true; // 子 Agent 的文字不经过 touchSession,同样算已经在干活
   startSolve(c, s);
   s.rb.push(delta);
   s.lastOutputChar = delta.slice(-1);
@@ -446,8 +464,17 @@ function turnCompleted(c, payload) {
   pushLine(c, line);
   flushLogBuf(c); // 回合边界立即落盘:崩溃恢复时日志完整到回合末尾
   if (s.turnPurpose === 'writeup' && c.pendingAction?.kind === 'writeup') {
-    c.pendingAction.completedAt = now();
-    verifyWriteupArtifact(c, s);
+    const action = c.pendingAction, tail = s.rb.tail(Math.min(s.rb.cap, 200000)), ex = remoteExecutors.get(executorIdOf(c));
+    // 只看本次收尾指令之后的输出:缓冲里还留着上一轮收尾回复的围栏,不能当成这一轮的。
+    // 指令回显带着本次的 inputId;回显不在缓冲里(回复超长、控制台重启过)时退回整段尾部
+    const from = action.inputId ? tail.lastIndexOf('ctf-ops-action:' + action.inputId) : -1;
+    const reply = from < 0 ? tail : tail.slice(from);
+    action.completedAt = now();
+    // 远程写的 writeup 要等产物拉回本机才看得到:拉完再核验,否则每次都误判成未落盘。
+    // 原生远程题上一回合结束时发起的拉取可能还没完,它早于本轮的 writeup:等它结束后再拉一次,不拿它的结果下结论
+    if (ex) Promise.resolve(c.remoteSession?.native ? artifactPulls.get(c.id) : null).then(() => pullRemoteArtifacts(c, ex))
+      .then(() => verifyWriteupArtifact(c, action, reply));
+    else verifyWriteupArtifact(c, action, reply);
   }
   s.turnPurpose = null;
   if (['running', 'solved', 'review'].includes(c.status)) setStatus(c, idleStatus(c), 'turn-completed');
@@ -456,32 +483,40 @@ function turnCompleted(c, payload) {
   pump(); // 有槽位空出则出队下一个
 }
 
-const touchSession = sid => {
+// boundary:回合开始/结束这类确认事件。它们证明连接是通的,但不代表模型或工具已经在干活(见 armStartupWatch)。
+// opening:其中「回合已开始」的确认。child:子 Agent 的活动信号,算动静,但不计入主回合的事件数(送达判断只认主回合)
+const touchSession = (sid, boundary = false, opening = false, child = false) => {
   const s = sessions.get(sid);
   if (!s) return;
-  s.seenEventAt = now(); s.eventCount = (s.eventCount || 0) + 1;
+  s.seenEventAt = now(); if (!child) s.eventCount = (s.eventCount || 0) + 1;
+  if (!boundary) s.workSeen = true;
   const c = challengeBySession(sid); if (!c) return;
   if (s.connectionLost && zc.desktop && !zc.down) delete s.connectionLost; // An event through the live connection proves it.
   if (s.unpersisted) { delete s.unpersisted; indexer.updateTask(c); }
   startSolve(c, s);
-  if (s.stall) { s.stall = null; sseSend({ type: 'stall', challengeId: c.id, data: null }); }
+  // 卡片上的「最近活动」:工具调用、推理这类不出文字的事件,每 3 秒最多推一条(文字增量本身就是活动信号)
+  // 确认事件不推:只收到确认时卡片不该显示「处理中」
+  if (!boundary && s.turnOpen && now() - (s.aliveSentAt || 0) >= 3000) { s.aliveSentAt = now(); sseSend({ type: 'alive', challengeId: c.id }); }
+  // 迟到的「回合已开始」不撤「疑似未启动」:它之后仍可能什么都不做,而启动检查只有一次,撤掉就只剩 5 分钟后不带重派按钮的提醒
+  if (s.stall && !(opening && s.stall.kind === 'startup')) { s.stall = null; sseSend({ type: 'stall', challengeId: c.id, data: null }); }
 };
 const STALL_SILENT_MS = 5 * 60000;
 function setStall(c, s, kind) {
-  if (s.stall?.kind === kind) return;
+  // 「派发后无输出」比「5 分钟无事件」更具体(卡片上带「停止并重派」),不被后者顶掉
+  if (s.stall?.kind === kind || (kind === 'silent' && s.stall?.kind === 'startup')) return;
   s.stall = { kind, since: s.seenEventAt };
   sseSend({ type: 'stall', challengeId: c.id, data: s.stall });
 }
 
-// 派发后 90 秒无任何输出 → startup stall:比 5 分钟 silent 扫描更早介入,
-// 给操作员卡片上的「重派」入口(2026-11 实战:决赛-ColdChain 派发后 16 分钟零事件,
-// 期间没有任何告警,操作员只能肉眼发现后手动停止再重建卡片)
+// 派发后 90 秒没有任何文字输出、也没有工具或推理活动 → startup stall:比 5 分钟 silent 扫描更早介入,
+// 给操作员卡片上的「重派」入口。只收到「回合已开始」的确认不算数:2026-11 决赛-ColdChain 派发后 16 分钟
+// 没有一行输出,解题计时却从派发那一刻就在走,说明至少收到过一条事件;按事件条数判断时这种情况不会提醒
 const STARTUP_WATCH_MS = 90000;
 function armStartupWatch(c, delayMs = STARTUP_WATCH_MS) {
   const sid = c.sessionId;
   setTimeout(() => {
     const s = sessions.get(sid);
-    if (!s || !s.turnOpen || s.eventCount || challengeById(c.id) !== c || c.sessionId !== sid
+    if (!s || !s.turnOpen || s.workSeen || challengeById(c.id) !== c || c.sessionId !== sid
       || c.status !== 'running' || starting.has(c.id) || stopping.has(c.id)) return;
     setStall(c, s, 'startup');
     addTimeline(c, 'dispatch-stalled', `派发后 ${Math.round(STARTUP_WATCH_MS / 1000)} 秒无任何输出，疑似未启动`);
@@ -516,12 +551,13 @@ zc.notifyHandler = j => {
     || (j.method === 'state.updated' && p.reason === 'prompt_failed')
     || (j.method === 'computer-use/operation-event' && p.kind === 'turn-failed');
   if (failed && s?.awaitingTurnStart === s?.turnGeneration && starting.has(s?.challengeId)) return;
-  if (s && !ending && ((j.method === 'session/event' && (/tool/i.test(p.type || '') || p.type === 'activity'))
+  if (s && !ending && ((j.method === 'session/event' && (/tool/i.test(p.type || '') || (p.type === 'activity' && !p.agent)))
     || (j.method === 'computer-use/operation-event' && p.kind))) delete s.awaitingTurnStart;
   if (j.method === 'session/event') {
     const c = challengeBySession(p.sessionId); if (!c) return;
     if (p.type === 'settings') { if (s) delete s.nativeSettings; return; } // Changed elsewhere: the next send re-reads.
-    if (!publicAgent(p.agent)) touchSession(p.sessionId);
+    if (!publicAgent(p.agent)) touchSession(p.sessionId, /^turn\./.test(p.type || ''), p.type === 'turn.started');
+    else if (p.type === 'activity') touchSession(p.sessionId, false, false, true); // 子 Agent 在跑工具或推理:不出文字也不是静默
     if (p.type === 'model.streaming') {
       const pl = p.payload || {};
       // Current runtimes identify each speech segment by assistantMessageId (not partId); either key must start a new section.
@@ -537,7 +573,7 @@ zc.notifyHandler = j => {
   }
   if (j.method === 'state.updated' && p.sessionId) {
     const c = challengeBySession(p.sessionId); if (!c) return;
-    touchSession(p.sessionId);
+    touchSession(p.sessionId, /^prompt_/.test(p.reason || ''), p.reason === 'prompt_started');
     if (p.reason === 'prompt_started') turnStarted(c);
     else if (p.reason === 'prompt_completed') turnCompleted(c, null);
     else if (p.reason === 'prompt_failed') turnFailed(c, p);
@@ -545,7 +581,7 @@ zc.notifyHandler = j => {
   }
   if (j.method === 'computer-use/operation-event' && p.sessionId) {
     const c = challengeBySession(p.sessionId); if (!c) return;
-    touchSession(p.sessionId);
+    touchSession(p.sessionId, /^turn-/.test(p.kind || ''), p.kind === 'turn-started');
     if (p.kind === 'turn-started') turnStarted(c);
     else if (p.kind === 'turn-completed') turnCompleted(c, null);
     else if (p.kind === 'turn-failed') turnFailed(c, p);

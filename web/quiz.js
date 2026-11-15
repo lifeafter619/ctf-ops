@@ -34,7 +34,7 @@ function quizEvent(m) {
   if (m.item) {
     const index = QUIZ.items.findIndex(item => item.id === m.item.id);
     if (index >= 0 && QUIZ.items[index].status === 'running' && m.item.status !== 'running' && soundOn) beep();
-    if (index < 0) QUIZ.items.push(m.item); else QUIZ.items[index] = m.item;
+    if (index < 0) QUIZ.items.push(m.item); else if ((m.item.rev || 0) >= (QUIZ.items[index].rev || 0)) QUIZ.items[index] = m.item;
   }
   renderQuiz();
 }

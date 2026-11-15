@@ -126,15 +126,19 @@ async (page) => {
     const c = ST.challenges[1], t = ensureTerm(c), live = els.get(c.id).querySelector('.term-h .live');
     t.open = false; t.items = []; t.inited = false;
     await new Promise(requestAnimationFrame);
-    const observer = new MutationObserver(() => {});
+    let delivered = 0; // records already handed to the callback no longer show up in takeRecords()
+    const observer = new MutationObserver(records => { delivered += records.length; });
     observer.observe(live, { childList: true, characterData: true, subtree: true });
     for (let i = 0; i < 200; i++) termAppend(c, 'preview-' + i + '\n');
     const immediateWrites = observer.takeRecords().length;
-    await new Promise(requestAnimationFrame);
+    // 等到这一批真的写完(负载高时定时器可能晚到),而不是固定睡一段时间
+    for (const deadline = performance.now() + 5000; previewTimer && performance.now() < deadline;) await new Promise(resolve => setTimeout(resolve, 20));
+    await new Promise(resolve => setTimeout(resolve, 0)); // let the observer deliver
+    const batchedWrites = delivered + observer.takeRecords().length;
     observer.disconnect();
-    return { immediateWrites, preview: live.textContent, text: t.items.map(item => item.s || '').join('') };
+    return { immediateWrites, batchedWrites, preview: live.textContent, text: t.items.map(item => item.s || '').join('') };
   });
-  check(previewBurst.immediateWrites <= 1, 'closed terminal previews must batch a stream burst into one frame');
+  check(previewBurst.immediateWrites === 0 && previewBurst.batchedWrites === 1, 'closed terminal previews must batch a stream burst into one write per interval: ' + JSON.stringify([previewBurst.immediateWrites, previewBurst.batchedWrites, previewBurst.preview]));
   check(previewBurst.preview === 'preview-199' && previewBurst.text.includes('preview-0\n'), 'batched previews must keep the latest line and every buffered delta');
   const bounded = await page.evaluate(async () => {
     const c = ST.challenges[1], t = ensureTerm(c); c.logTail = ''; t.items = []; t.inited = false; t.open = false;

@@ -43,7 +43,8 @@ startupRemoteExecutors(); // config.executors → RemoteCliExecutor 实例(含�
 server.on('error', e => {
   console.error('[fatal] 监听失败:', e.message);
   if (e.code === 'EADDRINUSE') console.error(`端口 ${store.config.port} 已被占用 —— 可能已有一份控制台在运行;改 data/config.json 的 port 或结束占用进程后重启`);
-  try { stopExecutors(); flushState(); } catch {}
+  // 端口被占说明已有一份控制台在运行、data/ 归它所有:这里不落盘,否则会用刚读入的旧状态盖掉它刚保存的内容
+  try { stopExecutors(); if (e.code !== 'EADDRINUSE') flushState(); } catch {}
   process.exit(1);
 });
 server.listen(store.config.port, '0.0.0.0', () => {
@@ -72,11 +73,19 @@ for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, () => {
 });
 // 崩溃兜底:未捕获异常先同步落盘状态再退出(防丢最后 500ms 的防抖数据);
 // 未处理的 rejection 只记录不退出——单点失败不该带走整场 CTF 的控制台
+// 两种情况都写进 data/console-errors.log:窗口关掉或自动重启之后,仍然查得到当时出了什么事
+const asError = e => e && e.stack ? e : new Error(String(e && e.message || e));
 process.on('uncaughtException', e => {
   console.error('[fatal] 未捕获异常:', e && e.stack || e);
+  try { logFailure('控制台异常退出（未捕获异常）', asError(e)); } catch {}
   try { stopExecutors(); flushAllLogs(true); flushState(); } catch {}
-  process.exit(1);
+  process.exit(1); // 非零退出码:启动脚本据此自动重启(start-console.ps1)
 });
+let rejectionLoggedAt = 0;
 process.on('unhandledRejection', e => {
   console.error('[warn] 未处理的 rejection:', e && (e.stack || e.message) || e);
+  // 每 10 秒最多记一条:同一个缺陷反复触发时不让同步写盘拖慢事件循环
+  if (now() - rejectionLoggedAt < 10000) return;
+  rejectionLoggedAt = now();
+  try { logFailure('未处理的 rejection（控制台继续运行）', asError(e)); } catch {}
 });

@@ -83,6 +83,8 @@ async function stateResponse(req, res, m, urlObj) {
         index === messages.length - 1 || messages[index + 1].id > o.logOffset - o.logTail.length);
     } catch (e) { o.logTail = ''; o.logError = '日志读取失败: ' + e.message; }
     o.stall = (s?.turnOpen && s.stall) || null; // 显式 null:错过 SSE 清除事件的浏览器也能在刷新时清掉
+    // 卡片「最近活动」的起点。给相对时长而不是时间戳:浏览器可能在另一台机器上,时钟不必与本机一致
+    o.quietMs = s?.turnOpen ? Math.max(0, now() - s.seenEventAt) : null;
     if (s?.logError) o.logError = s.logError;
     const issue = logIssues.get(c.id);
     if (issue?.errors.size) o.logWriteError = [...issue.errors].join('; ');

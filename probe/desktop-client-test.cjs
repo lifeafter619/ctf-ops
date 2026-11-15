@@ -71,6 +71,50 @@ test('public stream events forward only the fields the console reads', async () 
   assert.deepEqual([created, disposed], [2, 1], 'refresh recreates the listener after a runtime resume');
 });
 
+test('token deltas are joined per speech segment and never reordered around other events', async () => {
+  let listener, clock = 1000;
+  const events = [], timers = [];
+  const bridge = await bridgeFixture({}, true, { onDynamicSessionEvent: () => callback => { listener = callback; return { dispose() {} }; }, stopSessionRuntime: async () => ({}) },
+    { fixtureBinding: raw => events.push(JSON.parse(raw).params), Date: { now: () => clock }, setTimeout: fn => timers.push(fn) });
+  await bridge.request({ method: 'session/subscribe', params: { sessionId: 'sess_batch' }, workspace: { workspacePath: 'C:/fixture' } });
+  const delta = (text, id = 'msg_1') => listener({ type: 'session.event', event: { type: 'model.streaming', payload: { kind: 'text_delta', delta: text, assistantMessageId: id } } });
+  const texts = () => events.filter(e => e.type === 'model.streaming').map(e => e.payload.delta);
+  const leases = timers.length; // the bridge's own lease timers
+  delta('a');
+  assert.deepEqual(texts(), ['a'], 'the first token is not delayed');
+  delta('b'); delta('c'); delta('d');
+  assert.deepEqual(texts(), ['a'], 'tokens inside the window wait');
+  assert.equal(timers.length - leases, 1, 'one trailing timer covers the window');
+  clock += 100; delta('e');
+  assert.deepEqual(texts(), ['a', 'bcde'], 'elapsed time flushes without relying on the timer');
+  delta('f'); delta('g', 'msg_2');
+  assert.deepEqual(texts(), ['a', 'bcde', 'f'], 'a new speech segment flushes the previous one');
+  listener({ type: 'session.event', event: { type: 'turn.completed', payload: { duration: 5 } } });
+  assert.deepEqual(events.map(e => e.type === 'model.streaming' ? e.payload.delta : e.type), ['a', 'bcde', 'f', 'g', 'turn.completed'], 'pending text precedes the turn boundary');
+  assert.equal(events[3].payload.assistantMessageId, 'msg_2');
+  delta('h');
+  listener({ type: 'session.event', event: { type: 'model.streaming', payload: { kind: 'reasoning_delta', delta: 'private thought' } } });
+  assert.deepEqual(events.slice(-2).map(e => e.type === 'model.streaming' ? e.payload.delta : e.type), ['h', 'activity'], 'a forwarded activity signal follows the text that came before it');
+  assert.ok(!JSON.stringify(events).includes('private thought'));
+  // A bookkeeping event that is not forwarded must not end a young batch (a runtime pairing one with every token would
+  // otherwise defeat the batching), but it does release text that has already waited a full window.
+  const usage = () => listener({ type: 'session.event', event: { type: 'session.updated', payload: { usage: { output: 1 } } } });
+  const sentBefore = events.length;
+  delta('i'); usage(); delta('j'); usage();
+  assert.equal(events.length, sentBefore, 'tokens paired with unforwarded events still share one batch');
+  clock += 100; usage();
+  assert.deepEqual(texts().at(-1), 'ij', 'an unforwarded event releases text older than the window');
+  delta('tail'); clock += 1; delta('!'); timers.at(-1)();
+  assert.deepEqual(texts().slice(-2), ['ij', 'tail!'], 'the trailing timer delivers the remainder');
+  delta('x'); delta(undefined);
+  assert.deepEqual(texts().slice(-2), ['x', undefined], 'a delta that cannot be joined is passed through after the pending text');
+  // A stop must not overtake text the renderer has already seen: the console writes its stop line when the stop is answered.
+  delta('y'); delta('z');
+  assert.notEqual(texts().at(-1), 'yz', 'the tail is still waiting on its timer');
+  await bridge.request({ method: 'session/stop', params: { sessionId: 'sess_batch' }, workspace: { workspacePath: 'C:/fixture' } });
+  assert.equal(texts().at(-1), 'yz', 'pending text is delivered before the stop is answered, without the timer');
+});
+
 test('heartbeat loss closes the desktop connection only after sustained silence', async () => {
   const client = new DesktopClient(), realSetInterval = global.setInterval;
   let closed = 0, heartbeat;
@@ -444,10 +488,10 @@ test('native history errors remain errors rather than empty receipts', async () 
 });
 
 test('subagent streams keep their identity and cannot finish their parent turn', async () => {
-  const listeners = new Map(), events = []; let disposed = 0;
+  const listeners = new Map(), events = []; let disposed = 0, clock = 5000;
   const bridge = await bridgeFixture({}, true, { onDynamicSessionEvent: args => listener => {
     listeners.set(args.sessionId, listener); return { dispose() { disposed++; } };
-  } }, { fixtureBinding: raw => events.push(JSON.parse(raw)) });
+  } }, { fixtureBinding: raw => events.push(JSON.parse(raw)), Date: { now: () => clock } });
   const request = { method: 'session/subscribe', params: { sessionId: 'sess_parent' }, workspace: { workspacePath: 'C:/fixture' } };
   await bridge.request(request);
   listeners.get('sess_parent')({ type: 'session.event', event: { type: 'tool.updated', payload: {
@@ -455,6 +499,12 @@ test('subagent streams keep their identity and cannot finish their parent turn',
   } } });
   assert.ok(listeners.has('sess_child'), 'actual child session must be subscribed');
   listeners.get('sess_child')({ type: 'session.event', event: { type: 'model.streaming', payload: { kind: 'text_delta', delta: 'public research', partId: 'part_1', assistantMessageId: 'msg_child_1' } } });
+  // A subagent working without text is still activity: the parent emits nothing meanwhile and the card would read as silent.
+  const childTool = () => listeners.get('sess_child')({ type: 'session.event', event: { type: 'tool.updated', payload: { toolName: 'bash', input: 'private args' } } });
+  childTool();
+  assert.ok(!events.some(e => e.params.type === 'activity' && e.params.agent), 'the signal is limited to one a second across parent and children');
+  clock += 1000; childTool();
+  assert.deepEqual(events.at(-1).params, { type: 'activity', sessionId: 'sess_parent', agent: { id: 'search-1', name: 'search', sessionId: 'sess_child' } });
   listeners.get('sess_child')({ type: 'session.event', event: { type: 'turn.completed', payload: { response: 'private payload' } } });
   const output = events.find(e => e.params.payload?.delta === 'public research');
   assert.equal(output.params.sessionId, 'sess_parent');

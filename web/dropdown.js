@@ -139,6 +139,12 @@ let authVersion = 0;
 let ST = null;                 // /api/state 结果
 const challengesById = new Map();
 const liveRevisions = new Map();
+const beats = new Map();        // cid → { at, textAt }:最近一次收到事件 / 文字的本地时刻,见 updateBeat
+function beat(cid, text) {
+  const entry = beats.get(cid) || {};
+  entry.at = Date.now(); if (text) entry.textAt = entry.at;
+  beats.set(cid, entry);
+}
 const pendingEdits = new Map(), savedEdits = new Map();
 const pendingUploads = new Map(), failedUploads = new Map();
 let activeUploads = 0;

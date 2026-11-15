@@ -208,7 +208,9 @@ async function quizAskDesktop(model, text, images) {
   try {
     await call('session/subscribe', { sessionId: sid, deliveryKind: 'desktop-continuous' }, 15000);
     await call('session/send', { sessionId: sid, content: QUIZ_PROMPT + '\n不要使用任何工具，直接作答。\n\n题目：\n' + (text || '见附图。'),
-      ...(images.length ? { attachments: images.map(file => ({ type: 'image', path: file })) } : {}) }, 30000);
+      // 字段名以 zcode 自己的写法为准(kind / filename / mimeType / localPath):session/send 只认这一种,
+      // 写成 { type, path } 会被整条丢掉且不报错,模型只收到「见附图」三个字
+      ...(images.length ? { attachments: images.map(image => ({ kind: 'image', filename: path.basename(image.file), mimeType: image.type, localPath: image.file })) } : {}) }, 30000);
     await ended; finished = true;
     const reply = turn.text.trim();
     if (!reply) throw new Error('模型没有返回文字内容');
@@ -217,9 +219,10 @@ async function quizAskDesktop(model, text, images) {
     clearTimeout(timer); quizTurns.delete(sid); desktop.socket?.removeEventListener?.('close', dropped);
     // 尽力收尾:没答完的先停掉回合,再释放会话运行时;会话记录留在 zcode 里
     (async () => {
-      if (!finished) await desktop.request('session/stop', { sessionId: sid }, workspace, 10000);
-      await desktop.request('session/close', { sessionId: sid }, workspace, 10000);
-      await desktop.forget(sid);
+      try {
+        if (!finished) await desktop.request('session/stop', { sessionId: sid }, workspace, 10000);
+        await desktop.request('session/close', { sessionId: sid }, workspace, 10000);
+      } finally { await desktop.forget(sid); } // 停止或关闭失败也要退订,否则监听器和映射一直留在桌面里
     })().catch(() => {});
   }
 }
@@ -229,7 +232,7 @@ async function quizRun(item) {
     const channel = (await quizChannels()).find(value => value.providerId === item.model.providerId), spec = channel?.models.find(entry => entry.id === item.model.modelId);
     if (!spec) throw new Error('所选渠道或模型已不可用，请重新选择模型');
     const files = item.images.map(image => path.join(QUIZ_DIR, image.file));
-    item.reply = channel.via === 'zcode' ? await quizAskDesktop(item.model, item.text, files)
+    item.reply = channel.via === 'zcode' ? await quizAskDesktop(item.model, item.text, item.images.map((image, index) => ({ file: files[index], type: image.type })))
       : await quizAsk(channel, item.model.modelId, quizLevelParams(spec.map, item.model.reasoningLevel), item.text,
         item.images.map((image, index) => ({ type: image.type, data: fs.readFileSync(files[index]).toString('base64') })));
     item.answers = parseQuizAnswers(item.reply); item.status = 'done'; item.error = '';
@@ -237,7 +240,7 @@ async function quizRun(item) {
     item.status = 'failed';
     item.error = error.name === 'TimeoutError' ? '模型 5 分钟内没有答复' : String(error.cause?.message || error.message).slice(0, 400);
   }
-  item.ms = now() - started;
+  item.ms = now() - started; item.rev = (item.rev || 0) + 1;
   if (!quizStore().items.includes(item)) return; // 作答期间已被删除
   quizSave(); sseSend({ type: 'quiz', item });
 }
@@ -245,7 +248,8 @@ async function quizRun(item) {
 async function quizBegin(item) {
   const model = quizModel(await quizChannels());
   if (!model) throw httpError(503, '没有可用的模型渠道：请连接 zcode 桌面（Start Plan 等账号渠道经它作答），或在 zcode 里添加带 API Key 的渠道');
-  Object.assign(item, { model, status: 'running', reply: '', answers: [], error: '', ms: 0 });
+  // rev:页面据此丢弃晚到的旧快照(发题的 HTTP 应答可能比「已失败」的 SSE 事件晚到)
+  Object.assign(item, { model, status: 'running', reply: '', answers: [], error: '', ms: 0, rev: (item.rev || 0) + 1 });
   quizSave(); sseSend({ type: 'quiz', item });
 }
 
@@ -257,7 +261,7 @@ route('GET', /^\/api\/quiz$/, async (req, res) => {
       models: models.map(({ id, levels, image }) => ({ id, levels, image })) })) });
 });
 route('POST', /^\/api\/quiz$/, async (req, res, m, urlObj) => {
-  const buffer = await readBody(req, 48 * 1024 * 1024); // 截图以 base64 随请求体提交
+  const buffer = await readBody(req, Math.ceil(QUIZ_MAX_IMAGES * QUIZ_MAX_IMAGE_BYTES * 4 / 3) + 1048576); // 截图以 base64 随请求体提交:上限按「张数 × 单张」算
   if (!checkToken(req, urlObj)) throw httpError(401, '未授权：token 已失效');
   let body; try { body = JSON.parse(buffer.toString('utf8')); } catch { throw httpError(400, 'JSON 解析失败'); }
   if (!body || typeof body !== 'object' || Array.isArray(body)) throw httpError(400, '请求体必须为 JSON 对象');
@@ -319,7 +323,8 @@ route('PUT', /^\/api\/quiz\/model$/, async (req, res) => {
   if (body.reasoningLevel !== undefined && !spec.levels.includes(body.reasoningLevel))
     throw httpError(400, spec.levels.length ? `该模型在 zcode 里支持的思考档位：${spec.levels.join(' / ')}` : '该模型在 zcode 里没有可选的思考档位');
   // 账号渠道多记几项:桌面没连上时仍能认出这个选择(见 quizChannels)
-  store.config = { ...store.config, quizModel: channel.via === 'zcode' ? { ...next, via: 'zcode', providerName: channel.providerName, image: spec.image } : next };
+  // 就地改:换掉 store.config 对象会让进行中的派发预检误判「配置已改变」而失败
+  store.config.quizModel = channel.via === 'zcode' ? { ...next, via: 'zcode', providerName: channel.providerName, image: spec.image } : next;
   const model = quizModel(channels); // 换模型后原档位不再支持时,这里已落到该模型的默认档
   saveConfig(); sseSend({ type: 'quiz', model });
   json(res, 200, { ok: true, model });

@@ -1,6 +1,13 @@
 'use strict';
 const assert = require('node:assert/strict');
-const { test } = require('node:test');
+const { test: nodeTest } = require('node:test');
+// 同一文件里的用例串行执行。probe/run-tests.cjs 起多个进程,各带 CTF_TEST_SHARD=i/n 只登记第 i 份,并行跑完整个文件;
+// 不带该变量(直接 node --test 本文件)时登记全部用例。用例彼此独立:各自的 harness()、临时目录和端口
+const [shard, shards] = (process.env.CTF_TEST_SHARD || '0/1').split('/').map(Number);
+// 写错或残留的取值(8/8、0/0、x/y)会一个用例都不登记,而 node --test 对空文件照样报通过
+assert.ok(Number.isInteger(shard) && Number.isInteger(shards) && shard >= 0 && shard < shards, 'CTF_TEST_SHARD 需为 i/n 且 0 <= i < n，当前为 ' + process.env.CTF_TEST_SHARD);
+let registered = 0;
+const test = (...args) => { if (registered++ % shards === shard) nodeTest(...args); };
 const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
@@ -13,7 +20,7 @@ const { DatabaseSync } = require('node:sqlite');
 // Run the real server code against temporary files and a local protocol stub.
 function harness(t, options = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ctf-console-test-'));
-  fs.cpSync(path.join(__dirname, '..', 'remote'), path.join(root, 'remote'), { recursive: true });
+  fs.cpSync(path.join(__dirname, '..', 'remote'), path.join(root, 'remote'), { recursive: true, filter: source => !source.endsWith('__pycache__') });
   fs.copyFileSync(path.join(__dirname, '..', 'upload-hash.js'), path.join(root, 'upload-hash.js'));
   fs.copyFileSync(path.join(__dirname, '..', 'console.html'), path.join(root, 'console.html'));
   fs.cpSync(path.join(__dirname, '..', 'web'), path.join(root, 'web'), { recursive: true });
@@ -65,7 +72,7 @@ function harness(t, options = {}) {
     clearTimeout, setInterval: (fn, ms) => { intervals.set(ms, fn); return 0; }, clearInterval,
   });
   // Baseline comparisons (performance-check, load-check) evaluate older sources that predate some of these names.
-  const exported = 'store zc ZcClient RingBuf sessions queue pump indexer server INDEX_REQUIRED_COLS T_GLOBAL SEARCH_POLICY DEFAULT_TEMPLATES renderPrompt precheckModel makeFlagWindow newChallenge mirrorMeta dispatchChallenge stopChallenge feedChallenge turnStarted turnCompleted appendDelta flushAllLogs setStatus reconcile correctStaleRunning sseClients sseSend autoWriteup nativeWorkspace pauseNativeSessions killOrphanAppServer sidIndex challengeBySession RemoteCliExecutor remoteExecutors executorIdOf startupRemoteExecutors cleanupCancelledUploads parseQuizAnswers quizChannels quizLevelParams armStartupWatch verifyWriteupArtifact extractWriteupBlock sanitizeTitle remoteSafeNameOk'.split(' ');
+  const exported = 'store zc ZcClient RingBuf sessions queue pump indexer server INDEX_REQUIRED_COLS T_GLOBAL SEARCH_POLICY DEFAULT_TEMPLATES renderPrompt precheckModel makeFlagWindow newChallenge mirrorMeta dispatchChallenge stopChallenge feedChallenge turnStarted turnCompleted appendDelta flushAllLogs setStatus reconcile correctStaleRunning sseClients sseSend autoWriteup nativeWorkspace pauseNativeSessions killOrphanAppServer sidIndex challengeBySession RemoteCliExecutor remoteExecutors executorIdOf startupRemoteExecutors cleanupCancelledUploads parseQuizAnswers quizChannels quizLevelParams armStartupWatch verifyWriteupArtifact extractWriteupBlock sanitizeTitle remoteSafeNameOk restoreWorkflow upgradeFactoryTemplates setStall'.split(' ');
   if (!monolith) for (const name of PARTS.slice(0, -1)) vm.runInContext(readPart(name), context, { filename: partFile(repo, name) });
   const app = vm.runInContext(source.slice(0, boundary)
     + `\n({${exported.map(name => `${name}: typeof ${name} === 'undefined' ? undefined : ${name}`).join(', ')}})`, context);
@@ -1774,10 +1781,13 @@ test('state write failures are visible and automatically retried', async t => {
   assert.equal(app.store._save('challenges.json', app.store.challenges), false);
   const failedState = (await api(app, 'GET', '/api/state')).body;
   assert.ok(failedState.persistenceErrors.some(message => message.includes('fixture write denied')));
+  // 500ms 防抖 + 失败后 2 秒重试:用模拟时钟推进,不真等
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   app.store.saveSoon('challenges');
-  await new Promise(resolve => setTimeout(resolve, 550));
+  t.mock.timers.tick(500);
   fail = false;
-  await new Promise(resolve => setTimeout(resolve, 2100));
+  t.mock.timers.tick(2000);
+  t.mock.timers.reset();
   assert.equal(JSON.parse(fs.readFileSync(path.join(app.root, 'data', 'challenges.json'), 'utf8'))[0].id, c.id);
   assert.deepEqual((await api(app, 'GET', '/api/state')).body.persistenceErrors, []);
 });
@@ -2124,7 +2134,12 @@ test('reconciliation keeps terminal statuses when sessions are dead', async t =>
   const solved = app.add('won-then-restart'); solved.sessionId = 'sess_won'; solved.status = 'solved'; solved.flag = 'flag{won}';
   const running = app.add('lost-mid-turn'); running.sessionId = 'sess_lost'; running.status = 'running';
   const writing = app.add('writeup-mid-turn'); writing.sessionId = 'sess_wp'; writing.status = 'running'; writing.flag = 'flag{wp}';
-  await app.reconcile();
+  // 死会话每张卡重试两次、各等 2.5 秒:用模拟时钟走完,不真等 5 秒
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let settled = false;
+  const done = app.reconcile().finally(() => { settled = true; }); // finally:失败时报错,而不是在下面的循环里空转到超时
+  while (!settled) { t.mock.timers.tick(2500); await tick(); }
+  await done;
   assert.equal(solved.status, 'solved');
   assert.equal(solved.flag, 'flag{won}');
   assert.ok(!solved.timeline.some(e => e.event === 'reconcile-dead'));
@@ -4832,8 +4847,15 @@ test('redispatch drops the previous session from the hot index', async t => {
 test('attachment uploads above the configured limit are rejected without leaving files', async t => {
   const app = harness(t), c = app.add('upload-limit');
   app.store.config.maxUploadMB = 1;
-  const oversize = Buffer.alloc(1024 * 1024 + 1, 0x61);
-  assert.equal((await api(app, 'PUT', '/api/challenges/' + c.id + '/attachments?name=big.bin', oversize)).status, 413);
+  // 只发请求头、声明超限的长度:服务端凭声明当场拒绝并关闭连接,不读正文(真实超限是几个 GB)。
+  // 把正文同时发出去的话,连接可能在应答被读到之前就被重置,并行跑时约八次失败一次
+  if (!app.server.listening) await new Promise(resolve => app.server.listen(0, '127.0.0.1', resolve));
+  const status = await new Promise((resolve, reject) => {
+    const request = http.request({ host: '127.0.0.1', port: app.server.address().port, method: 'PUT', path: '/api/challenges/' + c.id + '/attachments?name=big.bin',
+      headers: { Authorization: 'Bearer ' + app.store.config.token, 'Content-Length': 1024 * 1024 + 1 } }, response => { response.resume(); resolve(response.statusCode); request.destroy(); });
+    request.on('error', reject); request.flushHeaders();
+  });
+  assert.equal(status, 413);
   assert.equal(fs.existsSync(path.join(app.root, 'tasks', c.dir, 'big.bin')), false);
   assert.deepEqual(fs.readdirSync(path.join(app.root, 'tasks', c.dir)).filter(name => name.includes('.upload-')), []);
   assert.equal(c.attachments.length, 0);
@@ -4998,14 +5020,22 @@ test('an uncaught exception flushes state before exiting', t => {
   assert.equal(app.process.exitCode, 1, 'a crash exits non-zero');
   const saved = JSON.parse(fs.readFileSync(path.join(app.root, 'data', 'challenges.json'), 'utf8'));
   assert.ok(saved.some(c => c.dir === 'crash-flush'), 'the debounce window is flushed to disk before exiting');
+  assert.match(fs.readFileSync(path.join(app.root, 'data', 'console-errors.log'), 'utf8'), /未捕获异常[\s\S]*boom/, 'the crash is on record after the window is gone');
+  const rejected = app.handlers.get('unhandledRejection');
+  rejected(new Error('first rejection')); rejected(new Error('second rejection'));
+  const log = fs.readFileSync(path.join(app.root, 'data', 'console-errors.log'), 'utf8');
+  assert.ok(log.includes('first rejection') && !log.includes('second rejection'), 'rejections are recorded, at most one per ten seconds');
 });
 
 test('a listen failure reports the occupied port and exits', t => {
   const app = harness(t);
+  const stateFile = path.join(app.root, 'data', 'challenges.json'), owned = fs.readFileSync(stateFile, 'utf8');
+  app.add('second-instance-must-not-save');
   app.server.emit('error', Object.assign(new Error('listen EADDRINUSE: address already in use'), { code: 'EADDRINUSE' }));
   const text = app.output.map(parts => parts.join(' ')).join('\n');
   assert.match(text, /已被占用/, 'the operator gets an actionable message');
   assert.match(text, new RegExp(String(app.store.config.port)));
+  assert.equal(fs.readFileSync(stateFile, 'utf8'), owned, 'a second instance must not write the state that the running console owns');
   assert.equal(app.process.exitCode, 1);
 });
 
@@ -6678,7 +6708,8 @@ test('account channels such as Start Plan answer theory questions through the zc
     model: { providerId: 'account:zai-start-plan', modelId: 'GLM-5.3-Flash', options: { reasoningLevel: 'high' } } }, 'a read-only session with the level zcode lists for the model');
   assert.equal(subscribe[1].sessionId, 'sess_quiz_1');
   assert.match(send[1].content, /答案：[\s\S]*SSH 默认端口？/);
-  assert.deepEqual(send[1].attachments, [{ type: 'image', path: path.join(quizDir, asked.images[0].file) }], 'screenshots go as zcode image attachments');
+  assert.deepEqual(send[1].attachments, [{ kind: 'image', filename: asked.images[0].file, mimeType: 'image/png', localPath: path.join(quizDir, asked.images[0].file) }],
+    'screenshots use the attachment fields zcode reads (kind / filename / mimeType / localPath); any other shape is dropped silently');
   assert.ok(fs.readFileSync(path.join(quizDir, 'AGENTS.md'), 'utf8').includes('理论题'), 'the session workspace carries its own rules, not the CTF ones');
   await new Promise(resolve => setTimeout(resolve, 20));
   assert.deepEqual(calls.slice(-2).map(call => call[0]), ['session/close', 'forget'], 'the session runtime is released after the answer');
@@ -6715,8 +6746,31 @@ test('placeholder flag echoes never reach the operator', t => {
   const window = app.makeFlagWindow('flag\\{[^}\\s]{1,64}\\}', [], true);
   const values = [...window.feed('题目示例是 flag{...} 和 flag{xxx}，说明文字 flag{你的flag} 与 flag{占位}，真值 flag{abc123_def}\n')].map(hit => hit.value);
   assert.deepEqual(values, ['flag{abc123_def}']);
+  // 奇安信杯实录:FLAG: 行之后的正文复述(省略、行内代码拼接)不再多报一条
+  const hits = text => Array.from(app.makeFlagWindow('flag\\{[^}\\s]{1,64}\\}', [], true).feed(text), hit => [hit.kind, hit.value]);
+  assert.deepEqual(hits('FLAG: flag{Modbus_502_2026_Ah}\n4. Base16 解码得 `flag{Modbus_` + `502_2026_Ah}`（闭合 `}`）。\n'), [['flag', 'flag{Modbus_502_2026_Ah}']]);
+  assert.deepEqual(hits('FLAG: flag{APUISC_2026}\n返回的是 `flag{Modbus_...}`、`B16Encode!!`，缩写 flag{0d6f…94d7}\n'), [['flag', 'flag{APUISC_2026}']]);
+  assert.deepEqual(hits('FLAG: flag{... --- ...}\n'), [['flag', 'flag{... --- ...}']], 'an explicit protocol line still carries such a value');
+  assert.deepEqual(hits('工具输出里有 flag{wait...what}\n'), [['suspect', 'flag{wait...what}']], 'dots in the middle of a value are not an elision');
+  const candidates = () => [{ value: 'flag{real}', verdict: 'correct', sessionId: 's' }, { value: 'flag{...}', verdict: 'pending', sessionId: 's' },
+    { value: 'flag{Modbus_...}', verdict: 'pending', sessionId: 's' }, { value: 'flag{old_...}', verdict: 'incorrect', sessionId: 's' }];
+  const solved = { sessionId: 's', status: 'solved', flag: 'flag{real}', candidates: candidates() };
+  app.restoreWorkflow(solved);
+  assert.deepEqual(solved.candidates.map(x => x.value), ['flag{real}', 'flag{old_...}'], 'on a solved card stale prose hits are dropped on load; decided ones stay');
+  const open = { sessionId: 's', status: 'review', flag: null, candidates: candidates().slice(1) };
+  app.restoreWorkflow(open);
+  assert.deepEqual([open.status, open.candidates.length], ['review', 3], 'an unsolved card keeps every candidate for the operator');
   assert.equal(app.extractWriteupBlock('没有围栏'), '');
   assert.equal(app.extractWriteupBlock('前文\n```writeup\n内容一\n```\n中段\n```writeup\n内容二\n```'), '内容二\n', 'takes the last fence');
+  assert.equal(app.extractWriteupBlock('```writeup\n# T\n```python\nprint(1)\n```\n结论\n```\n一句话总结。\n'), '# T\n```python\nprint(1)\n```\n结论\n', 'code blocks inside the writeup are kept');
+  assert.equal(app.extractWriteupBlock('```writeup\n没有收尾'), '', 'an unterminated fence is not a writeup');
+  assert.deepEqual(['````writeup\n````\n', '```writeup\n \n```'].map(app.extractWriteupBlock), ['', ''], 'an empty fence is not a writeup either');
+  assert.equal(app.extractWriteupBlock('4. 如下：\n   ````writeup\n   # T\n   正文\n   ````\n总结。'), '# T\n   正文\n', 'a fence indented under a list item still counts');
+  // 第 8 条之前的出厂默认(当时漏登记)也要升级到当前默认
+  const before8 = { global: app.T_GLOBAL.split('\n').filter(line => !line.startsWith('8. ')).join('\n'), byBoard: {} };
+  assert.notEqual(before8.global, app.T_GLOBAL);
+  assert.equal(app.upgradeFactoryTemplates(before8), true);
+  assert.equal(before8.global, app.T_GLOBAL);
 });
 
 test('a writeup turn without a local file falls back to the reply fence, or fails loudly', async t => {
@@ -6771,7 +6825,7 @@ test('a remote writeup prompt names the remote dir and demands the fence', t => 
   c.verdictRevision = 1; c.sessionId = 'r_x';
   app.autoWriteup(c);
   assert.ok(c.pendingAction.prompt.includes('/opt/fixture/tasks/' + c.dir), 'remote prompt names the remote task dir');
-  assert.match(c.pendingAction.prompt, /```writeup/);
+  assert.match(c.pendingAction.prompt, /````writeup/, 'a four-backtick fence: code blocks inside the writeup cannot end it');
 });
 
 test('a manual stop can carry an operator knot note into the timeline and log', async t => {
@@ -6815,4 +6869,154 @@ test('re-uploading identical content reports the existing attachment', async t =
   };
   assert.equal((await uploadOne('a.zip')).duplicateOf, undefined);
   assert.equal((await uploadOne('a (1).zip')).duplicateOf, 'a.zip', 'same bytes, different name → duplicate hint');
+});
+
+test('a writeup from an earlier round, long fences, the startup stall and the flag timer survive their edge cases', async t => {
+  const app = harness(t), c = app.add('wp-stale');
+  app.store.config.autoWriteup = false;
+  assert.equal(app.extractWriteupBlock('````writeup\n# T\n```\ncode\n```\n````\n总结：\n```\nx\n```\n'), '# T\n```\ncode\n```\n', 'a longer fence ends at its own closer');
+  // 上一轮留下的 writeup.md 不能冒充这一轮:有围栏就用围栏内容覆盖
+  const file = path.join(app.root, 'tasks', c.dir, 'writeup.md'), old = new Date(Date.now() - 60000);
+  fs.writeFileSync(file, '旧 WP\n'); fs.utimesSync(file, old, old);
+  Object.assign(c, { sessionId: 'sess_wp_stale', flag: 'flag{new}', status: 'solved', wpFed: true, verdictRevision: 1,
+    pendingAction: { kind: 'writeup', sessionId: 'sess_wp_stale', revision: 1, value: 'flag{new}', status: 'sent', attemptedAt: Date.now() } });
+  app.turnStarted(c);
+  app.appendDelta(c, '\n```writeup\n# 新 WP\n```\n');
+  app.sessions.get(c.sessionId).turnPurpose = 'writeup';
+  app.turnCompleted(c);
+  assert.equal(fs.readFileSync(file, 'utf8'), '# 新 WP\n');
+  // 没有围栏时保留旧文件,也不误报失败;缓冲里上一轮回复的围栏不能被当成这一轮的
+  fs.writeFileSync(file, '人工修订\n'); fs.utimesSync(file, old, old);
+  Object.assign(c.pendingAction, { attemptedAt: Date.now(), inputId: 'ctf-ops-fixture' });
+  app.turnStarted(c);
+  app.appendDelta(c, '\n▶ 续喂: 控制台收尾指令…… <!-- ctf-ops-action:ctf-ops-fixture -->\n已整理。\n');
+  app.sessions.get(c.sessionId).turnPurpose = 'writeup';
+  app.turnCompleted(c);
+  assert.deepEqual([fs.readFileSync(file, 'utf8'), c.pendingAction.status], ['人工修订\n', 'sent'], 'the previous round\'s fence is not this round\'s writeup');
+  // 题目已删除:迟到的核验不再写文件
+  const action = c.pendingAction, kept = fs.readFileSync(file, 'utf8');
+  app.store.challenges = app.store.challenges.filter(x => x !== c);
+  app.verifyWriteupArtifact(c, action, '\n````writeup\n# 迟到\n````\n');
+  assert.equal(fs.readFileSync(file, 'utf8'), kept);
+  app.store.challenges.push(c);
+
+  const d = app.add('stall-kind'); d.sessionId = 'sess_stall_kind'; d.status = 'running'; app.turnStarted(d);
+  const s = app.sessions.get(d.sessionId);
+  app.setStall(d, s, 'startup'); app.setStall(d, s, 'silent');
+  assert.equal(s.stall.kind, 'startup', 'the generic silence stall must not replace the startup stall and its redispatch button');
+  app.setStall(d, s, 'permission');
+  assert.equal(s.stall.kind, 'permission');
+
+  const e = app.add('flag-timer');
+  await app.dispatchChallenge(e, true);
+  app.appendDelta(e, 'FLAG: flag{timer}\n'); app.turnCompleted(e);
+  assert.equal((await verdict(app, e)).status, 200);
+  const flaggedAt = e.flaggedAt;
+  assert.ok(flaggedAt);
+  app.zc.req = async method => {
+    if (method === 'session/send') throw Object.assign(new Error('send refused'), { code: 'REFUSED' });
+    return { result: method === 'session/create' ? { session: { sessionId: 'sess_flag_timer_2' } } : method === 'workspace/check' ? { ok: true } : {} };
+  };
+  await assert.rejects(app.dispatchChallenge(e, true));
+  assert.deepEqual([e.flag, e.flaggedAt], ['flag{timer}', flaggedAt], 'a failed redispatch restores the flag together with its timer');
+});
+
+test('a quiet session is told apart from a dead one: startup watch, activity beats and unreadable sessions', async t => {
+  const app = harness(t), c = app.add('liveness');
+  c.sessionId = 'sess_liveness'; c.status = 'running';
+  app.turnStarted(c);
+  const s = app.sessions.get(c.sessionId), sent = [];
+  app.sseClients.add({ writableLength: 0, write(raw) { if (raw.startsWith('data: ')) sent.push(JSON.parse(raw.slice(6))); }, destroy() {} });
+  const event = type => app.zc.notifyHandler({ method: 'session/event', params: { sessionId: c.sessionId, type, payload: {} } });
+
+  // 「回合已开始」的确认到了、之后再无动静:仍然算疑似未启动(奇安信杯决赛-ColdChain 就是这种情况)
+  event('turn.started');
+  assert.equal(s.eventCount, 1);
+  app.armStartupWatch(c, 20);
+  await new Promise(resolve => setTimeout(resolve, 50));
+  assert.equal(s.stall?.kind, 'startup', 'a bare turn acknowledgement is not work');
+  // 迟到的确认不撤提醒,也不让卡片显示「处理中」
+  event('turn.started');
+  assert.deepEqual([s.stall?.kind, sent.filter(m => m.type === 'alive').length], ['startup', 0], 'a late acknowledgement neither clears the startup stall nor counts as activity');
+  // 工具或推理活动到达:撤掉提醒,此后不再触发
+  event('activity');
+  assert.equal(s.stall, null);
+  app.armStartupWatch(c, 20);
+  await new Promise(resolve => setTimeout(resolve, 50));
+  assert.equal(s.stall, null, 'once the agent has done anything the startup watch stays quiet');
+
+  // 活动信号按会话限速,只在回合进行中发
+  assert.equal(sent.filter(m => m.type === 'alive').length, 1, 'events inside three seconds share one beat');
+  s.aliveSentAt -= 3000; event('activity');
+  assert.equal(sent.filter(m => m.type === 'alive').length, 2);
+  // 子 Agent 的工具/推理活动同样算动静,但不算主回合的事件,也不当作新回合已开始的凭据
+  const counted = s.eventCount; s.aliveSentAt -= 3000; s.seenEventAt -= 60000; s.awaitingTurnStart = 99;
+  app.zc.notifyHandler({ method: 'session/event', params: { sessionId: c.sessionId, type: 'activity', agent: { id: 'search-1', name: 'search', sessionId: 'sess_child' } } });
+  assert.deepEqual([sent.filter(m => m.type === 'alive').length, s.eventCount, s.awaitingTurnStart, Date.now() - s.seenEventAt < 5000], [3, counted, 99, true],
+    'subagent activity is a sign of life, not a parent event');
+  delete s.awaitingTurnStart;
+  const state = (await api(app, 'GET', '/api/state')).body.challenges.find(x => x.id === c.id);
+  assert.ok(Number.isFinite(state.quietMs) && state.quietMs >= 0 && state.quietMs < 5000, 'the page gets how long the session has been quiet');
+
+  // 状态读不出来(远程项目断开)且已静默 5 分钟以上:要有提醒,不能一直挂着「运行中」
+  app.store._reconciledAt = Date.now();
+  s.seenEventAt = Date.now() - 400000;
+  app.zc.req = async () => { throw Object.assign(new Error('remote workspace disconnected'), { code: 'ZCODE_REMOTE_WORKSPACE_DISCONNECTED' }); };
+  await app.correctStaleRunning();
+  await tick();
+  assert.equal(s.stall?.kind, 'silent', 'an unreadable silent session raises the stall instead of nothing');
+  assert.equal(c.status, 'running', 'it is not declared dead on a transport error');
+  // 桌面整个断开时不逐卡提醒(顶部状态栏已在报)
+  s.stall = null; app.zc.down = true;
+  await app.correctStaleRunning(); await tick();
+  assert.equal(s.stall, null, 'a lost desktop is reported once in the health banner, not on every card');
+  app.zc.down = false;
+
+  app.turnCompleted(c);
+  s.aliveSentAt = 0; event('activity');
+  assert.equal(sent.filter(m => m.type === 'alive').length, 3, 'no beats once the turn is over');
+  assert.equal((await api(app, 'GET', '/api/state')).body.challenges.find(x => x.id === c.id).quietMs, null);
+});
+
+test('a remote writeup is checked after its artifacts are pulled, and accepted where the export finds it', async t => {
+  const app = harness(t), c = app.add('remote-wp-order');
+  const pulled = deferred(), dir = path.join(app.root, 'tasks', c.dir);
+  // 拉回产物时才把远端写好的 writeup 放到本机:与真实远程题的先后顺序一致
+  app.remoteExecutors.set('fixture', { id: 'fixture', cfg: { host: 'h', user: 'u', remoteRoot: '/opt/fixture' }, runs: new Map(),
+    pullArtifacts: async () => {
+      await pulled.promise;
+      fs.mkdirSync(path.join(dir, 'artifacts', 'remote-fixture'), { recursive: true });
+      fs.writeFileSync(path.join(dir, 'artifacts', 'remote-fixture', 'writeup.md'), '# 远端 WP\n');
+    } });
+  Object.assign(c, { executor: 'fixture', engine: 'zcode', sessionId: 'sess_remote_wp', flag: 'flag{r}', status: 'solved', wpFed: true, verdictRevision: 1,
+    remoteSession: { id: 'sess_remote_wp', executor: 'fixture', engine: 'zcode', dir: c.dir, root: '/opt/fixture', native: true },
+    pendingAction: { kind: 'writeup', sessionId: 'sess_remote_wp', revision: 1, value: 'flag{r}', status: 'sent', attemptedAt: Date.now() } });
+  app.turnStarted(c);
+  app.appendDelta(c, '已在远端写好 writeup.md。\n'); // 没有围栏
+  app.sessions.get(c.sessionId).turnPurpose = 'writeup';
+  app.turnCompleted(c);
+  await tick(); await tick();
+  assert.equal(c.pendingAction.status, 'sent', 'no verdict before the pull has finished');
+  pulled.resolve();
+  for (let i = 0; i < 6; i++) await tick();
+  assert.equal(c.pendingAction.status, 'sent', 'the pulled writeup satisfies the check');
+  assert.ok(!c.timeline.some(e => e.event === 'writeup-missing'));
+  assert.ok(!fs.existsSync(path.join(dir, 'writeup.md')), 'nothing is invented at the task root');
+
+  // 上一回合结束时发起、还没拉完的拉取早于本轮的 writeup:核验要等它结束后再拉一次,不能拿它的结果判未落盘
+  fs.rmSync(path.join(dir, 'artifacts'), { recursive: true });
+  const stale = deferred();
+  let pulls = 0;
+  app.remoteExecutors.get('fixture').pullArtifacts = async () => {
+    if (++pulls === 1) return stale.promise;
+    fs.mkdirSync(path.join(dir, 'artifacts', 'remote-fixture'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'artifacts', 'remote-fixture', 'writeup.md'), '# 第二轮\n');
+  };
+  c.pendingAction.attemptedAt = Date.now();
+  app.turnStarted(c); app.turnCompleted(c); // 普通回合结束:发起第一次拉取
+  app.turnStarted(c); app.sessions.get(c.sessionId).turnPurpose = 'writeup'; app.turnCompleted(c);
+  stale.resolve();
+  for (let i = 0; i < 12; i++) await tick();
+  assert.deepEqual([pulls, c.pendingAction.status], [2, 'sent'], 'a pull that began before the writeup turn ended is not the one that is checked');
+  assert.ok(!c.timeline.some(e => e.event === 'writeup-missing'));
 });

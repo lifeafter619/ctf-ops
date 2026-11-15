@@ -147,19 +147,15 @@ async function startSession(c) {
   if (ex !== zc && !zc.desktop) return startRemoteSession(c, ex);
   const desktop = zc.desktop, native = !!desktop;
   const previous = { sessionId: c.sessionId, sessionDir: c.sessionDir, nativeSession: c.nativeSession, status: c.status, flag: c.flag, dispatchedAt: c.dispatchedAt, wpFed: c.wpFed,
-    pendingAction: c.pendingAction, verdictRevision: c.verdictRevision, solveMs: c.solveMs, solveStartedAt: c.solveStartedAt, remoteSession: c.remoteSession };
+    pendingAction: c.pendingAction, verdictRevision: c.verdictRevision, solveMs: c.solveMs, solveStartedAt: c.solveStartedAt, remoteSession: c.remoteSession, flaggedAt: c.flaggedAt };
   const unchanged = captureTurnGuard(c);
   dispatches.add(c.id);
   starting.add(c.id); // Reserve a slot without overwriting the last durable session.
   sseSend({ type: 'refresh' });
   let sid, sendAttempted = false;
   try {
-    // 远程 zcode 引擎的运行时未就绪时当场拒绝:派发成功后桌面不产事件会静默挂 16+ 分钟,
-    // startup stall 只是兜底,预检才是主防线(2026-11 决赛-ColdChain 实测)。只拦运行时类失败:
-    // 模型不可用等连通性问题不算——该题有自己的模型覆盖时必须放行(有回归护栏)
-    const RUNTIME_UNREADY = new Set(['PROC_DOWN', 'REMOTE_PROJECT_NOT_READY', 'ZCODE_REMOTE_WORKSPACE_DISCONNECTED', 'EXECUTOR_RESTART_REQUIRED']);
-    if (remoteZcode && ex.readiness && !ex.readiness.ok && !ex.readiness.pending && RUNTIME_UNREADY.has(ex.readiness.code))
-      throw httpError(503, `远程执行器 ${ex.id} 的运行时未就绪：${ex.readiness.msg || '请先在设置里探活'}`, { code: 'REMOTE_NOT_READY' });
+    // 远程运行时未就绪由下面的 checkNativeReadiness 现查现拒(派发成功后桌面不产事件会静默挂 16+ 分钟,
+    // 2026-11 决赛-ColdChain 实测)。不看 ex.readiness 的缓存结论:它最多旧一分钟,桌面刚恢复时会把排队的题误拒出队列
     checkedTaskDir(c, true);
     const workspace = nativeWorkspace({ ...c, remoteSession: null });
     const m = c.model || store.config.defaultModel;
@@ -398,7 +394,7 @@ const REMOTE_PROMPT_APPENDIX = `
 
 async function startRemoteSession(c, ex) {
   const previous = { sessionId: c.sessionId, nativeSession: c.nativeSession, status: c.status, flag: c.flag, dispatchedAt: c.dispatchedAt, wpFed: c.wpFed, engine: c.engine, remoteSession: c.remoteSession,
-    pendingAction: c.pendingAction, verdictRevision: c.verdictRevision, solveMs: c.solveMs, solveStartedAt: c.solveStartedAt };
+    pendingAction: c.pendingAction, verdictRevision: c.verdictRevision, solveMs: c.solveMs, solveStartedAt: c.solveStartedAt, flaggedAt: c.flaggedAt };
   const unchanged = captureTurnGuard(c);
   dispatches.add(c.id);
   starting.add(c.id);

@@ -223,7 +223,8 @@ details.bulk[open] summary{margin-bottom:8px}
 .card.drop-before{box-shadow:-3px -3px 0 var(--focus)}
 .card.drop-after{box-shadow:3px 3px 0 var(--focus)}
 .card-h{display:flex;flex-wrap:wrap;align-items:center;gap:2px 6px;padding:10px 12px 0 14px}
-.card-h .solve-timer{margin-right:auto}
+.card-h .beat{margin-right:auto;font-size:12px;color:var(--faint);white-space:nowrap}
+.card-h .beat.quiet{color:var(--c-queued);font-weight:600}
 .card-h .ttl{flex:1 1 100%;min-width:0}
 .card-h .ttl input{background:transparent;border-color:transparent;padding:2px 6px;margin-left:-6px;width:calc(100% + 6px);min-height:32px;font-weight:700;font-size:15px;text-overflow:ellipsis}
 .card-h .ttl input:hover{border-color:var(--line)}

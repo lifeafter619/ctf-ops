@@ -61,13 +61,24 @@ function scheduleTermRender(c) {
     t.raf = 0;
     const card = els.get(c.id);
     if (!card || terms.get(c.id) !== t) return;
-    if (t.previewDirty) {
-      t.previewDirty = false;
-      const live = t.liveEl?.isConnected ? t.liveEl : (t.liveEl = card.querySelector('.term-h .live'));
-      live.textContent = (t.items.findLast(item => item.k === 'text')?.s || '').slice(-400).trimEnd().split('\n').pop().slice(-90);
-    }
     if (t.open) renderTermInc(t, card.querySelector('.term-body'));
   });
+}
+// 未展开的终端只有一行预览。所有在流的卡片攒到一起每 250ms 写一次:逐帧逐卡写会让整个题目区每帧重排,
+// 同时跑的题越多越卡(12 条流、4 倍降速的 CPU 上,仅预览就占掉主线程约七成)
+const PREVIEW_INTERVAL_MS = 250;
+const dirtyPreviews = new Set();
+let previewTimer = 0;
+function flushPreviews() {
+  previewTimer = 0;
+  for (const cid of dirtyPreviews) {
+    const t = terms.get(cid), card = els.get(cid);
+    if (!t || !card) continue;
+    const live = t.liveEl?.isConnected ? t.liveEl : (t.liveEl = card.querySelector('.term-h .live'));
+    const text = (t.items.findLast(item => item.k === 'text')?.s || '').slice(-400).trimEnd().split('\n').pop().slice(-90);
+    if (live.textContent !== text) live.textContent = text;
+  }
+  dirtyPreviews.clear();
 }
 const termItemSize = it => it.k === 'text' ? it.s.length + 64 : 16 + (it.value?.length || 0);
 const CLOSED_TERM_CAP = TERM_CAP_CHARS / 8; // 未展开的终端只留最近 32K 字符,内存随展开的终端数增长而不是题数
@@ -95,7 +106,8 @@ function termAppend(c, delta, message) {
   trimTerm(t);
   const card = els.get(c.id); if (!card) return;
   // Closed previews also batch: slicing a growing text rope and writing DOM per token blocks input.
-  t.previewDirty = true; scheduleTermRender(c);
+  dirtyPreviews.add(c.id); previewTimer ||= setTimeout(flushPreviews, PREVIEW_INTERVAL_MS);
+  if (t.open) scheduleTermRender(c);
 }
 function termMark(c, kind, value) {
   const t = ensureTerm(c);

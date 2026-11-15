@@ -206,6 +206,43 @@ module.exports = async page => {
     });
     check(logs.unchanged && logs.changed && logs.missing && logs.live, 'disk revision changes and subsequent live streams must preserve the correct terminal text');
     check(logs.knownCount >= 1000 && logs.request, 'large known-log lists must use a POST body instead of overflowing headers');
+    // 运行中的卡片要能区分「没出文字但在干活」和「什么事件都没有」:奇安信杯决赛-ColdChain 盯了 16 分钟看不出死活
+    const beatLabels = await current.evaluate(async () => {
+      const c = ST.challenges[0], card = els.get(c.id), node = card.querySelector('.card-h .beat');
+      const originalApi = api, originalSoon = fetchStateSoon;
+      fetchStateSoon = () => {};
+      const label = () => { updateBeat(c, card); return node.textContent + (node.classList.contains('quiet') ? '!' : ''); };
+      const result = {};
+      try {
+        handleSSE({ type: 'status', challengeId: c.id, sessionId: c.sessionId, data: 'running', active: true, alert: null });
+        handleSSE({ type: 'delta', challengeId: c.id, sessionId: c.sessionId, streamId: 'live-one', offset: 5, data: 'x' });
+        result.streaming = label();                                      // 文字在出:不需要提示
+        beats.get(c.id).textAt = Date.now() - 9000;
+        handleSSE({ type: 'alive', challengeId: c.id });
+        result.working = label();                                        // 有工具/推理事件但没文字
+        beats.get(c.id).at = Date.now() - 35000; result.silent = label();
+        beats.get(c.id).at = Date.now() - 185000; result.long = label();
+        // 整页刷新后以服务端给的「已安静多久」为准,而且不把它留在卡片对象上(否则每次刷新都触发卡片重绘)
+        beats.delete(c.id);
+        api = async () => { const next = JSON.parse(JSON.stringify(ST)); next.challenges[0].quietMs = 125000; return next; };
+        await loadState(liveRevision);
+        result.restored = label(); result.kept = 'quietMs' in ST.challenges[0];
+        handleSSE({ type: 'alive', challengeId: c.id }); result.revived = label() !== result.restored;
+        // 最后一条事件是文字、之后再无动静:状态刷新给出的时刻略晚于页面记下的(请求比 SSE 慢),不能因此显示「处理中」
+        const lastText = Date.now() - 10000;
+        Object.assign(beats.get(c.id), { at: lastText, textAt: lastText });
+        api = async () => { const next = JSON.parse(JSON.stringify(ST)); next.challenges[0].quietMs = 9500; return next; };
+        await loadState(liveRevision);
+        result.afterText = label();
+        handleSSE({ type: 'status', challengeId: c.id, sessionId: c.sessionId, data: 'idle', active: false, alert: null });
+        result.stopped = label();
+      } finally { api = originalApi; fetchStateSoon = originalSoon; }
+      return result;
+    });
+    check(beatLabels.streaming === '' && beatLabels.working === '处理中' && beatLabels.silent === '静默 30 秒' && beatLabels.long === '静默 3 分钟!',
+      'a running card must tell working-without-text from total silence: ' + JSON.stringify(beatLabels));
+    check(beatLabels.restored === '静默 2 分钟!' && beatLabels.kept === false && beatLabels.revived && beatLabels.stopped === '' && beatLabels.afterText === '',
+      'the quiet time must survive a page refresh, reset on the next event and disappear when the turn ends: ' + JSON.stringify(beatLabels));
     check(errors.length === 0, 'alert checks must not cause uncaught page errors: ' + errors.join('; '));
     return { checks, failures, profile };
   } finally { await context.close(); }
