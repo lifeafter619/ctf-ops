@@ -206,10 +206,11 @@ function autoWriteup(c) {
 // 取回复里最后一个 writeup 围栏的内容。收尾指令要求四个反引号的围栏:正文里三个反引号的代码块关不掉它,
 // 取其后第一个等长(或更长)的收尾。模型仍用三个反引号时,围栏和正文代码块同形,取其后最后一个独占一行的 ```
 // (按第一个 ``` 截断会只存下第一段代码块之前的内容,还被当成落盘成功)。
-// 围栏可以带缩进(模型常把它缩在编号条目下面),但要独占一行。
+// 围栏可以带缩进(模型常把它缩在编号条目下面),也可以直接跟在编号条目同一行
+// (收尾指令本身是第 4 条,模型常写 "4. ````writeup" 后换行开围栏);收尾行仍须独占一行。
 function extractWriteupBlock(text) {
   text = String(text || '');
-  const opener = [...text.matchAll(/(?:^|\n)[ \t]*(`{3,})[ \t]*writeup[ \t]*\r?\n/g)].at(-1);
+  const opener = [...text.matchAll(/(`{3,})[ \t]*writeup[ \t]*\r?\n/g)].at(-1);
   if (!opener) return '';
   const body = text.slice(opener.index + opener[0].length - 1); // keep the opener's newline: an empty body closes right after it
   const fences = [...body.matchAll(new RegExp('\\n[ \\t]*`{' + opener[1].length + ',}[ \\t]*(?=\\r?\\n|$)', 'g'))];

@@ -6766,6 +6766,9 @@ test('placeholder flag echoes never reach the operator', t => {
   assert.equal(app.extractWriteupBlock('```writeup\n没有收尾'), '', 'an unterminated fence is not a writeup');
   assert.deepEqual(['````writeup\n````\n', '```writeup\n \n```'].map(app.extractWriteupBlock), ['', ''], 'an empty fence is not a writeup either');
   assert.equal(app.extractWriteupBlock('4. 如下：\n   ````writeup\n   # T\n   正文\n   ````\n总结。'), '# T\n   正文\n', 'a fence indented under a list item still counts');
+  // 收尾指令本身就是编号第 4 条:模型常把围栏开始直接跟在 "4. " 后面,opener 不能要求行首
+  assert.equal(app.extractWriteupBlock('4. ````writeup\n# T\n正文\n````\n总结。'), '# T\n正文\n', 'a fence opened on the same line as the list marker still counts');
+  assert.equal(app.extractWriteupBlock('写入 ```writeup 这个围栏\n内容\n```\n'), '', 'an inline mention followed by a lone fence is not a writeup body');
   // 第 8 条之前的出厂默认(当时漏登记)也要升级到当前默认
   const before8 = { global: app.T_GLOBAL.split('\n').filter(line => !line.startsWith('8. ')).join('\n'), byBoard: {} };
   assert.notEqual(before8.global, app.T_GLOBAL);
