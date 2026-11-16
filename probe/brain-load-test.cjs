@@ -3,7 +3,7 @@
 // 用法: node probe/brain-load-test.cjs   (需桌面版已登录;真实调用一次小模型回合)
 const { spawn } = require('child_process');
 
-const WS = 'C:\\Users\\lenovo\\Desktop\\ctf-web-zcode';
+const WS = require('node:path').join(__dirname, '..');
 const p = spawn('node', ['D:/Zcode/resources/glm/zcode.cjs', 'app-server'], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
 let buf = '', sid = null, t0 = Date.now(), phase = 'create', text = '';
 const ts = () => ((Date.now() - t0) / 1000).toFixed(1).padStart(5);

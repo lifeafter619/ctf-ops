@@ -37,7 +37,7 @@
 ## 未移植（及原因）
 
 - `scripts/start_ctf_task.sh`、`ctf_state_identity.py`、`quick_solve.sh`、`reset_competition_baseline.py`、`prompt_lint.py` 等：旧框架的 task_id/槽位/基线体系被控制台的 challenges.json + tasks/<题名>/ + 模板系统取代。
-- `.ctf-micromamba/`、`.ctf-wheelhouse/`、`.ctf-pydeps/`、`activate-ctf-offline-python.sh`、各 install 脚本：绑定旧 VM 的 HGFS 共享目录与 `/home/lf619/.codex` 原生路径，无法迁移；离线环境思路见 docs/tool-inventory.md 重新落地。
+- `.ctf-micromamba/`、`.ctf-wheelhouse/`、`.ctf-pydeps/`、`activate-ctf-offline-python.sh`、各 install 脚本：绑定旧 VM 的 HGFS 共享目录与 `/home/lf619/.codex` 原生路径，无法迁移；离线环境可参考 `brain/prompt-modules/root/03-tool-policy.md` 的工具清单重新落地。
 - `.claude/settings.local.json` 工具白名单：Claude Code 专用；本环境派发模式为 yolo + zcode 自身权限体系。
 - MCP wrapper 脚本（pyghidra/burp-cn/mcp-on-demand 等）：pyghidra→已由 ida MCP 覆盖；playwright/搜索已内置；burp 如需要再评估。
 - `templates/challenge-slots/*.md`（题面事实字段清单）：控制台的板块自定义字段 + 模板占位符承担同等职责。

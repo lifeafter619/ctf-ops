@@ -88,8 +88,8 @@ artifacts/<purpose>.notes.md
 **native（Windows / Git Bash）**：
 - pip CLI：`ropper`、`ROPgadget`、`checksec`（checksec.py，ELF/PE 都支持，位置参数不是 --file）、`pydisasm`（跨版本 pyc 反汇编，uncompyle6 在 Py3.13 宿主不可用）、`pwn` 等 pwntools CLI。
 - python 库：pwntools、pycryptodome、sympy、z3、gmpy2、angr 之外的全套基础 + web3、androguard、dpkt、pyzbar、stegano、xdis、volatility3、rapidocr、frida。⚠ `lief` 被 checksec-py 硬钉在 0.16.6，不要随意升级。
-- PATH 目录 `C:\Users\lenovo\.ctf-bin`：`7za`（此版本无 rar，先确认 native 解包工具支持；仅操作员明确要求 WSL 时用 `unar`）、`exiftool`、`ffuf`、`gobuster`、`nuclei`（模板在 `%USERPROFILE%\nuclei-templates`）、`sqlite3`、`upx`。会话看不到 PATH 时用绝对路径调用。
-- pwntools/ROPgadget 部分脚本在 `C:\Users\lenovo\AppData\Roaming\Python\Python313\Scripts`（同样在用户 PATH）。
+- PATH 目录 `%USERPROFILE%\.ctf-bin`：`7za`（此版本无 rar，先确认 native 解包工具支持；仅操作员明确要求 WSL 时用 `unar`）、`exiftool`、`ffuf`、`gobuster`、`nuclei`（模板在 `%USERPROFILE%\nuclei-templates`）、`sqlite3`、`upx`。会话看不到 PATH 时用绝对路径调用。
+- pwntools/ROPgadget 部分脚本在 `%APPDATA%\Python\Python313\Scripts`（同样在用户 PATH）。
 
 **WSL（仅操作员明确要求时使用；以下是历史库存，不表示本轮授权）**：
 - 直接可用：`gdb`/`gdb-multiarch`（ELF 动态调试首选）、`r2`、`ROPgadget`、`one_gadget`、`seccomp-tools`、`upx`、`binwalk`、`foremost`、`exiftool`、`steghide`、`zbarimg`、`unar`（rar/通用解包）、`tshark`、`nmap`、`sqlmap`、`john`、`gobuster`、`qemu-x86_64-static`（注意 `-static` 后缀）、`gcc/make/patchelf`。

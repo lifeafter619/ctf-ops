@@ -85,7 +85,7 @@ async function measure(label, count, mib) {
   console.log(JSON.stringify(report.cases.at(-1)));
 }
 async function browserFile(c, file) {
-  const playwright = require(process.env.PLAYWRIGHT_MODULE || 'C:/Users/lenovo/Tools/playwright-mcp/node_modules/playwright');
+  const playwright = require([process.env.PLAYWRIGHT_MODULE, 'playwright', 'C:/Users/lenovo/Tools/playwright-mcp/node_modules/playwright'].filter(Boolean).find(target => { try { require(target); return true; } catch (error) { if (error.code !== 'MODULE_NOT_FOUND') throw error; return false; } }));
   browser = await playwright.chromium.launch(); const page = await browser.newPage();
   const errors = []; page.on('pageerror', error => errors.push(error.message));
   await page.addInitScript(token => { sessionStorage.setItem('ops-contest-asked', '1'); localStorage.setItem('ops-token', token); }, app.store.config.token);
@@ -107,7 +107,7 @@ async function browserFile(c, file) {
   await browser.close(); browser = null;
 }
 async function browserDrop() {
-  const playwright = require(process.env.PLAYWRIGHT_MODULE || 'C:/Users/lenovo/Tools/playwright-mcp/node_modules/playwright');
+  const playwright = require([process.env.PLAYWRIGHT_MODULE, 'playwright', 'C:/Users/lenovo/Tools/playwright-mcp/node_modules/playwright'].filter(Boolean).find(target => { try { require(target); return true; } catch (error) { if (error.code !== 'MODULE_NOT_FOUND') throw error; return false; } }));
   browser = await playwright.chromium.launch(); const page = await browser.newPage();
   const errors = []; page.on('pageerror', error => errors.push(error.message));
   await page.addInitScript(token => { sessionStorage.setItem('ops-contest-asked', '1'); localStorage.setItem('ops-token', token); }, app.store.config.token);

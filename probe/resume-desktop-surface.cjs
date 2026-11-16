@@ -1,7 +1,7 @@
 // 以桌面端同款方式(--surface desktop)恢复会话 —— 路径必须走文件,内联转义会吃反斜杠
 const { spawn } = require('child_process');
 const sid = process.argv[2] || 'sess_299b3f1c-45aa-4bf4-a6fe-786a317ed18b';
-const WS = 'C:\\Users\\lenovo\\Desktop\\ctf-web-zcode';
+const WS = require('node:path').join(__dirname, '..');
 const p = spawn('node', ['D:/Zcode/resources/glm/zcode.cjs', 'app-server', '--surface', 'desktop'], { stdio: ['pipe', 'pipe', 'pipe'] });
 let buf = '';
 const send = o => p.stdin.write(JSON.stringify(o) + '\n');

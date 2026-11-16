@@ -108,19 +108,8 @@ probe/            已验证探针（事件捕获/SQLite 写库/API 冒烟/E2E/�
 | [docs/console-design.md](docs/console-design.md) | 最初设计蓝图（含实现时确认的协议细节） |
 | [docs/zcode-integration.md](docs/zcode-integration.md) | app-server 协议、远程身份、桌面恢复条件与验证范围 |
 | [docs/agent-brain.md](docs/agent-brain.md) | brain/ 从旧框架移植的映射与接入机制 |
-| [docs/tool-inventory.md](docs/tool-inventory.md) | 本机 CTF 工具环境盘点与补装建议 |
-| [docs/audit-2026-11-02.md](docs/audit-2026-11-02.md) · [11-03](docs/audit-2026-11-03.md) · [11-05](docs/audit-2026-11-05.md) · [内存专项](docs/audit-memory-2026-11-05.md) | 历轮审计与修复记录 |
-| [docs/audit-2026-11-08.md](docs/audit-2026-11-08.md) | 本轮审计：远程会话恢复、标题同步、状态误判、界面竞态与实机验收 |
-| [docs/audit-2026-11-08-zcode-focus.md](docs/audit-2026-11-08-zcode-focus.md) | 后续完整审计：停止/旧队列兼容、续喂配置、目录隔离、表单草稿，以及暂停自建 Claude/Codex |
-| [docs/audit-2026-11-08-operator-workflow.md](docs/audit-2026-11-08-operator-workflow.md) | 双工作区、并行搜索、人工判定、原生会话实测与验证限制 |
-| [docs/audit-2026-11-09-frontend.md](docs/audit-2026-11-09-frontend.md) | 本轮：复制粘贴录入流前端改造、性能对比、服务端审计修复与验证 |
-| [docs/audit-2026-11-09-performance.md](docs/audit-2026-11-09-performance.md) | 发送等待与卡顿专项：原生桥接、并发压测、提醒竞态、验证范围 |
-| [docs/audit-2026-11-09-high-load.md](docs/audit-2026-11-09-high-load.md) | 高负载专项：队列、续喂并发限制、状态流、过载及日志恢复 |
-| [docs/audit-2026-11-10.md](docs/audit-2026-11-10.md) | 发送链路对齐原生（续喂一次往返）、提交前复审修复与安全加固 |
-| [docs/audit-2026-11-10-review.md](docs/audit-2026-11-10-review.md) | 最近提交再审：原生会话持久化、断线归属、桥接重载恢复、标题顺序及流式摘要提速 |
-| [docs/audit-2026-11-10-full.md](docs/audit-2026-11-10-full.md) | 全项目补充审计：覆盖矩阵、九类修复、千卡片刷新优化、故障注入与未解决风险 |
-| [docs/audit-2026-11-10-uploads.md](docs/audit-2026-11-10-uploads.md) | 4 GiB 实传、分块续传、并行传输、独立审计、子 Agent 展示与启动重试 |
-| [docs/audit-2026-11-11-mcp.md](docs/audit-2026-11-11-mcp.md) | MCP 接入：模型/思考强度、输出分块轮询、一键导入（Claude Code / Codex / cc-switch）与验证范围 |
+
+> 开发过程中的历轮审计记录、实施计划与环境盘点已从发布树中移除，仍可在 git 历史（`docs/audit-*.md`、`docs/superpowers/` 等路径）中查阅。
 
 ## 回归验证（probe）
 
@@ -147,7 +136,7 @@ node probe/stream-load-check.cjs
 - `memory-check.cjs`：隔离进程 + 显式 GC，检查环形缓冲、flag 窗口、日志截断/重试及 RPC 剩余行的保留内存。
 - `performance-check.cjs`：真实控制台/桥接代码配合合成原生服务，对比 `da99a78` 与工作区的 1/4/16 并发续喂；不调用真实模型。
 - `ui-performance-check.cjs`：隔离浏览器对比 80/500/1,000 卡片的状态事件、文本增量和状态刷新；不读取题目现场。
-- `load-check.cjs`：5,000 卡片调度、512 静默会话、64 路共 64,000 次日志增量、磁盘故障恢复及 16 个并发 HTTP 读者。可传入旧版本源码目录或 Git 版本比较；数据和边界见[高负载审计](docs/audit-2026-11-09-high-load.md)。
+- `load-check.cjs`：5,000 卡片调度、512 静默会话、64 路共 64,000 次日志增量、磁盘故障恢复及 16 个并发 HTTP 读者。可传入旧版本源码目录或 Git 版本比较。
 - `stream-load-check.cjs`：多路流式输出的两处开销。桥接部分用真实 `DesktopClient` 经真实调试连接对接一个替身渲染页，核对每个会话收到的文本与发出的完全一致、顺序与回合边界不变、增量确实被合并；页面部分用真实页面对接隔离服务，40 张卡片 12 路在流、CPU 降速 4 倍，核对每条增量到达页面、收起的预览不逐帧重排。约 20 秒，不需要桌面和模型。
 - 浏览器回归：`node probe/ui-check-run.cjs`（零依赖驱动自起服务，各专项各开一页并行跑、约 20 秒，单项超过 2 分钟按失败处理；包括 `ui-check.js`、`ui-audit`、项目/维护/派发/接入(MCP)/设置(下拉、flag 标签与自动保存)/正则/工作区/提醒/输出/布局/归档/比赛专项，覆盖 320–1920px 布局/主题/竞态/令牌/终端内存上限，截图写 `output/playwright/`；`--mcp-only` 等参数可只跑单个专项）。
 

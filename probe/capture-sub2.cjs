@@ -3,8 +3,8 @@ const { spawn } = require('child_process');
 const fs = require('fs');
 
 const KIND = process.argv[2] || 'desktop-continuous';
-const WS = 'C:\\Users\\lenovo\\Desktop\\ctf-web-zcode';
-const OUT = 'C:\\Users\\lenovo\\Desktop\\ctf-web-zcode\\probe\\capture-sub2.jsonl';
+const WS = require('node:path').join(__dirname, '..');
+const OUT = require('node:path').join(__dirname, 'capture-sub2.jsonl');
 fs.writeFileSync(OUT, '');
 const dump = o => fs.appendFileSync(OUT, JSON.stringify(o) + '\n');
 

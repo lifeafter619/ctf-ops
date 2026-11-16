@@ -2,7 +2,7 @@
 
 > 环境:zcode 0.17.0 桌面版(Windows,`D:\Zcode`),验证日期 2026-10-28。
 > 2026-11-13 升级到桌面 3.18.2 / CLI 0.17.1:离线对比安装包,桥接用到的宿主方法、CLI 参数结构、错误码和任务索引列均未见不兼容(新增的 `tasks.worktree_root`、`task_purge` 不影响写入);尚未做实机回合,升级后的首次验证仍需跑 `probe/native-session-check.cjs`。更新器重启的桌面不带调试端口,需完全退出后用「启动控制台.cmd」启动。
-> 本地协议记录始于 2026-10-28；远程身份与桌面恢复边界于 2026-11-08 补充验证。单独的 headless 续喂成功不能代替桌面端打开验证，详见 `audit-2026-11-08.md`。
+> 本地协议记录始于 2026-10-28；远程身份与桌面恢复边界于 2026-11-08 补充验证（记录在 git 历史的 `docs/audit-2026-11-08.md`）。单独的 headless 续喂成功不能代替桌面端打开验证。
 
 ## 当前接入（2026-11-09）
 
@@ -12,7 +12,7 @@
 
 此前隔离实机测试已验证 Start Plan / GLM-5.3-Flash 的流式答复、终端工具结果、原生历史读取和新连接恢复。2026-11-09 的发送性能修改仅完成隔离协议与浏览器测试：本次桌面调试端口不可用，未复验真实模型首字延迟或真实远程吞吐。默认入口依赖安装版本的桌面内部服务接口，升级后须重跑 `probe/native-session-check.cjs`。该脚本使用一个真实模型回合，工作目录隔离；现在使用独立桥接订阅，可与控制台并存。报告包括准备、发送确认、首个活动、首段公开文本及回合结束时间，测量范围是直接桥接调用，不能代表浏览器点击发送的端到端延迟。
 
-本轮移除原生路径额外的模型连通性生成；派发在 `session/create` 中携带模型、推理等级和模式，已热续喂只调用一次 `session/send`（携带 `modelSelection`），设置在别处变更时由桥接的 `settings` 信号触发下次重新读取，不重复恢复/订阅（2026-11-10，见 [本轮审计](audit-2026-11-10.md)）。桥接不再返回这些调用用不到的完整历史快照。订阅与客户端独立清理、发送确认不确定时保留会话，详见 [性能审计](audit-2026-11-09-performance.md)。下述旧预检协议仍用于保留的 headless 路径。
+本轮移除原生路径额外的模型连通性生成；派发在 `session/create` 中携带模型、推理等级和模式，已热续喂只调用一次 `session/send`（携带 `modelSelection`），设置在别处变更时由桥接的 `settings` 信号触发下次重新读取，不重复恢复/订阅（2026-11-10）。桥接不再返回这些调用用不到的完整历史快照。订阅与客户端独立清理、发送确认不确定时保留会话。下述旧预检协议仍用于保留的 headless 路径。
 
 以下为先前独立 app-server 路径的协议与排障记录，直写索引、API-key 渠道限制、手动刷新要求均指该旧路径。
 
@@ -167,7 +167,7 @@ INSERT INTO tasks (
 
 **★ traceId 非空是硬约束(2026-10-31 实测踩坑)**:桌面端 meta schema 要求 `traceId` ≥1 字符,空串会让整份 meta_json 被拒(`读取 task index meta_json 非法`)——列表能显示,但**桌面端点开接手时 resume 失败**,报 `Gen UI output root and workspace must be absolute`(meta 被拒 → 桌面端恢复参数回退出错 → 撞上路径校验),横幅「初始化失败,暂时无法发送」。取值:session/create 返回的 `traceId`,缺失时回退 `sessionId`。修复坏行后重开/重试即恢复。
 
-**★ 路径转义教训(2026-10-31)**:一切携带路径的协议测试**必须走脚本文件**(如 `probe/resume-desktop-surface.cjs`),禁止内联 `node -e "..."`——bash 双引号 + JSON 双层转义会把 `C:\Users\...` 吃成 `C:Userslenovo...`,制造出"resume 失败"的假象污染判断(demo5 排查时两次被此坑误导)。桌面端 resume 的自检模板:`node probe/resume-desktop-surface.cjs <sessionId>`(以 `--surface desktop` 同款方式验证可接手性)。
+**★ 路径转义教训(2026-10-31)**:一切携带路径的协议测试**必须走脚本文件**(如 `probe/resume-desktop-surface.cjs`),禁止内联 `node -e "..."`——bash 双引号 + JSON 双层转义会把 `C:\Users\...` 吃成 `C:Users\<name>...`,制造出"resume 失败"的假象污染判断(demo5 排查时两次被此坑误导)。桌面端 resume 的自检模板:`node probe/resume-desktop-surface.cjs <sessionId>`(以 `--surface desktop` 同款方式验证可接手性)。
 
 **★ 标题锁定坑(实测踩过,`cli_title_source='custom'` 是决定性标记)**:桌面端会用模型输出自动生成标题且**运行中实时回写**——只设 `title_overridden=1` 不够:用户在桌面端打开会话后,桌面端把 `cli_title_source='default'` 视为"无正式标题",照样重新生成并清掉 `title_overridden`(demo6 实测)。桌面端同步 SQL(逆向确认)只认 `'custom'` 为"用户自定义标题"并永不覆盖:`WHEN cli_title_source='custom' AND ?<>'custom' THEN cli_title`。所以 INSERT 必须:
 

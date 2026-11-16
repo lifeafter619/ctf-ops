@@ -71,7 +71,7 @@ CTF 控制台已启动: http://localhost:7891/?token=xxxxxxxx
 
 | 前端选择 | 会话项目 | 实际题目录 |
 |---|---|---|
-| `local-ctf（本机 zcode）` | 本机 `local-ctf` | `C:\Users\lenovo\Desktop\local-ctf\tasks\<题名>` |
+| `local-ctf（本机 zcode）` | 本机 `local-ctf` | `%USERPROFILE%\Desktop\local-ctf\tasks\<题名>`（示例） |
 | `remote-ctf（远程 zcode）` | 远端 `remote-ctf` | `/opt/remote-ctf/tasks/<题名>` |
 
 远程题先保存本机附件副本，上传时立即同步到远程题目录并校验，成功后才能开跑；回合结束回收产物。卡片始终显示项目选择和实际执行目录，折叠详情后仍可见。空闲时可逐题切换项目，已有会话会解除关联，需重新派发；运行、排队、上传和回收期间禁止切换。目录名在全部卡片之间保持唯一，防止切换项目后混用现场。
@@ -183,12 +183,12 @@ CTF 控制台已启动: http://localhost:7891/?token=xxxxxxxx
 对应命令不在 `PATH`、或检测不到 cc-switch 时，页面会给出原因；此时用同一页的「手动接入」复制命令或配置：
 
 ```powershell
-# Claude Code
-claude mcp add ctf-ops -- node C:/Users/lenovo/Desktop/ctf-web-zcode/mcp-server.cjs
+# Claude Code（把 <repo> 换成本机仓库的绝对路径）
+claude mcp add ctf-ops -- node <repo>/mcp-server.cjs
 ```
 
 ```json
-{ "mcpServers": { "ctf-ops": { "command": "node", "args": ["C:/Users/lenovo/Desktop/ctf-web-zcode/mcp-server.cjs"] } } }
+{ "mcpServers": { "ctf-ops": { "command": "node", "args": ["<repo>/mcp-server.cjs"] } } }
 ```
 
 主要工具（完整 35 个见下）：
@@ -251,8 +251,8 @@ claude mcp add ctf-ops -- node C:/Users/lenovo/Desktop/ctf-web-zcode/mcp-server.
 | 症状 | 处置 |
 |---|---|
 | 打不开页面 / 401 | 看启动日志里的带 token 地址；token 重置过就用新地址；确认 7891 没被占 |
-| 多题同时跑时本机很卡 | 先看是不是某道题在本机跑爆破或长扫描（任务管理器里的 CPU/GPU 占用）。出厂提示词第 8 条要求这类任务低优先级、限线程；自定义过全局提示词的不会自动带上这一条，需手动加。控制台自身的页面和桥接开销见 [专项审计](audit-2026-11-15.md) |
-| 派发后长时间无输出 | 先看卡片上的「最近活动」：显示「处理中」说明工具或推理在跑；显示「静默」说明没有任何事件。再看是否排队、桌面连接是否正常，核对原生会话的工具/权限/模型状态；发送确认丢失时先核对，避免重复派发。性能测量见 [专项审计](audit-2026-11-15.md) |
+| 多题同时跑时本机很卡 | 先看是不是某道题在本机跑爆破或长扫描（任务管理器里的 CPU/GPU 占用）。出厂提示词第 8 条要求这类任务低优先级、限线程；自定义过全局提示词的不会自动带上这一条，需手动加 |
+| 派发后长时间无输出 | 先看卡片上的「最近活动」：显示「处理中」说明工具或推理在跑；显示「静默」说明没有任何事件。再看是否排队、桌面连接是否正常，核对原生会话的工具/权限/模型状态；发送确认丢失时先核对，避免重复派发 |
 | 卡片 interrupted | 检查桌面连接与项目是否打开；明确失效的会话需重新派发，已确认 flag 会保留 |
 | 附件传不上 | 检查文件名是否为保留名；单文件超 `maxUploadMB`（默认 4096MB）返回 413 |
 | 断线后终端缺一段 | 缺口超出最近日志缓存时，点终端栏下载完整日志核对 |

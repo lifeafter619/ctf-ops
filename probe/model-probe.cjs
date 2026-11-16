@@ -1,6 +1,6 @@
 // 探测 v2:subscribe + setModel 后抓 model.available
 const { spawn } = require('child_process');
-const WS = 'C:\\Users\\lenovo\\Desktop\\ctf-web-zcode';
+const WS = require('node:path').join(__dirname, '..');
 const p = spawn('node', ['D:/Zcode/resources/glm/zcode.cjs', 'app-server'], { stdio: ['pipe', 'pipe', 'pipe'] });
 let buf = '';
 const send = o => p.stdin.write(JSON.stringify(o) + '\n');
