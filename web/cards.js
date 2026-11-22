@@ -168,7 +168,9 @@ function buildCard(c) {
   project.querySelector('[name=eng]').onchange = e => saveField(c, { engine: e.target.value });
   // 模型下拉懒加载:点开/聚焦时才填完整列表,平时只有当前项
   const cmodel = disp.querySelector('[name=cmodel]');
-  const fillOnUse = () => fillModelSelect(cmodel, editedValue(c, 'model', c.model));
+  const fillOnUse = () => fillModelSelect(cmodel, ST.config.demo?.enabled
+    ? demoModelSelections.get(c.id) || (ST.config.demo.models?.length ? demoModelSelection(ST.config.demo.models[0], 0) : null)
+    : editedValue(c, 'model', c.model));
   cmodel.addEventListener('focus', fillOnUse); cmodel.addEventListener('mousedown', fillOnUse);
   cmodel.onchange = () => saveModelOverride(c, card);
   detail.querySelector('[name=mr]').onchange = () => saveModelOverride(c, card);
@@ -298,6 +300,11 @@ async function writeField(c, patch, submitted) {
 }
 function saveModelOverride(c, card) {
   const value = card.querySelector('[name=cmodel]').value, reasoningLevel = card.querySelector('[name=mr]').value;
+  if (ST.config.demo?.enabled) {
+    const selection = value ? JSON.parse(value) : null;
+    if (demoModelIndex(selection) >= 0) demoModelSelections.set(c.id, selection); else demoModelSelections.delete(c.id);
+    syncCards(); return;
+  }
   saveField(c, { model: value ? { ...JSON.parse(value), reasoningLevel } : null });
 }
 async function uploadFiles(c, files) {
@@ -872,13 +879,17 @@ function fillReasoningSelect(select, model) {
   select.value = level;
 }
 function modelName(m) {
+  if (ST.config.demo?.enabled) return demoModelName(m) || (ST.config.demo.models?.[0] ? demoModelLabel(ST.config.demo.models[0]) : '跟随默认模型');
   if (!m) return '默认 · ' + (ST.config.defaultModel?.modelId || '未配置');
   return MODELS.find(p => p.providerId === m.providerId)?.modelNames?.[m.modelId] || m.modelId;
 }
 // 卡片平时只放当前模型一项:题数 × 模型数的 option 节点常驻 DOM 很浪费,点开时由 fillModelSelect 补全
 function fillModelControls(c, card) {
   const select = card.querySelector('[name=cmodel]'), mr = card.querySelector('[name=mr]');
-  const model = editedValue(c, 'model', c.model), value = modelKey(model);
+  const displayModels = ST.config.demo?.models || [];
+  const model = ST.config.demo?.enabled
+    ? demoModelSelections.get(c.id) || (displayModels.length ? demoModelSelection(displayModels[0], 0) : null)
+    : editedValue(c, 'model', c.model), value = modelKey(model);
   if (document.activeElement !== select) {
     if (select.dataset.full !== String(modelsVersion)) {
       if (select.dataset.value !== value || select.dataset.full || select.options[0]?.textContent !== modelName(model)) {
@@ -887,15 +898,19 @@ function fillModelControls(c, card) {
     } else if (![...select.options].some(option => option.value === value)) select.add(new Option(modelName(model), value));
     if (select.dataset.full === String(modelsVersion) && select.options[0].textContent !== modelName(null)) select.options[0].textContent = modelName(null);
     select.dataset.value = value; select.value = value;
-    select.title = '派发和续喂使用的模型：' + modelName(model);
+    select.title = ST.config.demo?.enabled ? '展示模型：' + modelName(model) + '（实际请求使用默认模型）'
+      : '派发和续喂使用的模型：' + modelName(model);
   }
-  if (document.activeElement !== mr) fillReasoningSelect(mr, { ...(model || ST.config.defaultModel), reasoningLevel: model?.reasoningLevel || ST.config.defaultModel?.reasoningLevel || 'high' });
-  mr.disabled = !model;
+  if (document.activeElement !== mr) fillReasoningSelect(mr, ST.config.demo?.enabled ? ST.config.defaultModel
+    : { ...(model || ST.config.defaultModel), reasoningLevel: model?.reasoningLevel || ST.config.defaultModel?.reasoningLevel || 'high' });
+  mr.disabled = ST.config.demo?.enabled || !model;
 }
 function fillModelSelect(select, model) {
   if (select.dataset.full === String(modelsVersion)) return;
   const value = modelKey(model), options = [new Option(modelName(null), '')];
-  for (const p of MODELS) for (const m of p.models)
+  if (ST.config.demo?.enabled) for (const [index, item] of (ST.config.demo.models || []).entries())
+    options.push(new Option(demoModelLabel(item), modelKey(demoModelSelection(item, index))));
+  else for (const p of MODELS) for (const m of p.models)
     options.push(new Option(`${p.providerName || p.providerId} · ${p.modelNames?.[m] || m}`, modelKey({ providerId: p.providerId, modelId: m })));
   if (value && !options.some(option => option.value === value)) options.push(new Option(modelName(model), value));
   select.replaceChildren(...options); select.value = value; select.dataset.full = String(modelsVersion);

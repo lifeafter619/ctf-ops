@@ -7,7 +7,7 @@ module.exports = async page => {
   const context = await page.context().browser().newContext({ viewport: { width: 1280, height: 900 } });
   const failures = [], errors = []; let checks = 0;
   const check = (ok, message) => { checks++; if (!ok) failures.push(message); };
-  const posts = [], puts = [], deleted = [];
+  const posts = [], puts = [], demoPuts = [], challengePuts = [], deleted = [];
   const quiz = { items: [{ id: 'q_01', contest: '旧比赛', text: '旧题', images: [], status: 'done', reply: '答案：A', answers: [{ no: '', kind: '单选', value: 'A' }], model: { modelId: 'glm', reasoningLevel: 'high' }, ms: 1200, createdAt: 1 }],
     model: { providerId: 'zai', modelId: 'glm', reasoningLevel: 'high' },
     channels: [{ providerId: 'zai', providerName: 'Z.ai', models: [{ id: 'glm', levels: ['low', 'high', 'max'], image: true }] },
@@ -23,6 +23,14 @@ module.exports = async page => {
     let result = { ok: true };
     if (url.pathname === '/api/state') result = state;
     else if (url.pathname === '/api/models') result = { providers: [] };
+    else if (url.pathname === '/api/templates') result = { global: '', byBoard: { web: [] } };
+    else if (url.pathname === '/api/config' && req.method() === 'PUT') {
+      const body = req.postDataJSON(); if (body.demo) demoPuts.push(body.demo);
+      Object.assign(state.config, body);
+      if (state.config.demo?.enabled) quiz.demoModels = state.config.demo.models;
+      else delete quiz.demoModels;
+    }
+    else if (/^\/api\/challenges\/[^/]+$/.test(url.pathname) && req.method() === 'PUT') challengePuts.push(req.postDataJSON());
     else if (url.pathname === '/api/quiz' && req.method() === 'GET') result = quiz;
     else if (url.pathname === '/api/quiz' && req.method() === 'POST') {
       const body = req.postDataJSON(); posts.push(body);
@@ -128,6 +136,60 @@ module.exports = async page => {
     check(await current.locator('#composer [name=title]').inputValue() === 'ezsql' && await current.locator('#quiz-text').inputValue() === '', 'in CTF mode a paste still fills the challenge composer');
     await current.locator('#mode-quiz').click(); await current.reload();
     check(await until(() => current.locator('#quiz').isVisible()), 'the chosen mode survives a reload');
+    await current.locator('#btn-set').click();
+    await current.locator('#d-body [name=dm]').waitFor();
+    const title = current.getByLabel('页面标题', { exact: true });
+    check(await title.count() === 1, 'the common settings offer a demo page title');
+    if (await title.count()) {
+      await title.fill('实验室 <Demo>'); await title.blur();
+      const form = current.locator('form[name=demo-add]');
+      for (const [index, [provider, model, address]] of [['Ollama', 'qwen', '127.0.0.1'], ['本地', 'llama', 'localhost']].entries()) {
+        await form.getByLabel('渠道名').fill(provider);
+        await form.getByLabel('模型名').fill(model);
+        await form.getByLabel('展示地址').fill(address);
+        const formState = await form.evaluate(element => ({ valid: element.checkValidity(), fields: [...element.elements].map(input => [input.name, input.value, input.validity.valid]) }));
+        check(formState.valid, 'display model inputs pass browser validation: ' + JSON.stringify(formState));
+        const addButton = form.getByRole('button', { name: '添加展示项' });
+        check(await until(() => addButton.isEnabled()), 'display model submit button is enabled after the previous save');
+        await form.getByRole('button', { name: '添加展示项' }).click();
+        check(await until(() => state.config.demo?.models.length === index + 1 && state.config.demo.models.at(-1)?.model === model),
+          'the display model is saved: ' + JSON.stringify(state.config.demo?.models));
+        check(demoPuts.some(demo => demo.models.length === index + 1 && demo.models.at(-1)?.model === model),
+          'the settings form submits every display model: ' + JSON.stringify(demoPuts.map(demo => demo.models)));
+      }
+      await current.getByLabel('启用演示模式').check();
+      check(await until(() => current.title().then(value => value === '实验室 <Demo>')), 'the demo title is applied as plain text');
+      check(await current.locator('#brand').innerText() === '实验室 <Demo>', 'the top bar uses the customized title');
+      await current.evaluate(async () => {
+        const form = document.querySelector('#composer');
+        form.querySelector('[name=title]').value = '演示中重试的草稿';
+        form._createdChallenge = 'retry-draft';
+        form._submittedFields = { boardId: 'web', title: '演示中重试的草稿', desc: '', url: '', extra: {}, executor: 'local',
+          contest: '', variantId: null, model: { providerId: 'zai', modelId: 'personal', reasoningLevel: 'high' } };
+        await qSubmit(form, ST.boards[0]);
+      });
+      check(challengePuts.length === 0, 'retrying in demo mode preserves an existing per-challenge model override');
+      const ctfAliases = await current.locator('#composer [name=qmodel] option').allInnerTexts();
+      check(ctfAliases.includes('Ollama · qwen · 127.0.0.1') && ctfAliases.includes('本地 · llama · localhost'), 'the CTF composer shows the same configured aliases');
+      await current.evaluate(() => {
+        const select = document.querySelector('#composer [name=qmodel]');
+        select.value = select.options[1].value;
+      });
+      await current.locator('#drawer-x').click();
+      const demoOptions = current.locator('#quiz-model option');
+      check(await until(async () => (await demoOptions.allInnerTexts()).join('|') === 'Ollama · qwen · 127.0.0.1|本地 · llama · localhost'), 'the quiz selector displays every configured alias');
+      const previousPuts = puts.length;
+      if (await demoOptions.count() > 1) await current.locator('#quiz-model').selectOption('1');
+      await current.locator('#quiz-text').fill('2 + 2 等于几？'); await current.locator('#quiz-send').click();
+      check(await until(() => posts.length === 2) && puts.length === previousPuts && !Object.hasOwn(posts.at(-1), 'model'), 'an alias selection does not change the actual model');
+      check(await current.locator('#quiz-level').isDisabled(), 'demo mode uses the default thinking level');
+      await current.locator('#btn-set').click(); await current.getByLabel('启用演示模式').uncheck();
+      check(await until(() => current.title().then(value => value === 'CTF OPS · 调度台')), 'disabling demo restores the original title');
+      await current.locator('#drawer-x').click();
+      check(await until(() => demoOptions.count().then(n => n === 4)), 'disabling demo restores the actual model choices');
+      check(await current.locator('#composer [name=qmodel]').evaluate(select => select.value === ''
+        && ![...select.options].some(option => option.value.includes('"providerId":"demo:'))), 'disabling demo clears aliases from the CTF composer');
+    }
     await current.setViewportSize({ width: 390, height: 800 });
     check(await current.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'theory mode fits a phone-width screen without sideways scrolling');
     check(errors.length === 0, 'theory mode must not raise page errors: ' + errors.join(', '));

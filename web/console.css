@@ -66,7 +66,7 @@ code{font:11px var(--mono);background:var(--bg3);border:1px solid var(--line);bo
 
 /* ---------- 顶栏 ---------- */
 #top{min-height:52px;display:flex;flex-wrap:wrap;align-items:center;gap:8px 16px;padding:8px 20px;background:var(--bg1);border-bottom:1px solid var(--line);flex:none}
-#brand{font-weight:800;font-size:15px;letter-spacing:.08em;white-space:nowrap}
+#brand{font-weight:800;font-size:15px;letter-spacing:.08em;white-space:nowrap;min-width:0;max-width:100%;overflow:hidden;text-overflow:ellipsis}
 #brand i{font-style:normal;color:var(--faint)}
 #conn{display:flex;align-items:center;gap:7px;font-size:12px;color:var(--dim);white-space:nowrap}
 #srv-dot{width:8px;height:8px;border-radius:50%;background:var(--c-failed);flex:none}
@@ -399,6 +399,7 @@ details.adv summary:hover,details.tline summary:hover{color:var(--tx)}
 .varitem .vh{display:flex;gap:6px;align-items:center}
 .varitem textarea{font:12px/1.5 var(--mono);min-height:100px}
 .boardrow{display:flex;gap:6px;align-items:center}
+.demo-model{justify-content:space-between;overflow-wrap:anywhere}
 .fieldrow{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.2fr) auto;gap:6px;align-items:center;padding:8px 0;border-bottom:1px solid var(--line)}
 .fieldrow input:nth-child(4){grid-column:1 / 3}
 .fieldrow input{font-size:12.5px}

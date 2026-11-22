@@ -105,6 +105,18 @@ route('PUT', /^\/api\/config$/, async (req, res) => {
       || (d.reasoningLevel != null && typeof d.reasoningLevel !== 'string')) throw httpError(400, 'defaultModel 需有效的 providerId/modelId/reasoningLevel');
     cfg.defaultModel = { providerId: d.providerId.trim(), modelId: d.modelId.trim(), reasoningLevel: d.reasoningLevel || 'high' };
   }
+  if (body.demo !== undefined) {
+    const demo = body.demo;
+    const validText = (value, max) => typeof value === 'string' && value.length <= max && !/[\r\n]/.test(value);
+    if (typeof demo?.enabled !== 'boolean' || !validText(demo.title, 120) || !Array.isArray(demo.models) || demo.models.length > 20)
+      throw httpError(400, '演示设置需有效的开关、页面标题和最多 20 条展示项');
+    const models = demo.models.map(entry => {
+      if (!validText(entry?.provider, 120) || !entry.provider.trim() || !validText(entry.model, 120) || !entry.model.trim() || !validText(entry.address, 240))
+        throw httpError(400, '每条展示项需有效的渠道名、模型名和展示地址');
+      return { provider: entry.provider.trim(), model: entry.model.trim(), address: entry.address.trim() };
+    });
+    cfg.demo = { enabled: demo.enabled, title: demo.title.trim(), models };
+  }
   if (body.defaultMode !== undefined) { if (!['yolo', 'build', 'plan'].includes(body.defaultMode)) throw httpError(400, 'defaultMode 非法'); cfg.defaultMode = body.defaultMode; }
   if (body.autoWriteup !== undefined) { if (typeof body.autoWriteup !== 'boolean') throw httpError(400, 'autoWriteup 必须为布尔值'); cfg.autoWriteup = body.autoWriteup; }
   if (body.executors !== undefined) cfg.executors = validateExecutors(body.executors);

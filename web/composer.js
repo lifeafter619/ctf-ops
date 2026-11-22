@@ -67,20 +67,25 @@ composer.querySelector('.cat-chips').onkeydown = e => {
 function syncQuickConfig(f, b) {
   if (f._submitting) return;
   const variants = ST.variants[b.id] || [];
+  const demo = ST.config.demo?.enabled, displayModels = ST.config.demo?.models || [];
   const options = {
     variant: variants.length ? variants.map(v => `<option value="${esc(v.id)}">${esc(v.name)}</option>`).join('') : '<option value="">默认解题</option>',
-    qmodel: `<option value="">跟随默认 · ${esc(ST.config.defaultModel?.modelId || '未配置')}</option>` + MODELS.flatMap(p => p.models.map(m =>
-      `<option value="${esc(JSON.stringify({ providerId: p.providerId, modelId: m, reasoningLevel: ST.config.defaultModel?.reasoningLevel || 'high' }))}">${esc(p.providerName || p.providerId)} · ${esc(p.modelNames?.[m] || m)}</option>`)).join(''),
+    qmodel: `<option value="">跟随默认${demo ? '' : ' · ' + esc(ST.config.defaultModel?.modelId || '未配置')}</option>` + (demo
+      ? displayModels.map((item, i) => `<option value="${esc(JSON.stringify(demoModelSelection(item, i)))}">${esc(demoModelLabel(item))}</option>`).join('')
+      : MODELS.flatMap(p => p.models.map(m =>
+        `<option value="${esc(JSON.stringify({ providerId: p.providerId, modelId: m, reasoningLevel: ST.config.defaultModel?.reasoningLevel || 'high' }))}">${esc(p.providerName || p.providerId)} · ${esc(p.modelNames?.[m] || m)}</option>`)).join('')),
   };
   for (const [name, html] of Object.entries(options)) {
     const select = f.querySelector(`[name=${name}]`);
     if (select.dataset.options === html) continue;
     const previous = select.value, label = select.selectedOptions[0]?.textContent;
+    const demoAlias = name === 'qmodel' && previous && JSON.parse(previous).providerId?.startsWith('demo:');
     // 切换题型时变体随板块重置;同板块的列表刷新(或模型列表)保留已选值
     const keep = name === 'qmodel' || select.dataset.bid === b.id;
     select.innerHTML = html; select.dataset.options = html; select.dataset.bid = b.id;
-    if ([...select.options].some(option => option.value === previous)) select.value = previous;
-    else if (previous && keep) { const option = new Option(label, previous); select.add(option); select.value = previous; }
+    if (name === 'qmodel' && demo) select.value = '';
+    else if ([...select.options].some(option => option.value === previous)) select.value = previous;
+    else if (previous && keep && !demoAlias) { const option = new Option(label, previous); select.add(option); select.value = previous; }
   }
 }
 // 按 key 复用已有输入框:板块字段变化或切换题型时保留已输入的值与焦点
@@ -156,12 +161,17 @@ async function qSubmit(f, b, start = false) {
   try {
     const model = f.querySelector('[name=qmodel]').value;
     const variant = f.querySelector('[name=variant]').value;
+    let selectedModel = model ? JSON.parse(model) : null;
+    if (ST.config.demo?.enabled) selectedModel = cid ? f._submittedFields?.model ?? null : null;
+    else if (selectedModel?.providerId?.startsWith('demo:')) selectedModel = null;
     const fields = { boardId: b.id, title, desc, url, extra, executor: f.querySelector('[name=executor]').value,
       contest: f.querySelector('[name=contest]').value.trim(),
-      variantId: variant === ST.variants[b.id]?.[0]?.id ? null : variant || null, model: model ? JSON.parse(model) : null };
+      variantId: variant === ST.variants[b.id]?.[0]?.id ? null : variant || null,
+      model: selectedModel };
     if (!cid) {
       const created = await api('POST', '/api/challenges', fields);
       cid = created.challenge.id; f._createdChallenge = cid;
+      if (ST.config.demo?.enabled && model) demoModelSelections.set(cid, JSON.parse(model));
       if (created.dirWarning) toast(created.dirWarning, 'err');
       if (fields.model || fields.variantId) await api('PUT', '/api/challenges/' + cid, { model: fields.model, variantId: fields.variantId });
     }

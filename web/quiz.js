@@ -4,7 +4,7 @@
 // 比赛分组只按题目上的名称归类,与 CTF 的比赛目录无关。
 let QUIZ = null;                 // /api/quiz 结果 { items, channels, model }
 let quizContest = localStorage.getItem('ops-quiz-contest') || '';
-let quizLoadTicket = 0, quizLoading = 0;
+let quizLoadTicket = 0, quizLoading = 0, demoQuizSelection = 0;
 const quizShots = [];            // 待发送截图(data URL)
 const quizCards = new Map();     // id → { stamp, node };内容没变的卡片不重建,选中的文字不会被别的题刷掉
 const quizContests = () => [...new Set((QUIZ?.items || []).map(item => item.contest).filter(Boolean))].sort((a, b) => a.localeCompare(b));
@@ -70,7 +70,8 @@ function quizCard(item) {
     const reply = el('div', 'quiz-reply'); reply.textContent = item.reply; answer.append(reply);
   }
   const foot = el('div', 'quiz-foot'), meta = el('span', 'hint');
-  meta.textContent = [item.model?.modelId, QUIZ_LEVEL_NAMES[item.model?.reasoningLevel] || item.model?.reasoningLevel, item.ms ? (item.ms / 1000).toFixed(1) + ' 秒' : '',
+  meta.textContent = [QUIZ.demoModels?.[demoQuizSelection] ? demoModelLabel(QUIZ.demoModels[demoQuizSelection]) : item.model?.modelId,
+    QUIZ_LEVEL_NAMES[item.model?.reasoningLevel] || item.model?.reasoningLevel, item.ms ? (item.ms / 1000).toFixed(1) + ' 秒' : '',
     new Date(item.createdAt).toLocaleTimeString()].filter(Boolean).join(' · ');
   foot.append(meta);
   if (item.status !== 'running') {
@@ -85,29 +86,40 @@ function quizCard(item) {
 }
 function renderQuiz() {
   if (!QUIZ) return;
-  const select = $('#quiz-model'), model = QUIZ.model, signature = JSON.stringify(QUIZ.channels);
-  if (select.dataset.options !== signature) {
-    select.dataset.options = signature;
-    select.innerHTML = QUIZ.channels.length ? QUIZ.channels.map((channel, c) => `<optgroup label="${esc(channel.providerName + (channel.offline ? '（zcode 桌面未连接）' : channel.via === 'zcode' ? '（经 zcode 桌面）' : ''))}">`
-      + channel.models.map((entry, i) => `<option value="${c}:${i}">${esc(entry.id)}${entry.image ? ' · 可看图' : ''}</option>`).join('') + '</optgroup>').join('') : '<option value="">没有可用模型</option>';
+  const select = $('#quiz-model'), model = QUIZ.model;
+  if (QUIZ.demoModels) {
+    demoQuizSelection = Math.min(demoQuizSelection, Math.max(0, QUIZ.demoModels.length - 1));
+    const signature = JSON.stringify(QUIZ.demoModels);
+    if (select.dataset.options !== signature) {
+      select.dataset.options = signature;
+      select.innerHTML = QUIZ.demoModels.map((item, index) => `<option value="${index}">${esc(demoModelLabel(item))}</option>`).join('') || '<option value="">未配置展示模型</option>';
+    }
+    select.value = String(demoQuizSelection);
+  } else {
+    const signature = JSON.stringify(QUIZ.channels);
+    if (select.dataset.options !== signature) {
+      select.dataset.options = signature;
+      select.innerHTML = QUIZ.channels.length ? QUIZ.channels.map((channel, c) => `<optgroup label="${esc(channel.providerName + (channel.offline ? '（zcode 桌面未连接）' : channel.via === 'zcode' ? '（经 zcode 桌面）' : ''))}">`
+        + channel.models.map((entry, i) => `<option value="${c}:${i}">${esc(entry.id)}${entry.image ? ' · 可看图' : ''}</option>`).join('') + '</optgroup>').join('') : '<option value="">没有可用模型</option>';
+    }
   }
   const channel = QUIZ.channels.findIndex(value => value.providerId === model?.providerId);
   const spec = QUIZ.channels[channel]?.models.find(entry => entry.id === model.modelId);
-  select.value = spec ? channel + ':' + QUIZ.channels[channel].models.indexOf(spec) : '';
-  select.disabled = !model;
+  if (!QUIZ.demoModels) select.value = spec ? channel + ':' + QUIZ.channels[channel].models.indexOf(spec) : '';
+  select.disabled = !model || !!QUIZ.demoModels && !QUIZ.demoModels.length;
   // 思考档位逐模型不同:只列 zcode 里该模型支持的档位
   const level = $('#quiz-level'), levels = spec?.levels || [];
   if (level.dataset.options !== levels.join()) {
     level.dataset.options = levels.join();
     level.innerHTML = levels.length ? levels.map(value => `<option value="${esc(value)}">${esc(QUIZ_LEVEL_NAMES[value] || '思考：' + value)}</option>`).join('') : '<option value="">无思考档位</option>';
   }
-  level.value = model?.reasoningLevel || ''; level.disabled = !levels.length;
+  level.value = model?.reasoningLevel || ''; level.disabled = !levels.length || !!QUIZ.demoModels;
   quizTip();
   const items = QUIZ.items.filter(item => (item.contest || '') === quizContest).reverse(); // 新题在最上面,紧挨输入框
   for (const id of quizCards.keys()) if (!items.some(item => item.id === id)) quizCards.delete(id);
   $('#quiz-empty').hidden = items.length > 0;
   $('#quiz-list').replaceChildren(...items.map(item => {
-    const stamp = [item.status, item.ms, item.reply?.length, item.error, !!ST?.linkToken].join();
+    const stamp = [item.status, item.ms, item.reply?.length, item.error, !!ST?.linkToken, demoQuizSelection].join();
     if (quizCards.get(item.id)?.stamp !== stamp) quizCards.set(item.id, { stamp, node: quizCard(item) });
     return quizCards.get(item.id).node;
   }));
@@ -161,6 +173,7 @@ async function quizSend() {
   });
   const saveModel = change => api('PUT', '/api/quiz/model', change).then(result => { QUIZ.model = result.model; }).catch(e => toast(e.message, 'err')).finally(renderQuiz);
   $('#quiz-model').onchange = e => {
+    if (QUIZ?.demoModels) { demoQuizSelection = Number(e.target.value) || 0; renderQuiz(); return; }
     const [c, i] = e.target.value.split(':'), channel = QUIZ?.channels[c];
     if (channel) saveModel({ providerId: channel.providerId, modelId: channel.models[i].id });
   };

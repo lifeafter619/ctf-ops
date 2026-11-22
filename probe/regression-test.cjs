@@ -3163,6 +3163,25 @@ test('local continuation stopped during configuration cannot send afterwards', a
   assert.equal(c.status, 'failed'); assert.equal(app.sessions.get(c.sessionId).turnOpen, false);
 });
 
+test('demo model aliases never override the configured default during dispatch or continuation', async t => {
+  const app = harness(t), c = app.add('demo-model-route'), selections = [];
+  const fallback = { providerId: 'fixture', modelId: 'real-default', reasoningLevel: 'high' };
+  app.store.config.defaultModel = fallback;
+  app.store.config.demo = { enabled: true, title: 'Demo', models: [{ provider: 'Ollama', model: 'qwen', address: '127.0.0.1' }] };
+  c.model = { providerId: 'demo-0', modelId: 'qwen', reasoningLevel: 'high' };
+  const original = app.zc.req;
+  app.zc.req = async (method, params) => {
+    if (method === 'session/setModel') selections.push(params.model);
+    return original(method, params);
+  };
+  await app.dispatchChallenge(c, true);
+  assert.equal(selections.at(-1).modelId, fallback.modelId);
+  app.turnCompleted(c);
+  await app.feedChallenge(c, 'continue with configured default');
+  assert.equal(selections.at(-1).modelId, fallback.modelId);
+  assert.equal((await api(app, 'GET', '/api/state')).body.challenges[0].model.modelId, 'qwen', 'the selected alias remains visible on its card');
+});
+
 test('local continuation model errors do not misclassify a missing model as an expired session', async t => {
   const app = harness(t), c = app.add('feed-settings-missing-model');
   await app.dispatchChallenge(c, true); app.turnCompleted(c);
@@ -3472,6 +3491,20 @@ test('interrupted index rows retain desktop-compatible metadata on insert and up
       assert.ok(['running', 'completed', 'error'].includes(JSON.parse(row.meta_json).status), status);
       if (status === 'draft' || status === 'interrupted') assert.equal(row.task_status, 'interrupted');
     }
+  } finally { db.close(); }
+});
+
+test('task index metadata records the model actually dispatched in demo mode', t => {
+  const app = harness(t), db = indexFixture(app), c = app.add('demo-index-model');
+  try {
+    c.sessionId = 'sess_demo_index'; c.status = 'running';
+    c.model = { providerId: 'old-provider', modelId: 'old-model', reasoningLevel: 'high' };
+    const dispatched = { providerId: 'default-provider', modelId: 'default-model', reasoningLevel: 'low' };
+    app.store.config.demo = { enabled: true, title: '', models: [] };
+    app.store.config.defaultModel = dispatched;
+    app.indexer.insertTask(c, c.sessionId, 'trace', 'default-provider/default-model', dispatched);
+    const row = db.prepare('SELECT meta_json FROM tasks WHERE task_id=?').get(c.sessionId);
+    assert.equal(JSON.parse(row.meta_json).thoughtLevel, 'low');
   } finally { db.close(); }
 });
 
@@ -6743,6 +6776,38 @@ test('theory questions go straight to the model API and the reply decides the qu
   assert.equal((await api(app, 'DELETE', '/api/quiz/' + item.id)).status, 200);
   assert.equal((await api(app, 'GET', `/api/quiz/${item.id}/images/0`)).status, 404);
   assert.deepEqual(fs.readdirSync(path.join(app.root, 'data', 'quiz')).sort(), [], 'deleting a question removes its screenshots');
+
+  const demo = { enabled: true, title: '模型演示', models: [
+    { provider: 'Ollama', model: 'qwen', address: '127.0.0.1' },
+    { provider: 'Local', model: 'llama', address: 'localhost' },
+  ] };
+  const defaultModel = { providerId: 'p-openai', modelId: 'm2', reasoningLevel: 'low' };
+  assert.equal((await api(app, 'PUT', '/api/config', { demo, defaultModel })).status, 200);
+  assert.deepEqual((await api(app, 'GET', '/api/config')).body.demo, demo);
+  assert.deepEqual((await api(app, 'GET', '/api/state')).body.config.demo, demo);
+  assert.equal((await api(app, 'PUT', '/api/config', { demo: { ...demo, models: [{ model: [] }] } })).status, 400);
+  const demoQuiz = (await api(app, 'GET', '/api/quiz')).body;
+  assert.deepEqual(demoQuiz.demoModels, demo.models);
+  assert.deepEqual(demoQuiz.model, defaultModel);
+  seen.length = 0;
+  const demoItem = (await api(app, 'POST', '/api/quiz', { text: '2 + 2 等于几？', wait: true })).body.item;
+  assert.deepEqual([demoItem.status, demoItem.model, seen[0].url, seen[0].body.model, seen[0].body.reasoning_effort],
+    ['done', defaultModel, '/v1/chat/completions', 'm2', 'low']);
+
+  assert.equal((await api(app, 'PUT', '/api/config', { defaultModel: { providerId: 'p-tpl', modelId: 'tm', reasoningLevel: 'enabled' } })).status, 200);
+  seen.length = 0;
+  assert.equal((await api(app, 'POST', `/api/quiz/${demoItem.id}/retry`, {})).body.item.model.modelId, 'tm');
+  await new Promise(resolve => setTimeout(resolve, 200));
+  assert.equal(seen[0].body.model, 'tm');
+
+  assert.equal((await api(app, 'PUT', '/api/config', { defaultModel: { ...defaultModel, modelId: 'unavailable' } })).status, 200);
+  seen.length = 0;
+  assert.equal((await api(app, 'POST', '/api/quiz', { text: '2 + 2 等于几？', wait: true })).status, 503);
+  assert.equal(seen.length, 0, 'demo mode does not fall back to another channel');
+  assert.equal((await api(app, 'PUT', '/api/config', { demo: { ...demo, enabled: false } })).status, 200);
+  const restored = (await api(app, 'GET', '/api/quiz')).body;
+  assert.equal(restored.demoModels, undefined);
+  assert.equal(restored.model.modelId, 'm1', 'leaving demo mode restores the saved theory model');
 });
 
 test('account channels such as Start Plan answer theory questions through the zcode desktop', async t => {

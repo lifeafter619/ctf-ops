@@ -108,7 +108,7 @@ async function stateResponse(req, res, m, urlObj) {
     timelineAt: lastTimelineAt,
     boards: store.boards, variants, contests: store.contests,
     config: { port: cfg.port, zcodeCli: cfg.zcodeCli, workspace: cfg.workspace, defaultModel: cfg.defaultModel,
-      defaultMode: cfg.defaultMode, maxConcurrent: cfg.maxConcurrent, flagRegex: cfg.flagRegex, flagFormats: cfg.flagFormats, flagAuto: cfg.flagAuto !== false, ringBufferKB: cfg.ringBufferKB,
+      demo: cfg.demo, defaultMode: cfg.defaultMode, maxConcurrent: cfg.maxConcurrent, flagRegex: cfg.flagRegex, flagFormats: cfg.flagFormats, flagAuto: cfg.flagAuto !== false, ringBufferKB: cfg.ringBufferKB,
       autoWriteup: cfg.autoWriteup, maxUploadMB: cfg.maxUploadMB, resumableUploads: true, shortcuts: cfg.shortcuts, executors: executorConfigs(), savedExecutors: cfg.executors || [],
       mcp: { node: process.execPath, server: MCP_SERVER },
       tokenMasked: cfg.token.slice(0, 4) + '…' + cfg.token.slice(-4) },

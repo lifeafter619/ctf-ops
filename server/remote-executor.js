@@ -333,7 +333,7 @@ class RemoteCliExecutor {
       codex: ['exec', '--json', '--skip-git-repo-check', '--sandbox', 'workspace-write', ...(resumeSid ? ['resume', resumeSid] : []), '-'],
     };
     const command = engine === 'zcode' ? ['python3', '-I', '-u', '-c', fs.readFileSync(path.join(__dirname, 'remote', 'zcode.py'), 'utf8'),
-      JSON.stringify({ root: this.cfg.remoteRoot, title: c.title, category: c.boardId, model: c.model || store.config.defaultModel, mode: c.mode || 'yolo', resume: resumeSid || null, solved: !!c.flag })]
+      JSON.stringify({ root: this.cfg.remoteRoot, title: c.title, category: c.boardId, model: requestModel(c), mode: c.mode || 'yolo', resume: resumeSid || null, solved: !!c.flag })]
       : [engine, ...argsByEngine[engine]];
     const runner = fs.readFileSync(path.join(__dirname, 'remote', 'run.py'), 'utf8');
     // -I: the task directory holds untrusted files that must not shadow the standard library.

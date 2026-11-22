@@ -94,7 +94,7 @@ const indexer = {
     }
     return undefined; // 设计§10:索引失败不影响会话本身
   },
-  insertTask(c, sessionId, traceId, modelLabel) {
+  insertTask(c, sessionId, traceId, modelLabel, model = c.model || store.config.defaultModel) {
     if (!zc.desktop && (c.nativeSession || c.remoteSession?.native)) return;
     if (zc.desktop && (executorIdOf(c) === 'local' || c.remoteSession?.native)) { this.updateTask(c); return; }
     if (!sessionId || !sessionId.startsWith('sess_')) return;
@@ -115,7 +115,7 @@ const indexer = {
         // 进而在桌面端接手(resume)时因参数回退撞上 "Gen UI output root ... must be absolute" 初始化失败(2026-10-31 实测)
         const meta = JSON.stringify({ taskId: sessionId, traceId: traceId || sessionId, title: c.title,
           workspacePath: env.workspace_path, createdAt: t, updatedAt: t, mode: c.mode || 'yolo',
-          model: modelLabel, thoughtLevel: (c.model && c.model.reasoningLevel) || store.config.defaultModel.reasoningLevel,
+          model: modelLabel, thoughtLevel: model?.reasoningLevel || store.config.defaultModel.reasoningLevel,
           provider: 'glm', status: status === 'interrupted' ? 'error' : status,
           target: (c.extra && c.extra.target) || null, titleOverridden: true });
         db.prepare(`INSERT INTO tasks (workspace_key, workspace_path, task_id, title, task_status,

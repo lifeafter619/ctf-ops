@@ -244,6 +244,7 @@ function savedNote(message = '已保存') {
 async function saveSetting(patch, message = '已保存') {
   try {
     await api('PUT', '/api/config', patch); Object.assign(ST.config, patch); fetchStateSoon();
+    if (quizMode() && (patch.demo || ST.config.demo?.enabled && patch.defaultModel)) loadQuiz();
     savedNote(message);
     return true;
   }
@@ -324,6 +325,67 @@ function renderFlagSection() {
   render(); check();
   return s;
 }
+function renderDemoSection() {
+  const section = el('div', 'sec');
+  section.innerHTML = `<label class="checkrow sec-t"><input type="checkbox" name="demo-enabled"> 启用演示模式</label>
+    <div class="fld"><label>页面标题</label><input name="demo-title" maxlength="120" placeholder="CTF OPS · 调度台"></div>
+    <div class="sec-t">模型展示项</div>
+    <div class="hint">演示模式下，这些别名仅用于展示，实际请求仍使用默认模型。</div>
+    <div name="demo-list"></div>
+    <form name="demo-add" class="sec">
+      <div class="fld"><label>渠道名</label><input name="provider" maxlength="120" placeholder="Ollama" required></div>
+      <div class="fld"><label>模型名</label><input name="model" maxlength="120" placeholder="qwen" required></div>
+      <div class="fld"><label>展示地址</label><input name="address" maxlength="240" placeholder="127.0.0.1"></div>
+      <button class="btn ghost">添加展示项</button>
+    </form>`;
+  let demo = { enabled: false, title: '', models: [], ...ST.config.demo }, pending = Promise.resolve();
+  const save = change => pending = pending.then(async () => {
+    const next = { ...demo, ...change(demo) };
+    if (!await saveSetting({ demo: next }, '演示设置已保存')) return false;
+    demo = next;
+    return true;
+  });
+  const enabled = section.querySelector('[name=demo-enabled]'), title = section.querySelector('[name=demo-title]');
+  enabled.checked = demo.enabled; title.value = demo.title;
+  enabled.onchange = async () => {
+    const value = enabled.checked;
+    if (!await save(() => ({ enabled: value })) && enabled.checked === value) enabled.checked = demo.enabled;
+  };
+  title.onchange = async () => {
+    const value = title.value;
+    await save(() => ({ title: value.trim() }));
+    if (title.value === value) title.value = demo.title;
+  };
+  title.onkeydown = event => { if (event.key === 'Enter' && !event.isComposing) title.blur(); };
+  const list = section.querySelector('[name=demo-list]'), form = section.querySelector('form'), add = form.querySelector('button');
+  const render = () => {
+    list.replaceChildren(...demo.models.map((item, index) => {
+      const row = el('div', 'boardrow demo-model'), label = el('span'), remove = el('button', 'x', '删除');
+      label.textContent = demoModelLabel(item);
+      remove.setAttribute('aria-label', `删除展示项 ${label.textContent}`);
+      remove.onclick = () => runAction(remove, async () => {
+        if (await save(({ models }) => ({ models: models.filter(entry => entry !== item) }))) render();
+      });
+      row.append(label, remove);
+      return row;
+    }));
+    add.disabled = demo.models.length >= 20;
+  };
+  form.onsubmit = event => {
+    event.preventDefault();
+    const fields = new FormData(form);
+    const item = Object.fromEntries([...fields].map(([key, value]) => [key, value.trim()]));
+    if (!item.provider || !item.model || add.disabled) return;
+    add.disabled = true;
+    save(({ models }) => ({ models: [...models, item] })).then(ok => {
+      if (ok && Object.entries(item).every(([key, value]) => form.elements.namedItem(key)?.value === value)) form.reset();
+      render();
+    });
+  };
+  render();
+  return section;
+}
+
 async function renderDispTab(body) {
   if (!MODELS.length) await loadModels();
   const cfg = ST.config;
@@ -351,7 +413,7 @@ async function renderDispTab(body) {
   mc.onchange = () => { if (mc.reportValidity()) saveSetting({ maxConcurrent: Number(mc.value) }, '同时解题数已保存'); };
   md.onchange = () => saveSetting({ defaultMode: md.value }, '默认权限已保存');
   aw.onchange = () => saveSetting({ autoWriteup: aw.checked }, aw.checked ? '已开启自动 writeup' : '已关闭自动 writeup');
-  body.append(tabIntro('最常调整的几项。<b>改动立刻保存并生效</b>，不用点保存。'), renderFlagSection(), s, s2);
+  body.append(tabIntro('最常调整的几项。<b>改动立刻保存并生效</b>，不用点保存。'), renderFlagSection(), s, renderDemoSection(), s2);
 }
 
 /* ---- 连接 tab ---- */

@@ -3,6 +3,11 @@
 const $ = s => document.querySelector(s);
 const el = (tag, cls, html) => { const e = document.createElement(tag); if (cls) e.className = cls; if (html != null) e.innerHTML = html; return e; };
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const demoModelLabel = ({ provider, model, address }) => [provider, model, address].filter(Boolean).join(' · ');
+const demoModelSelection = (model, index) => ({ providerId: 'demo:' + index, modelId: model.model });
+const demoModelIndex = model => model?.providerId?.startsWith('demo:') ? Number(model.providerId.slice(5)) : -1;
+const demoModelName = model => ST?.config?.demo?.models?.[demoModelIndex(model)] ? demoModelLabel(ST.config.demo.models[demoModelIndex(model)]) : '';
+const demoModelSelections = new Map();
 const fmtSize = n => n == null ? '' : n < 1024 ? n + 'B' : n < 1048576 ? (n/1024).toFixed(1) + 'K' : n < 1073741824 ? (n/1048576).toFixed(1) + 'M' : (n/1073741824).toFixed(1) + ' GiB';
 // 局域网 http://192.168.x.x 不是安全上下文,navigator.clipboard 不存在;回退到 execCommand 才能一键复制 flag
 async function copyText(text) {

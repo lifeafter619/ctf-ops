@@ -142,6 +142,7 @@ function defaultConfig() {
     zcodeCli: 'D:/Zcode/resources/glm/zcode.cjs',
     workspace: ROOT,
     defaultModel: { providerId: 'zai-api', modelId: 'GLM-5.3-Flash', reasoningLevel: 'high' },
+    demo: { enabled: false, title: '', models: [] },
     defaultMode: 'yolo',
     shortcuts: { dispatch: 'Enter', save: 'Ctrl+S', nextField: 'Ctrl+Enter', search: 'Ctrl+K', feed: 'Enter', bulk: 'Ctrl+Enter' },
     maxConcurrent: 4,
@@ -249,6 +250,8 @@ const store = {
     this._timers[what] = setTimeout(flush, 500);
   },
 };
+
+const requestModel = c => store.config.demo?.enabled ? store.config.defaultModel : c.model || store.config.defaultModel;
 
 const boardById = id => store.boards.find(b => b.id === id);
 const challengeById = id => store.challenges.find(c => c.id === id);

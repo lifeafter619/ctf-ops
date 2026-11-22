@@ -105,10 +105,16 @@ async function quizChannels() {
   return channels;
 }
 const quizFind = (channels, model) => channels.find(channel => channel.providerId === model?.providerId)?.models.find(entry => entry.id === model.modelId);
+const quizDemo = () => store.config.demo?.enabled === true;
 // 当前答题模型:保存的选择仍可用就用它,否则回落到 CTF 默认模型所在渠道,再否则第一个可用渠道。
 // 思考档位只能是该模型在 zcode 里支持的档位;没保存过、或换模型后原档位不再支持时取默认(中)
 function quizModel(channels) {
   const saved = store.config.quizModel, fallback = store.config.defaultModel;
+  if (quizDemo()) {
+    const spec = quizFind(channels, fallback);
+    if (!spec) return null;
+    return { ...fallback, reasoningLevel: spec.levels.includes(fallback.reasoningLevel) ? fallback.reasoningLevel : quizDefaultLevel(spec.levels) };
+  }
   const pick = quizFind(channels, saved) ? saved : quizFind(channels, fallback) ? fallback
     : channels[0] ? { providerId: channels[0].providerId, modelId: channels[0].models[0].id } : null;
   if (!pick) return null;
@@ -247,7 +253,8 @@ async function quizRun(item) {
 // 只登记为作答中(选不出模型就抛错);真正作答由调用方接着调 quizRun
 async function quizBegin(item) {
   const model = quizModel(await quizChannels());
-  if (!model) throw httpError(503, '没有可用的模型渠道：请连接 zcode 桌面（Start Plan 等账号渠道经它作答），或在 zcode 里添加带 API Key 的渠道');
+  if (!model) throw httpError(503, quizDemo() ? '演示模式需要可直连的默认模型，请在设置中选择带 API Key 的渠道。'
+    : '没有可用的模型渠道：请连接 zcode 桌面（Start Plan 等账号渠道经它作答），或在 zcode 里添加带 API Key 的渠道');
   // rev:页面据此丢弃晚到的旧快照(发题的 HTTP 应答可能比「已失败」的 SSE 事件晚到)
   Object.assign(item, { model, status: 'running', reply: '', answers: [], error: '', ms: 0, rev: (item.rev || 0) + 1 });
   quizSave(); sseSend({ type: 'quiz', item });
@@ -255,8 +262,9 @@ async function quizBegin(item) {
 
 // --- 路由 ---
 route('GET', /^\/api\/quiz$/, async (req, res) => {
-  const channels = await quizChannels();
+  const demo = quizDemo(), channels = await quizChannels();
   json(res, 200, { items: quizStore().items, model: quizModel(channels), desktop: !!zc.desktop && !zc.down,
+    ...(demo ? { demoModels: store.config.demo.models } : {}),
     channels: channels.map(({ providerId, providerName, via, offline, models }) => ({ providerId, providerName, ...(via ? { via } : {}), ...(offline ? { offline } : {}),
       models: models.map(({ id, levels, image }) => ({ id, levels, image })) })) });
 });
@@ -316,6 +324,7 @@ route('GET', /^\/api\/quiz\/(q_[0-9a-f]+)\/images\/(\d+)$/, async (req, res, m) 
   res.end(req.method === 'HEAD' ? undefined : bytes);
 });
 route('PUT', /^\/api\/quiz\/model$/, async (req, res) => {
+  if (quizDemo()) throw httpError(409, '演示模式使用设置中的默认模型');
   const body = await readJsonBody(req), channels = await quizChannels(), current = quizModel(channels) || {};
   const next = { providerId: body.providerId ?? current.providerId, modelId: body.modelId ?? current.modelId, reasoningLevel: body.reasoningLevel ?? current.reasoningLevel };
   const spec = quizFind(channels, next), channel = channels.find(value => value.providerId === next.providerId);

@@ -7,7 +7,7 @@ const precheckCache = { key: '', at: 0, epoch: 0, pending: new Map() };
 async function precheckModel(c) {
   if (zc.desktop) return { ok: true, skipped: true }; // Native send validates the selection; avoid an extra model generation before it.
   if (executorIdOf(c) !== 'local') return { ok: true }; // provider 预检是 zcode app-server 专属;远程引擎用 ssh 探活
-  const m = c.model || store.config.defaultModel;
+  const m = requestModel(c);
   const workspace = c.workspace || store.config.workspace;
   const key = JSON.stringify([workspace, m.providerId, m.modelId]);
   if (precheckCache.key === key && now() - precheckCache.at < 60000) return { ok: true, cached: true };
@@ -89,7 +89,7 @@ async function checkNativeReadiness(c = { executor: 'local' }, workspace) {
   try {
     if (executorIdOf(c) !== 'local' && executorRestartRequired(executorIdOf(c))) throw Object.assign(new Error('远程连接配置已保存但尚未生效，请重启控制台后重新检查。'), { code: 'EXECUTOR_RESTART_REQUIRED' });
     if (!zc.desktop || zc.down) throw Object.assign(new Error(zc.error || '尚未连接 zcode 桌面；请通过启动控制台.cmd 启动，已有 zcode 需退出后再打开。'), { code: 'PROC_DOWN' });
-    const response = await zc.req('workspace/check', { workspace: workspace || nativeWorkspace(c), model: modelSelection(c.model || store.config.defaultModel) }, 15000);
+    const response = await zc.req('workspace/check', { workspace: workspace || nativeWorkspace(c), model: modelSelection(requestModel(c)) }, 15000);
     if (response.error) throw Object.assign(new Error(response.error.message), { code: response.error.code });
     if (response.result?.ok !== true) throw new Error('桌面未返回有效的检查结果，请更新并重启控制台。');
     result = { ...response.result, checkedAt: now(), msg: '项目和模型设置已核对；尚未测试模型实际回复。' };
@@ -158,7 +158,7 @@ async function startSession(c) {
     // 2026-11 决赛-ColdChain 实测)。不看 ex.readiness 的缓存结论:它最多旧一分钟,桌面刚恢复时会把排队的题误拒出队列
     checkedTaskDir(c, true);
     const workspace = nativeWorkspace({ ...c, remoteSession: null });
-    const m = c.model || store.config.defaultModel;
+    const m = requestModel(c);
     if (native) {
       const readiness = await checkNativeReadiness({ ...c, model: m }, workspace);
       if (!readiness.ok) throw httpError(409, readiness.msg, { code: readiness.code });
@@ -218,7 +218,7 @@ async function startSession(c) {
     if (old) { flushLogBuf(c, old, true); if (!sessions.get(old)?.logBuf) sessions.delete(old); }
     addTimeline(c, old ? 'redispatched' : 'dispatched', old ? `旧会话 ${old}` : '');
     const modelLabel = `${m.providerId}/${m.modelId}`;
-    indexer.insertTask(c, sid, traceId, modelLabel);
+    indexer.insertTask(c, sid, traceId, modelLabel, m);
     indexer.updateTask(c);
     mirrorMeta(c);
     sseSend({ type: 'refresh' });
@@ -566,7 +566,7 @@ async function feedChallenge(c, text, options = {}) {
   s.turnOpen = true;
   s.turnPurpose = options.purpose || 'solve';
   setStatus(c, s.turnPurpose === 'writeup' ? 'solved' : 'running');
-  const model = c.model || store.config.defaultModel, cached = s.nativeSettings;
+  const model = requestModel(c), cached = s.nativeSettings;
   // Warm local sessions skip the status read: runtime admission rejects concurrent prompts itself,
   // and the inline selection keeps the card's model like the desktop composer does.
   let warm = native && ex === zc && !s.connectionLost && cached?.desktop === zc.desktop && cached.key === modelKey(model)

@@ -67,10 +67,16 @@ async function loadState(revision) {
     const position = new Map((ST?.challenges || []).map((c, i) => [c.id, i]));
     next.challenges.sort((a, b) => (position.get(a.id) ?? 1e9) - (position.get(b.id) ?? 1e9));
   }
+  const quizConfigChanged = JSON.stringify(ST?.config.demo) !== JSON.stringify(next.config.demo)
+    || next.config.demo?.enabled && JSON.stringify(ST?.config.defaultModel) !== JSON.stringify(next.config.defaultModel);
+  if (JSON.stringify(ST?.config.demo) !== JSON.stringify(next.config.demo)) {
+    modelsVersion++;
+    demoModelSelections.clear();
+  }
   ST = next;
   syncFlagHighlightSource();
   // zcode 桌面连上或断开后,理论题可用的账号渠道随之变化
-  if (QUIZ && !!QUIZ.desktop !== !!(ST.serverOk && ST.nativeDesktop)) loadQuiz();
+  if (QUIZ && (quizConfigChanged || !!QUIZ.desktop !== !!(ST.serverOk && ST.nativeDesktop))) loadQuiz();
   startupError = '';
   challengesById.clear();
   for (const c of ST.challenges) challengesById.set(c.id, c);
@@ -92,6 +98,7 @@ async function loadState(revision) {
   if (rolledBackBoardFields && drawerTab === 'board' && $('#drawer').classList.contains('open')) renderDrawer('board');
   if (!quizMode() && !sessionStorage.getItem('ops-contest-asked')) { sessionStorage.setItem('ops-contest-asked', '1'); openContestDialog(); }
 }
+const defaultPageTitle = document.title;
 function updateStats() {
   if (!ST) return;
   const active = ST.challenges.filter(c => !c.archived);
@@ -101,7 +108,12 @@ function updateStats() {
   $('#workspace-count').textContent = active.length;
   // 操作者多在 CTF 平台标签页:待确认、意外中断、等待权限的题数挂到标签标题,切走也能看到
   const attention = active.filter(needsAttention).length;
-  document.title = (attention ? `(${attention}) 待处理 · ` : '') + 'CTF OPS · 调度台';
+  const title = ST.config.demo?.enabled ? ST.config.demo.title : '';
+  const brand = $('#demo-brand');
+  if (brand.textContent !== title) brand.textContent = title;
+  brand.hidden = !title;
+  brand.previousElementSibling.hidden = !!title;
+  document.title = (attention ? `(${attention}) 待处理 · ` : '') + (ST.config.demo?.enabled && title ? title : defaultPageTitle);
 }
 
 // 宽屏录入台与题目并排常驻;窄屏才用两个标签切换
