@@ -128,7 +128,7 @@ function trackSession(sessionId, challenge) {
       const disk = diskLogTailCached(challenge);
       s.rb.push(disk.tail);
       // Continue the stream the browser already holds (released tracker or disk snapshot) instead of resetting its scrollback.
-      if (disk.tail) { s.streamId = disk.streamId; s.rb.total = disk.logOffset ?? disk.tail.length; logTailCache.delete(challenge.id); }
+      if (disk.tail) { s.streamId = disk.streamId; s.rb.total = disk.logOffset ?? disk.tail.length; deleteLogTailCache(challenge.id); }
     }
     catch (e) { s.logError = '日志读取失败: ' + e.message; console.error('[log]', challenge.id, s.logError); }
     sessions.set(sessionId, s);

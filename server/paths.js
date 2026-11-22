@@ -82,21 +82,51 @@ function diskLogTail(c) {
   } finally { if (fd !== undefined) fs.closeSync(fd); }
 }
 
-// /api/state 每次刷新都会为未跟踪卡片(终态/重启后)读约 24KB 日志尾,
-// 路径、文件身份与元数据未变时复用尾部,不重复读取和传输已同步日志
-const logTailCache = new Map(); // challengeId → {revision, tail, streamId, logOffset?}
-function diskLogTailCached(c) {
+// Keep recent tail text bounded; revision metadata lets synced clients avoid rereading evicted tails.
+const LOG_TAIL_CACHE_CHAR_LIMIT = 256 * 1024, LOG_TAIL_CACHE_ENTRY_LIMIT = 128;
+const logTailCache = new Map(); // challengeId → {revision, tail?, streamId, logOffset?}
+const logTailTextCache = new Map(); // LRU containing only entries whose tail is retained
+let logTailCacheChars = 0;
+function dropCachedLogTail(id, entry = logTailCache.get(id)) {
+  if (entry?.tail !== undefined) { logTailCacheChars -= entry.tail.length; entry.tail = undefined; }
+  logTailTextCache.delete(id);
+}
+function deleteLogTailCache(id) {
+  dropCachedLogTail(id);
+  logTailCache.delete(id);
+}
+function trimLogTailCache() {
+  while (logTailCacheChars > LOG_TAIL_CACHE_CHAR_LIMIT || logTailTextCache.size > LOG_TAIL_CACHE_ENTRY_LIMIT) {
+    const oldest = logTailTextCache.entries().next().value;
+    if (!oldest) break;
+    dropCachedLogTail(oldest[0], oldest[1]);
+  }
+}
+function diskLogTailCached(c, known) {
   try {
     const file = sessionLogPath(c), st = fs.statSync(file);
     const revision = JSON.stringify([file, st.dev, st.ino, st.ctimeMs, st.mtimeMs, st.size]);
-    const hit = logTailCache.get(c.id);
-    if (hit?.revision === revision) return hit;
-    const tail = diskLogTail(c);
-    const entry = { revision, tail, streamId: 'disk-' + rid(16) };
-    logTailCache.set(c.id, entry);
+    let entry = logTailCache.get(c.id);
+    if (entry?.revision !== revision) {
+      deleteLogTailCache(c.id);
+      entry = { revision, tail: undefined, streamId: 'disk-' + rid(16) };
+      logTailCache.set(c.id, entry);
+    }
+    if (known?.streamId === entry.streamId && entry.logOffset !== undefined && known.offset >= entry.logOffset) {
+      dropCachedLogTail(c.id, entry);
+      return entry;
+    }
+    if (entry.tail === undefined) {
+      entry.tail = diskLogTail(c);
+      entry.logOffset ??= entry.tail.length;
+      logTailCacheChars += entry.tail.length;
+    }
+    logTailTextCache.delete(c.id);
+    logTailTextCache.set(c.id, entry);
+    trimLogTailCache();
     return entry;
   } catch (e) {
-    if (e.code === 'ENOENT') { logTailCache.delete(c.id); return { tail: '', streamId: 'disk-missing' }; }
+    if (e.code === 'ENOENT') { deleteLogTailCache(c.id); return { tail: '', streamId: 'disk-missing', logOffset: 0 }; }
     throw e;
   }
 }
@@ -108,7 +138,7 @@ function releaseSession(sid, c) {
       const disk = diskLogTailCached(c);
       // Releasing memory must not reset the browser's existing scrollback.
       if (disk.tail === s.rb.tail(8000).replace(/^[\uDC00-\uDFFF]/, '')) { disk.streamId = s.streamId; disk.logOffset = s.rb.total; }
-    } catch { logTailCache.delete(c.id); }
+    } catch { deleteLogTailCache(c.id); }
   }
   sessions.delete(sid);
 }

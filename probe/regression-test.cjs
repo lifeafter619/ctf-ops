@@ -72,7 +72,7 @@ function harness(t, options = {}) {
     clearTimeout, setInterval: (fn, ms) => { intervals.set(ms, fn); return 0; }, clearInterval,
   });
   // Baseline comparisons (performance-check, load-check) evaluate older sources that predate some of these names.
-  const exported = 'store zc ZcClient RingBuf sessions queue pump indexer server INDEX_REQUIRED_COLS T_GLOBAL SEARCH_POLICY DEFAULT_TEMPLATES renderPrompt precheckModel makeFlagWindow newChallenge mirrorMeta dispatchChallenge stopChallenge feedChallenge turnStarted turnCompleted appendDelta flushAllLogs setStatus reconcile correctStaleRunning sseClients sseSend autoWriteup nativeWorkspace pauseNativeSessions killOrphanAppServer sidIndex challengeBySession RemoteCliExecutor remoteExecutors executorIdOf startupRemoteExecutors cleanupCancelledUploads parseQuizAnswers quizChannels quizLevelParams armStartupWatch verifyWriteupArtifact extractWriteupBlock sanitizeTitle remoteSafeNameOk restoreWorkflow upgradeFactoryTemplates setStall'.split(' ');
+  const exported = 'store zc ZcClient RingBuf sessions queue pump indexer server INDEX_REQUIRED_COLS T_GLOBAL SEARCH_POLICY DEFAULT_TEMPLATES renderPrompt precheckModel makeFlagWindow newChallenge mirrorMeta dispatchChallenge stopChallenge feedChallenge turnStarted turnCompleted appendDelta flushAllLogs setStatus reconcile correctStaleRunning sseClients sseSend autoWriteup nativeWorkspace pauseNativeSessions killOrphanAppServer sidIndex challengeBySession RemoteCliExecutor remoteExecutors executorIdOf startupRemoteExecutors cleanupCancelledUploads parseQuizAnswers quizChannels quizLevelParams armStartupWatch verifyWriteupArtifact extractWriteupBlock sanitizeTitle remoteSafeNameOk restoreWorkflow upgradeFactoryTemplates setStall logTailCache'.split(' ');
   if (!monolith) for (const name of PARTS.slice(0, -1)) vm.runInContext(readPart(name), context, { filename: partFile(repo, name) });
   const app = vm.runInContext(source.slice(0, boundary)
     + `\n({${exported.map(name => `${name}: typeof ${name} === 'undefined' ? undefined : ${name}`).join(', ')}})`, context);
@@ -4555,6 +4555,35 @@ test('untracked log tails refresh when the file grows on disk', async t => {
   assert.equal(await read(), 'first\n');
   fs.appendFileSync(logPath, 'second\n');
   assert.equal(await read(), 'first\nsecond\n');
+});
+
+test('disk log tail cache bounds memory and skips rereads for synced clients', async t => {
+  let readBytes = 0;
+  const openFiles = new Map();
+  const app = harness(t, { fs: { ...fs,
+    openSync(file, ...args) { const fd = fs.openSync(file, ...args); openFiles.set(fd, String(file)); return fd; },
+    readSync(fd, ...args) { const count = fs.readSync(fd, ...args); if (openFiles.get(fd)?.endsWith('session.log')) readBytes += count; return count; },
+    closeSync(fd) { try { return fs.closeSync(fd); } finally { openFiles.delete(fd); } },
+  } });
+  for (let i = 0; i < 80; i++) {
+    const c = app.add('bounded-tail-' + i);
+    fs.writeFileSync(path.join(app.root, 'tasks', c.dir, 'session.log'), 'x'.repeat(8000));
+  }
+  const full = await api(app, 'GET', '/api/state');
+  const cachedChars = [...app.logTailCache.values()].reduce((sum, entry) => sum + (entry.tail?.length || 0), 0);
+  assert.ok(cachedChars <= 256 * 1024, `cached tails must stay below 256 Ki characters, got ${cachedChars}`);
+  const have = full.body.challenges.map(c => `${c.id}~${c.streamId}~${c.logOffset}`).join(',');
+  const beforeSync = readBytes;
+  const synced = await api(app, 'POST', '/api/state', { have });
+  assert.ok(synced.body.challenges.every(c => c.logTail === ''));
+  assert.equal(readBytes, beforeSync, 'evicted tails for synced clients must not be read again');
+  const first = full.body.challenges[0];
+  const staleHave = full.body.challenges.slice(1).map(c => `${c.id}~${c.streamId}~${c.logOffset}`)
+    .concat(`${first.id}~${first.streamId}~${first.logOffset - 1}`).join(',');
+  const beforeStale = readBytes;
+  const stale = await api(app, 'POST', '/api/state', { have: staleHave });
+  assert.equal(stale.body.challenges.find(c => c.id === first.id).logTail, 'x'.repeat(8000));
+  assert.equal(readBytes, beforeStale + 8000, 'only a stale client needs the evicted tail reread');
 });
 
 test('cold state reads only enough disk bytes to reconstruct the full log tail', async t => {

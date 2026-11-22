@@ -74,7 +74,7 @@ async function stateResponse(req, res, m, urlObj) {
     }
     const known = have.get(c.id);
     try {
-      const disk = s || !wantLogs ? null : diskLogTailCached(c);
+      const disk = s || !wantLogs ? null : diskLogTailCached(c, known);
       o.streamId = s ? s.streamId : disk?.streamId ?? 'logs-skipped';
       o.logOffset = s ? s.rb.total : disk ? disk.logOffset ?? disk.tail.length : 0;
       const synced = !wantLogs || (!s?.logError && known?.streamId === o.streamId && known.offset >= o.logOffset);
@@ -496,7 +496,7 @@ route('DELETE', /^\/api\/challenges\/(c_[0-9a-f]+)$/, async (req, res, m, urlObj
   indexer.deleteTask(c);
   zc.desktop?.forget?.(c.sessionId)?.catch(error => log('[zc] 订阅清理失败:', error.message));
   for (const [sid, s] of sessions) if (s.challengeId === c.id) sessions.delete(sid);
-  logTailCache.delete(c.id);
+  deleteLogTailCache(c.id);
   store.challenges = remaining;
   if (c.sessionId) sidIndex.delete(c.sessionId); // 数组删除点之一:重派发时也会清旧 sid(见 startSession),幽灵条目必须清干净
   if (urlObj.searchParams.get('purgeDir') === '1') purgeTaskDir(c);
