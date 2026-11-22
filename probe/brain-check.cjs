@@ -64,24 +64,15 @@ test('state notes refuse the repository root and leave it clean', t => {
   assert.deepEqual(files.filter(file => fs.existsSync(file)), before);
 });
 
-test('state notes write state.md only when state content was given', t => {
-  const directory = temporary(t);
-  const result = spawnSync('python', [path.join(root, 'brain/tools/state_note.py'), '--state-dir', directory, '--fact', 'hello'], {
-    encoding: 'utf8', windowsHide: true,
-  });
-  assert.equal(result.status, 0, result.stderr);
-  assert.ok(fs.existsSync(path.join(directory, 'state.md')));
-  assert.equal(fs.existsSync(path.join(directory, 'evidence.md')), false);
-});
-
-test('state notes write evidence.md only when evidence content was given', t => {
-  const directory = temporary(t);
-  const result = spawnSync('python', [path.join(root, 'brain/tools/state_note.py'), '--state-dir', directory, '--evidence', 'hello'], {
-    encoding: 'utf8', windowsHide: true,
-  });
-  assert.equal(result.status, 0, result.stderr);
-  assert.ok(fs.existsSync(path.join(directory, 'evidence.md')));
-  assert.equal(fs.existsSync(path.join(directory, 'state.md')), false);
+test('state notes write only the requested file', t => {
+  for (const [args, expected] of [[['--fact', 'hello'], ['state.md']], [['--evidence', 'hello'], ['evidence.md']]]) {
+    const directory = temporary(t);
+    const result = spawnSync('python', [path.join(root, 'brain/tools/state_note.py'), '--state-dir', directory, ...args], {
+      encoding: 'utf8', windowsHide: true,
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(fs.readdirSync(directory).sort(), expected);
+  }
 });
 
 test('state notes write both files with the existing section format when both received content', t => {
@@ -223,7 +214,7 @@ test('source hunting accepts native Windows task and output paths', t => {
   assert.ok(fs.existsSync(path.join(output, 'exact-probes.txt')));
 });
 
-test('source hunting accepts an explicit task directory and normalizes URLs and scanner limits', t => {
+test('source hunting accepts an explicit task directory and normalizes the target URL', t => {
   const directory = path.join(temporary(t), 'task');
   fs.mkdirSync(directory);
   const output = path.join(directory, 'artifacts', 'web');
@@ -232,11 +223,6 @@ test('source hunting accepts an explicit task directory and normalizes URLs and 
   const probes = fs.readFileSync(path.join(output, 'exact-probes.txt'), 'utf8');
   assert.ok(probes.includes('URL:https://example.invalid/robots.txt'));
   assert.equal(probes.includes('https://example.invalid//'), false);
-  const args = result.stdout.split(/\r?\n/).filter(line => line.startsWith('ARG:')).map(line => line.slice(4));
-  for (const [option, value] of [['--threads', '10'], ['--timeout', '10'], ['--max-rate', '30']]) {
-    assert.equal(args[args.indexOf(option) + 1], value, `${option} limit`);
-  }
-  assert.ok(args.includes('--force-extensions'));
 });
 
 test('source hunting requires a current task directory before writing or probing', t => {
@@ -260,7 +246,7 @@ test('source hunting rejects a missing or non-directory task path without creati
   assert.equal(fs.readFileSync(file, 'utf8'), 'original task file');
 });
 
-test('source hunting bounds scanner threads, timeout, and request rate', t => {
+test('source hunting applies bounded scanner settings and backup extensions', t => {
   const state = temporary(t).replaceAll('\\', '/');
   const result = shell('web_source_hunt.sh', ['--url', 'https://example.invalid', '--output', `${state}/artifacts/web`], webStub, { CTF_STATE_DIR: state });
   assert.equal(result.status, 0, result.stderr);
@@ -268,13 +254,7 @@ test('source hunting bounds scanner threads, timeout, and request rate', t => {
   for (const [option, value] of [['--threads', '10'], ['--timeout', '10'], ['--max-rate', '30']]) {
     assert.equal(args[args.indexOf(option) + 1], value, `${option} limit`);
   }
-});
-
-test('source hunting actually applies its backup extension list to plain wordlist entries', t => {
-  const state = temporary(t).replaceAll('\\', '/');
-  const result = shell('web_source_hunt.sh', ['--url', 'https://example.invalid', '--output', `${state}/artifacts/web`], webStub, { CTF_STATE_DIR: state });
-  assert.equal(result.status, 0, result.stderr);
-  assert.ok(result.stdout.split(/\r?\n/).includes('ARG:--force-extensions'));
+  assert.ok(args.includes('--force-extensions'));
 });
 
 test('source hunting rejects traversal and other task paths before writing', t => {
