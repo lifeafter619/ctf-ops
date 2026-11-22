@@ -129,14 +129,15 @@ class ZcClient {
     p.stdout.on('data', d => {
       if (this.proc !== p) return;
       this._buf += d;
-      let i, consumed = false;
-      while ((i = this._buf.indexOf('\n')) >= 0) {
-        if (i > RPC_MAX_LINE_CHARS) { streamFailed(new Error('app-server 协议行超过 8M 字符')); return; }
-        const line = this._buf.slice(0, i); this._buf = this._buf.slice(i + 1);
-        consumed = true;
+      // 行分割只扫一次 offset,循环后整体 slice 一次:逐行 slice 把剩余缓冲反复拷贝,
+      // 高流量(多会话并发流式输出)时是 O(n²) 的 CPU/GC 放大
+      let pos = 0, i;
+      while ((i = this._buf.indexOf('\n', pos)) >= 0) {
+        if (i - pos > RPC_MAX_LINE_CHARS) { streamFailed(new Error('app-server 协议行超过 8M 字符')); return; }
+        const line = this._buf.slice(pos, i); pos = i + 1;
         if (line.trim()) this._handleLine(line);
       }
-      if (consumed && this._buf) this._buf = copyText(this._buf);
+      this._buf = pos && pos < this._buf.length ? copyText(this._buf.slice(pos)) : pos ? '' : this._buf;
       if (this._buf.length > RPC_MAX_LINE_CHARS) streamFailed(new Error('app-server 协议行超过 8M 字符'));
     });
     p.stderr.setEncoding('utf8');

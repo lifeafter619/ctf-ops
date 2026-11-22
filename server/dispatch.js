@@ -328,11 +328,13 @@ function watchRemoteRun(c, ex, run) {
   run.proc.stdout.on('data', d => {
     if (ex.runs.get(c.id) !== run) return;
     run.buf += d;
-    let i;
-    while ((i = run.buf.indexOf('\n')) >= 0) {
-      const line = run.buf.slice(0, i); run.buf = run.buf.slice(i + 1);
+    // 与 zcclient 同款:offset 一次扫描,循环后整体 slice,逐行 slice 是 O(n²) 拷贝
+    let pos = 0, i;
+    while ((i = run.buf.indexOf('\n', pos)) >= 0) {
+      const line = run.buf.slice(pos, i); pos = i + 1;
       if (line.trim()) { touchSession(c.sessionId); parseCliStreamLine(run, c, line); }
     }
+    if (pos) run.buf = run.buf.length > pos ? run.buf.slice(pos) : '';
     if (run.buf.length > 4 * 1024 * 1024) run.buf = run.buf.slice(-65536); // 单行爆量保护
   });
   let errTail = '';

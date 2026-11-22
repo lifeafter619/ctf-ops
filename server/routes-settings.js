@@ -167,17 +167,20 @@ function runProcess(file, args, options, timeout = 30000) {
     let child;
     try { child = spawn(file, args, { windowsHide: true, ...options }); }
     catch (error) { return resolve({ code: -1, output: error.message }); }
+    // 输出只用于错误提示,有界即够:异常 CLI 刷屏 30 秒不能撑大内存
+    const OUTPUT_CAP = 2 * 1024 * 1024;
     let output = '', done = false;
     const finish = code => { if (done) return; done = true; clearTimeout(timer); resolve({ code, output: output.trim() }); };
     const timer = setTimeout(() => {
       // Windows 上经 shell 启动时 kill 只结束 cmd 包装,真正的子进程会成孤儿继续写配置;整棵结束
-      try { if (process.platform === 'win32') runProcess(path.join(SYSTEM32, 'taskkill.exe'), ['/pid', String(child.pid), '/T', '/F'], {}, 10000); else child.kill('SIGKILL'); }
+      try { if (process.platform === 'win32') runProcess(path.join(SYSTEM32, 'taskkill.exe'), ['/pid', String(child.pid), '/T', '/F'], {}, 10000); else child.kill(); }
       catch {}
       finish(-1);
     }, timeout);
-    child.stdout?.on('data', d => output += d);
-    child.stderr?.on('data', d => output += d);
-    child.on('error', error => { output += error.message; finish(-1); });
+    const append = d => { const room = OUTPUT_CAP - output.length; if (room > 0) output += room < d.length ? d.slice(0, room) : d; };
+    child.stdout?.on('data', append);
+    child.stderr?.on('data', append);
+    child.on('error', error => { append(error.message); finish(-1); });
     child.on('close', code => finish(code));
   });
 }
