@@ -405,6 +405,36 @@ test('an upper-layer agent syncs a platform challenge list idempotently and foll
   assert.match((await call('wait_for_events', { timeoutSeconds: 99 })).text, /0 到 50/);
 });
 
+test('URL attachment bytes reach the console before the source finishes downloading', async t => {
+  const { app, call } = await setup(t);
+  let firstChunkSent;
+  const firstChunk = new Promise(resolve => { firstChunkSent = resolve; });
+  const platform = require('node:http').createServer((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/octet-stream' });
+    res.write(Buffer.alloc(64 * 1024, 7));
+    firstChunkSent();
+    setTimeout(() => res.end(Buffer.alloc(64 * 1024, 9)), 600);
+  });
+  await new Promise(resolve => platform.listen(0, '127.0.0.1', resolve));
+  t.after(() => platform.closeAllConnections());
+  t.after(() => platform.close());
+  const pushed = call('push_challenge', { board: 'web', title: 'streamed-attachment', attachments: [`http://127.0.0.1:${platform.address().port}/file`] });
+  await firstChunk;
+
+  const challengeDir = path.join(app.root, 'tasks', 'streamed-attachment');
+  let received = 0;
+  const deadline = Date.now() + 400;
+  while (Date.now() < deadline) {
+    const temporary = fs.readdirSync(challengeDir).find(name => name.startsWith('.upload-'));
+    if (temporary) received = fs.statSync(path.join(challengeDir, temporary)).size;
+    if (received > 0) break;
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  assert.ok(received > 0, 'the console must receive streamed bytes while the source is still open');
+  const result = await pushed;
+  assert.equal(result.error, false, result.text);
+});
+
 test('a wrong token or an unreachable console is reported without crashing the server', async t => {
   const { call, rpc, app } = await setup(t, 'wrong-token');
   const denied = await call('get_status', {});

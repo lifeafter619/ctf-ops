@@ -79,7 +79,7 @@ class TaskIndex:
         if not row:
             raise ValueError("session does not belong to this zcode project")
 
-    def insert(self, sid, trace, title, model, mode):
+    def insert(self, sid, trace, title, model, mode, thought_level="high"):
         if not re.fullmatch(r"sess_[A-Za-z0-9_-]+", sid):
             raise ValueError("refusing a non-console session ID")
         self.backup()
@@ -87,7 +87,7 @@ class TaskIndex:
         label = self.category + "-" + title + "-解题中"
         meta = dict(taskId=sid, traceId=trace or sid, title=title, workspacePath=self.root,
                     createdAt=stamp, updatedAt=stamp, mode=mode, model=model,
-                    thoughtLevel="high", provider="glm", status="running", target=None, titleOverridden=True)
+                    thoughtLevel=thought_level, provider="glm", status="running", target=None, titleOverridden=True)
         if self.workspace_identity:
             meta['workspaceIdentity'] = self.workspace_identity
         values = dict(workspace_key=self.workspace_key, workspace_path=self.root, workspace_identity=self.workspace_identity, task_id=sid,
@@ -100,14 +100,14 @@ class TaskIndex:
         with self.connect(write=True) as db:
             db.execute("INSERT INTO tasks (" + ",".join(INDEX_COLS) + ") VALUES (" + ",".join("?" for _ in INDEX_COLS) + ")", [values[c] for c in INDEX_COLS])
 
-    def update(self, sid, title, status, solved=False):
+    def update(self, sid, title, status, solved=False, thought_level=None):
         self.verify_session(sid)
         self.backup()
         label = self.category + "-" + title + "-" + ("已解出" if solved else {"running": "解题中", "completed": "待续喂", "error": "失败", "interrupted": "中断"}[status])
         stamp = int(time.time() * 1000)
         with self.connect(write=True) as db:
-            db.execute("UPDATE tasks SET title=?,cli_title=?,task_status=?,cli_last_outcome=?,updated_at=?,cli_updated_at=?, meta_json=CASE WHEN json_valid(meta_json) THEN json_set(meta_json,'$.title',?,'$.status',?,'$.updatedAt',?) ELSE meta_json END WHERE task_id=? AND workspace_key=? AND project_id=? AND host_id=?",
-                       (label, label, status, status, stamp, stamp, label, 'error' if status == 'interrupted' else status, stamp, sid, self.workspace_key, self.project_id, self.host_id))
+            db.execute("UPDATE tasks SET title=?,cli_title=?,task_status=?,cli_last_outcome=?,updated_at=?,cli_updated_at=?, meta_json=CASE WHEN json_valid(meta_json) THEN json_set(meta_json,'$.title',?,'$.status',?,'$.updatedAt',?,'$.thoughtLevel',COALESCE(?,json_extract(meta_json,'$.thoughtLevel'))) ELSE meta_json END WHERE task_id=? AND workspace_key=? AND project_id=? AND host_id=?",
+                       (label, label, status, status, stamp, stamp, label, 'error' if status == 'interrupted' else status, stamp, thought_level, sid, self.workspace_key, self.project_id, self.host_id))
 
 
 def runtime():
@@ -251,6 +251,8 @@ def emit(kind, **fields):
 
 def main():
     options = json.loads(sys.argv[1])
+    model = options["model"]
+    thought_level = model.get("reasoningLevel", "high")
     root = str(pathlib.Path(options["root"]).expanduser().resolve(strict=True))
     data_home = pathlib.Path(os.environ.get("ZCODE_DATA_BASE_DIR") or pathlib.Path.home()).expanduser()
     index = TaskIndex(data_home / ".zcode/v2/tasks-index.sqlite", pathlib.Path(root) / ".ctf-ops/index-backups", root, options.get("category", "ctf"))
@@ -309,7 +311,6 @@ def main():
         else:
             session = client.call("session/create", dict(workspace=workspace))["session"]
             sid = session["sessionId"]
-        model = options["model"]
         selection = dict(providerId=model["providerId"], modelId=model["modelId"])
         try:
             client.call("session/setModel", dict(sessionId=sid, model=dict(selection, options=dict(reasoningLevel=model.get("reasoningLevel", "high")))))
@@ -318,10 +319,10 @@ def main():
         client.call("session/setMode", dict(sessionId=sid, mode=options["mode"]))
         client.call("session/subscribe", dict(sessionId=sid, deliveryKind="desktop-continuous"))
         if not indexed:
-            index.insert(sid, session.get("traceId"), options["title"], model["providerId"] + "/" + model["modelId"], options["mode"])
+            index.insert(sid, session.get("traceId"), options["title"], model["providerId"] + "/" + model["modelId"], options["mode"], thought_level)
             indexed = True
         else:
-            index.update(sid, options["title"], "running", solved)
+            index.update(sid, options["title"], "running", solved, thought_level)
         emit("session", session_id=sid)
         active = True
         client.call("session/send", dict(sessionId=sid, content=prompt))
@@ -339,7 +340,7 @@ def main():
     finally:
         try:
             if indexed:
-                index.update(sid, options["title"], status, solved)
+                index.update(sid, options["title"], status, solved, thought_level)
         finally:
             client.close()
 

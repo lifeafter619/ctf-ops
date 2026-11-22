@@ -33,6 +33,7 @@ async function api(method, route, body, raw) {
     response = await fetch(url + route, {
       method, signal: AbortSignal.timeout(raw ? 600000 : 60000),
       headers: { Authorization: 'Bearer ' + token, ...(raw ? {} : { 'Content-Type': 'application/json' }) },
+      ...(raw && typeof raw.getReader === 'function' ? { duplex: 'half' } : {}),
       body: raw || (body === undefined ? undefined : JSON.stringify(body)),
     });
   } catch (error) { throw new Error(`连不上控制台 ${url}（是否已启动？）：${error.cause?.message || error.message}`); }
@@ -151,19 +152,18 @@ async function download(url, headers) {
   const encoded = /filename\*\s*=\s*UTF-8''([^;]+)/i.exec(disposition), plain = /filename\s*=\s*"?([^";]+)"?/i.exec(disposition);
   let name = '';
   try { name = encoded ? decodeURIComponent(encoded[1].trim()) : plain ? plain[1].trim() : decodeURIComponent(path.posix.basename(finalPath)); } catch {}
-  // ponytail: 整个附件读进内存再转存;上 GB 的附件先下载到本机再传路径
-  return { name: name || 'attachment', blob: await response.blob() };
+  return { name: name || 'attachment', body: response.body };
 }
 const uploadFiles = async (id, files, headers) => {
   const used = new Set();
   for (const file of files) {
-    const { name: original, blob } = isUrl(file) ? await download(file, headers) : { name: path.basename(file), blob: await fs.openAsBlob(file) };
+    const { name: original, body } = isUrl(file) ? await download(file, headers) : { name: path.basename(file), body: await fs.openAsBlob(file) };
     // 同一批里重名(两个下载链接都叫 download)会互相覆盖:后来的加序号
     const { name: stem, ext } = path.parse(original);
     let name = original;
     for (let n = 2; used.has(name.toLowerCase()); n++) name = `${stem} (${n})${ext}`;
     used.add(name.toLowerCase());
-    await api('PUT', `/api/challenges/${id}/attachments?name=${encodeURIComponent(name)}`, undefined, blob);
+    await api('PUT', `/api/challenges/${id}/attachments?name=${encodeURIComponent(name)}`, undefined, body);
   }
 };
 

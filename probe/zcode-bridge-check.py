@@ -47,6 +47,17 @@ class IndexTests(unittest.TestCase):
         self.assertEqual(self.db.execute("SELECT task_status FROM tasks WHERE task_id='sess_owned'").fetchone()[0], "completed")
         self.assertEqual(self.db.execute("SELECT title FROM tasks WHERE task_id='session_native'").fetchone()[0], "keep")
 
+    def test_insert_preserves_the_selected_reasoning_level(self):
+        self.index.insert("sess_reasoning", "trace", "task", "provider/model", "yolo", "low")
+        meta = self.db.execute("SELECT meta_json FROM tasks WHERE task_id='sess_reasoning'").fetchone()[0]
+        self.assertEqual(json.loads(meta)["thoughtLevel"], "low")
+
+    def test_update_repairs_the_selected_reasoning_level_on_existing_rows(self):
+        self.index.insert("sess_reasoning", "trace", "task", "provider/model", "yolo")
+        self.index.update("sess_reasoning", "task", "running", thought_level="low")
+        meta = self.db.execute("SELECT meta_json FROM tasks WHERE task_id='sess_reasoning'").fetchone()[0]
+        self.assertEqual(json.loads(meta)["thoughtLevel"], "low")
+
     def test_native_and_foreign_project_sessions_cannot_be_updated(self):
         self.db.execute("INSERT INTO tasks (task_id,workspace_key,project_id,host_id) VALUES ('sess_foreign','other','other','remote:host')")
         self.db.commit()
@@ -139,6 +150,12 @@ class IndexTests(unittest.TestCase):
     def test_model_flag_does_not_mark_the_remote_task_solved(self):
         updates = self.run_resumed_turn(text='FLAG: fixture_result\n' + 'following explanation ' * 200)
         self.assertEqual(updates[-1], ('completed', False))
+
+    def test_new_remote_session_passes_its_reasoning_level_to_the_index(self):
+        self.run_resumed_turn(resume=False, reasoning_level='low', expected_reasoning_level='low')
+
+    def test_resumed_remote_session_repairs_its_index_reasoning_level(self):
+        self.run_resumed_turn(resume=True, reasoning_level='low', expected_reasoning_level='low')
 
     def test_array_null_and_unrelated_notifications_do_not_abort_the_turn(self):
         events = []
@@ -236,7 +253,7 @@ class IndexTests(unittest.TestCase):
         with patch.object(bridge.pathlib.Path, 'home', return_value=self.root), patch.object(bridge.shutil, 'which', side_effect=lambda name: str(install / name)):
             return bridge.runtime()
 
-    def run_resumed_turn(self, solved=False, text='', expected_index_file=None, expected_workspace_identity=None, resume=True, late_end=None, start_event=None, events=(), ending=None, expected_error=None, emitted=None):
+    def run_resumed_turn(self, solved=False, text='', expected_index_file=None, expected_workspace_identity=None, resume=True, late_end=None, start_event=None, events=(), ending=None, expected_error=None, emitted=None, reasoning_level='high', expected_reasoning_level=None):
         updates, received = [], []
 
         class FakeIndex:
@@ -246,8 +263,13 @@ class IndexTests(unittest.TestCase):
                 if expected_index_file is not None:
                     assert file == expected_index_file, (file, expected_index_file)
             def verify_session(self, sid): pass
-            def insert(self, *args): pass
-            def update(self, sid, title, status, solved=False): updates.append((status, solved))
+            def insert(self, *args):
+                if expected_reasoning_level is not None:
+                    assert args[-1] == expected_reasoning_level, args
+            def update(self, sid, title, status, solved=False, thought_level=None):
+                if expected_reasoning_level is not None:
+                    assert thought_level == expected_reasoning_level, thought_level
+                updates.append((status, solved))
 
         class FakeClient:
             def __init__(self, command, env, event): self.event = event
@@ -271,7 +293,7 @@ class IndexTests(unittest.TestCase):
                 self.event(ending or dict(method='session/event', params=dict(sessionId='sess_owned', type='turn.completed')))
             def close(self): pass
 
-        options = dict(root=str(self.root), resume='sess_owned' if resume else None, title='task', model=dict(providerId='fixture', modelId='model'), mode='yolo', solved=solved)
+        options = dict(root=str(self.root), resume='sess_owned' if resume else None, title='task', model=dict(providerId='fixture', modelId='model', reasoningLevel=reasoning_level), mode='yolo', solved=solved)
         with patch.object(bridge, 'TaskIndex', FakeIndex), patch.object(bridge, 'Client', FakeClient), patch.object(bridge, 'runtime', return_value=([], {})), patch.object(bridge.sys, 'argv', ['bridge', json.dumps(options)]), patch.object(bridge.sys, 'stdin', io.StringIO('write notes')), patch.object(bridge, 'emit', side_effect=lambda kind, **fields: emitted.append((kind, fields)) if emitted is not None else None):
             if expected_error:
                 with self.assertRaises(expected_error):
