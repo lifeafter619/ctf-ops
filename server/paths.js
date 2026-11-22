@@ -70,8 +70,8 @@ function diskLogTail(c) {
   let fd;
   try {
     fd = fs.openSync(checkedTaskFile(c, sessionLogPath(c)), 'r');
-    const size = fs.fstatSync(fd).size, offset = Math.max(0, size - 32768);
-    const bytes = Buffer.alloc(Math.min(size, 32768));
+    const size = fs.fstatSync(fd).size, tailBytes = 8000 * 3 + 3, offset = Math.max(0, size - tailBytes);
+    const bytes = Buffer.alloc(Math.min(size, tailBytes));
     const read = fs.readSync(fd, bytes, 0, bytes.length, offset);
     let start = 0;
     if (offset) while (start < read && (bytes[start] & 0xc0) === 0x80) start++;
@@ -82,7 +82,7 @@ function diskLogTail(c) {
   } finally { if (fd !== undefined) fs.closeSync(fd); }
 }
 
-// /api/state 每次刷新都会为未跟踪卡片(终态/重启后)读 32KB 日志尾,
+// /api/state 每次刷新都会为未跟踪卡片(终态/重启后)读约 24KB 日志尾,
 // 路径、文件身份与元数据未变时复用尾部,不重复读取和传输已同步日志
 const logTailCache = new Map(); // challengeId → {revision, tail, streamId, logOffset?}
 function diskLogTailCached(c) {

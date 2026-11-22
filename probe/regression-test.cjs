@@ -68,7 +68,7 @@ function harness(t, options = {}) {
       : name === 'fs' && options.fs ? options.fs
       : name === 'child_process' && (options.spawn || options.exec) ? { ...require(name),
         ...(options.spawn ? { spawn: options.spawn } : {}), ...(options.exec ? { exec: options.exec } : {}) } : require(name),
-    setTimeout: (fn, ms) => { const timer = setTimeout(fn, ms); timers.add(timer); return timer; },
+    setTimeout: (fn, ms) => { const timer = (options.setTimeout || setTimeout)(fn, ms); timers.add(timer); return timer; },
     clearTimeout, setInterval: (fn, ms) => { intervals.set(ms, fn); return 0; }, clearInterval,
   });
   // Baseline comparisons (performance-check, load-check) evaluate older sources that predate some of these names.
@@ -1806,12 +1806,38 @@ test('failed log writes retain a bounded buffer and resume without duplicate out
   const session = app.sessions.get(c.sessionId);
   assert.equal(session.logBuf, 'retained\n');
   assert.match((await api(app, 'GET', '/api/state')).body.challenges[0].logWriteError, /fixture disk unavailable/);
-  fail = false; app.flushAllLogs(); app.flushAllLogs();
+  fail = false; await new Promise(resolve => setTimeout(resolve, 225)); app.flushAllLogs(); app.flushAllLogs();
   assert.equal(fs.readFileSync(file, 'utf8'), before + 'retained\n');
   assert.equal((await api(app, 'GET', '/api/state')).body.challenges[0].logWriteError, undefined);
   fail = true; app.appendDelta(c, 'x'.repeat(5 * 1024 * 1024)); app.flushAllLogs();
   assert.ok(session.logBuf.length <= 4 * 1024 * 1024);
   assert.ok((await api(app, 'GET', '/api/state')).body.challenges[0].logDropped > 0);
+});
+
+test('failed log writes back off across sessions and recover without duplicate output', async t => {
+  let fail = false, attempts = 0;
+  const app = harness(t, { fs: { ...fs, writeSync(fd, buffer, offset, length) {
+    if (fail) { attempts++; throw new Error('fixture disk unavailable'); }
+    return fs.writeSync(fd, buffer, offset, length);
+  } } });
+  const challenges = [app.add('log-backoff-a'), app.add('log-backoff-b')];
+  for (const c of challenges) await app.dispatchChallenge(c, true);
+  app.flushAllLogs();
+  fail = true;
+  for (const c of challenges) app.appendDelta(c, 'pending ' + c.id + '\n');
+  app.flushAllLogs();
+  const retiredChallenge = challenges[0], retiredSid = retiredChallenge.sessionId;
+  retiredChallenge.sessionId = 'sess_replacement';
+  app.flushAllLogs(); app.flushAllLogs();
+  assert.equal(attempts, challenges.length, 'each session should retry once during the backoff window');
+  fail = false;
+  await new Promise(resolve => setTimeout(resolve, 225));
+  app.flushAllLogs();
+  for (const c of challenges) {
+    if (c === retiredChallenge) assert.equal(app.sessions.has(retiredSid), false);
+    else assert.equal(app.sessions.get(c.sessionId).logBuf, '');
+    assert.ok(fs.readFileSync(path.join(app.root, 'tasks', c.dir, 'session.log'), 'utf8').endsWith('pending ' + c.id + '\n'));
+  }
 });
 
 test('unsaved logs from a previous session survive redispatch and block task deletion', async t => {
@@ -1828,7 +1854,7 @@ test('unsaved logs from a previous session survive redispatch and block task del
   app.sessions.get(c.sessionId).logBuf = ''; // Only the retired session still needs persistence.
   assert.equal((await api(app, 'DELETE', '/api/challenges/' + c.id)).status, 503);
   assert.ok(app.store.challenges.includes(c));
-  fail = false; app.flushAllLogs();
+  fail = false; await new Promise(resolve => setTimeout(resolve, 225)); app.flushAllLogs();
   assert.equal(app.sessions.has(old), false);
   assert.ok(fs.readFileSync(path.join(app.root, 'tasks', c.dir, 'session.log'), 'utf8').includes('previous pending\n'));
   assert.equal((await api(app, 'DELETE', '/api/challenges/' + c.id)).status, 200);
@@ -1857,6 +1883,7 @@ test('log retries do not duplicate a prefix written before a partial failure', a
   const file = path.join(app.root, 'tasks', c.dir, 'session.log'), before = fs.readFileSync(file);
   partial = true; app.appendDelta(c, '汉字🙂-first\n'); app.flushAllLogs();
   assert.equal(fs.readFileSync(file).length, before.length + 2);
+  await new Promise(resolve => setTimeout(resolve, 225));
   partial = false; app.appendDelta(c, 'second\n'); app.flushAllLogs(); app.flushAllLogs();
   assert.deepEqual(fs.readFileSync(file), Buffer.concat([before, Buffer.from('汉字🙂-first\nsecond\n')]));
 });
@@ -1880,7 +1907,7 @@ test('split Unicode survives a partial disk write and repeated pending flushes',
   const c = app.add('split-retry'); await app.dispatchChallenge(c, true); app.flushAllLogs();
   const file = path.join(app.root, 'tasks', c.dir, 'session.log'), before = fs.readFileSync(file);
   fail = true; app.appendDelta(c, '汉\ud83d'); app.flushAllLogs();
-  fail = false; app.flushAllLogs(); app.flushAllLogs();
+  fail = false; await new Promise(resolve => setTimeout(resolve, 225)); app.flushAllLogs(); app.flushAllLogs();
   app.appendDelta(c, '\ude42'); app.flushAllLogs();
   assert.deepEqual(fs.readFileSync(file), Buffer.concat([before, Buffer.from('汉🙂')]));
 });
@@ -4497,6 +4524,21 @@ test('untracked log tails refresh when the file grows on disk', async t => {
   assert.equal(await read(), 'first\nsecond\n');
 });
 
+test('cold state reads only enough disk bytes to reconstruct the full log tail', async t => {
+  let readBytes = 0;
+  const openFiles = new Map();
+  const app = harness(t, { fs: { ...fs,
+    openSync(file, ...args) { const fd = fs.openSync(file, ...args); openFiles.set(fd, String(file)); return fd; },
+    readSync(fd, ...args) { const count = fs.readSync(fd, ...args); if (openFiles.get(fd)?.endsWith('session.log')) readBytes += count; return count; },
+    closeSync(fd) { try { return fs.closeSync(fd); } finally { openFiles.delete(fd); } },
+  } });
+  const c = app.add('cold-log-tail'), content = '🙂'.repeat(12000);
+  fs.writeFileSync(path.join(app.root, 'tasks', c.dir, 'session.log'), content);
+  const state = (await api(app, 'GET', '/api/state')).body.challenges.find(card => card.id === c.id);
+  assert.equal(state.logTail, content.slice(-8000).replace(/^[\uDC00-\uDFFF]/, ''));
+  assert.equal(readBytes, 24003, 'the cold tail read should cover 8000 UTF-16 code units plus a UTF-8 boundary');
+});
+
 // --- flag 后自动收尾 ---
 
 test('a confirmed flag auto-feeds a writeup request once the turn goes idle', async t => {
@@ -4789,6 +4831,7 @@ for (const ending of ['solved', 'stopped', 'process-death']) test(`periodic log 
   else { app.zc.down = true; app.zc.onDeath(); }
   assert.ok(app.sessions.get(c.sessionId)?.logBuf, 'failed writes must retain unsaved output');
   failWrites = false;
+  await new Promise(resolve => setTimeout(resolve, 225));
   app.flushAllLogs(); app.flushAllLogs();
   assert.match(fs.readFileSync(path.join(app.root, 'tasks', c.dir, 'session.log'), 'utf8'), /durable output/);
   assert.equal(app.sessions.has(c.sessionId), false, 'the recovered terminal tracker must be freed');
@@ -6389,6 +6432,41 @@ test('MCP CLI import drives the client binary with quoted argv and reports missi
   process.env.PATH = empty;
   const notFound = await api(app, 'POST', '/api/mcp/install', { client: 'claude' });
   assert.equal(notFound.status, 503); assert.match(notFound.body.error, /PATH/);
+});
+
+test('MCP CLI import reports the end of oversized output', async t => {
+  const calls = [];
+  const app = harness(t, { process: { platform: 'linux' }, spawn: (command, args) => {
+    const child = new EventEmitter();
+    child.stdout = new PassThrough(); child.stderr = new PassThrough(); child.kill = () => {};
+    calls.push({ command, args: Array.from(args) });
+    queueMicrotask(() => {
+      if (command === '/bin/sh') child.emit('close', 0);
+      else if (args[1] === 'remove') child.emit('close', 1); // no existing entry is allowed
+      else { child.stdout.emit('data', 'x'.repeat(2 * 1024 * 1024) + '\nCLI_TAIL_DIAGNOSTIC'); child.emit('close', 1); }
+    });
+    return child;
+  } });
+  const result = await api(app, 'POST', '/api/mcp/install', { client: 'claude' });
+  assert.equal(result.status, 502);
+  assert.match(result.body.error, /CLI_TAIL_DIAGNOSTIC/);
+  assert.ok(calls.some(call => call.command === 'claude' && call.args[1] === 'add'));
+});
+
+test('timed out MCP removal is force-killed and does not race with adding', async t => {
+  const calls = [], signals = [];
+  const app = harness(t, { process: { platform: 'linux' }, setTimeout: (fn, ms) => setTimeout(fn, ms === 30000 ? 10 : ms), spawn: (command, args) => {
+    const child = new EventEmitter();
+    child.stdout = new PassThrough(); child.stderr = new PassThrough();
+    child.kill = signal => { signals.push(signal); return true; };
+    calls.push({ command, args: Array.from(args) });
+    if (command === '/bin/sh') queueMicrotask(() => child.emit('close', 0));
+    return child;
+  } });
+  const result = await api(app, 'POST', '/api/mcp/install', { client: 'claude' });
+  assert.equal(result.status, 502);
+  assert.deepEqual(signals, ['SIGKILL']);
+  assert.equal(calls.some(call => call.command === 'claude' && call.args[1] === 'add'), false);
 });
 
 test('competitions may reuse a title; only a repeat inside one competition is numbered', async t => {

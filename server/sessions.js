@@ -284,6 +284,7 @@ class RingBuf {
 }
 
 const LOG_PENDING_CAP = 4 * 1024 * 1024;
+const LOG_RETRY_MAX_MS = 30000;
 function bufferLog(c, s, text) {
   s.logBuf = (s.logBuf || '') + text;
   if (s.logBuf.length <= LOG_PENDING_CAP) return;
@@ -344,10 +345,12 @@ function pushLine(c, line, kind = 'system', agent) {
 
 // Failed batches stay buffered for the next flush; bufferLog bounds memory during prolonged disk failures.
 // atSid:重新派发等场景旧会话的 sessionId(此时 c.sessionId 已指向新会话)
-function flushLogBuf(c, atSid, final = false) {
+// final closes a split surrogate; force bypasses retry backoff for shutdown persistence.
+function flushLogBuf(c, atSid, final = false, force = false) {
   const sid = atSid || (c && c.sessionId);
   const s = sid && sessions.get(sid);
   if (!s || !s.logBuf) return;
+  if (!force && s.logRetryAt > Date.now()) return;
   // Deltas may split a surrogate pair; keep the high surrogate until the next delta or final flush.
   const last = s.logBuf.charCodeAt(s.logBuf.length - 1);
   const end = s.logBuf.length - (!final && s.turnOpen && last >= 0xd800 && last <= 0xdbff ? 1 : 0);
@@ -362,6 +365,7 @@ function flushLogBuf(c, atSid, final = false) {
       written += count;
     }
     s.logBuf = s.logBuf.slice(end); s.logWrittenBytes = 0;
+    delete s.logRetryAt; delete s.logRetryMs;
     if (sid === c.sessionId) markReleasable(c); // Periodic retries also release terminal trackers after recovery.
     if (s.logWriteError) { delete s.logWriteError; sseSend({ type: 'refresh' }); }
   } catch (e) {
@@ -370,6 +374,9 @@ function flushLogBuf(c, atSid, final = false) {
     while (boundary > 0 && boundary < bytes.length && (bytes[boundary] & 0xc0) === 0x80) boundary--;
     if (boundary) s.logBuf = copyText(s.logBuf.slice(bytes.subarray(0, boundary).toString('utf8').length));
     s.logWrittenBytes = written - boundary;
+    const retryMs = s.logRetryMs || 200;
+    s.logRetryAt = Date.now() + retryMs;
+    s.logRetryMs = Math.min(retryMs * 2, LOG_RETRY_MAX_MS);
     if (s.logWriteError !== e.message) {
       s.logWriteError = e.message; console.error('session.log 写入失败:', e.message); sseSend({ type: 'refresh' });
     }
@@ -395,7 +402,7 @@ function flushAllLogs(final = false) {
     // Build one lookup only when logs are pending; idle sessions need no challenge scans.
     challenges ||= new Map(store.challenges.map(c => [c.id, c]));
     const c = challenges.get(s.challengeId);
-    if (c) flushLogBuf(c, sid, final || sid !== c.sessionId); else s.logBuf = ''; // 卡片已删:丢弃,防缓冲泄漏
+    if (c) flushLogBuf(c, sid, final || sid !== c.sessionId, final); else s.logBuf = ''; // 卡片已删:丢弃,防缓冲泄漏
     if (c && sid !== c.sessionId && !s.logBuf && !starting.has(c.id)) sessions.delete(sid);
   }
 }

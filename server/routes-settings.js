@@ -169,15 +169,33 @@ function runProcess(file, args, options, timeout = 30000) {
     catch (error) { return resolve({ code: -1, output: error.message }); }
     // 输出只用于错误提示,有界即够:异常 CLI 刷屏 30 秒不能撑大内存
     const OUTPUT_CAP = 2 * 1024 * 1024;
-    let output = '', done = false;
-    const finish = code => { if (done) return; done = true; clearTimeout(timer); resolve({ code, output: output.trim() }); };
+    const outputChunks = [];
+    let outputStart = 0, outputLength = 0, done = false;
+    const finish = code => {
+      if (done) return;
+      done = true; clearTimeout(timer);
+      resolve({ code, output: outputChunks.slice(outputStart).join('').trim() });
+    };
     const timer = setTimeout(() => {
       // Windows 上经 shell 启动时 kill 只结束 cmd 包装,真正的子进程会成孤儿继续写配置;整棵结束
-      try { if (process.platform === 'win32') runProcess(path.join(SYSTEM32, 'taskkill.exe'), ['/pid', String(child.pid), '/T', '/F'], {}, 10000); else child.kill(); }
+      try { if (process.platform === 'win32') runProcess(path.join(SYSTEM32, 'taskkill.exe'), ['/pid', String(child.pid), '/T', '/F'], {}, 10000); else child.kill('SIGKILL'); }
       catch {}
       finish(-1);
     }, timeout);
-    const append = d => { const room = OUTPUT_CAP - output.length; if (room > 0) output += room < d.length ? d.slice(0, room) : d; };
+    const append = d => {
+      const chunk = String(d);
+      if (!chunk) return;
+      outputChunks.push(chunk); outputLength += chunk.length;
+      let excess = outputLength - OUTPUT_CAP;
+      while (excess > 0) {
+        const first = outputChunks[outputStart];
+        if (first.length <= excess) { outputStart++; outputLength -= first.length; excess -= first.length; }
+        else { outputChunks[outputStart] = first.slice(excess); outputLength -= excess; excess = 0; }
+      }
+      if (outputStart > 1024 && outputStart * 2 > outputChunks.length) {
+        outputChunks.splice(0, outputStart); outputStart = 0;
+      }
+    };
     child.stdout?.on('data', append);
     child.stderr?.on('data', append);
     child.on('error', error => { append(error.message); finish(-1); });
@@ -213,7 +231,8 @@ route('POST', /^\/api\/mcp\/install$/, async (req, res) => {
   const cli = MCP_CLIENTS[client];
   if (!cli) throw httpError(400, 'client 需为 claude、codex 或 cc-switch');
   if (!(await cliExists(cli.bin))) throw httpError(503, `没有找到 ${cli.bin} 命令：请先安装并确认它在 PATH 中，或按页面提示手动添加。`);
-  await runCli(cli.bin, cli.remove); // 先删同名旧配置,重复导入不会冲突
+  const removed = await runCli(cli.bin, cli.remove); // 非零退出码可表示尚无同名条目;超时或启动失败时不能与新配置并发
+  if (removed.code === -1) throw httpError(502, `${cli.bin} 移除旧配置失败：` + removed.output.slice(-500));
   const result = await runCli(cli.bin, [...cli.add, process.execPath, MCP_SERVER]);
   if (result.code !== 0) throw httpError(502, `${cli.bin} 导入失败：` + result.output.slice(-500));
   json(res, 200, { ok: true, client });
