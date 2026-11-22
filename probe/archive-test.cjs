@@ -3,8 +3,25 @@ const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const fs = require('node:fs');
 const path = require('node:path');
+const os = require('node:os');
+const { findWriteup } = require('../wp-export.cjs');
 const source = fs.readFileSync(path.join(__dirname, 'regression-test.cjs'), 'utf8');
 const harness = new Function('require', '__dirname', source.slice(0, source.indexOf("test('operator candidates")) + '\nreturn harness;')(require, __dirname);
+
+test('writeup discovery ignores linked artifact directories', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'wp-export-links-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const outside = path.join(root, 'outside'), task = path.join(root, 'task'), nestedTask = path.join(root, 'nested-task');
+  fs.mkdirSync(outside); fs.writeFileSync(path.join(outside, 'writeup.md'), 'outside');
+  fs.mkdirSync(task); fs.symlinkSync(outside, path.join(task, 'artifacts'), process.platform === 'win32' ? 'junction' : 'dir');
+  assert.equal(findWriteup(task), null, 'artifacts links must not expose files outside the task');
+  fs.mkdirSync(path.join(nestedTask, 'artifacts'), { recursive: true });
+  fs.symlinkSync(outside, path.join(nestedTask, 'artifacts', 'remote-evil'), process.platform === 'win32' ? 'junction' : 'dir');
+  assert.equal(findWriteup(nestedTask), null, 'remote artifact links must not expose files outside the task');
+  fs.mkdirSync(path.join(nestedTask, 'artifacts', 'remote-valid'));
+  fs.writeFileSync(path.join(nestedTask, 'artifacts', 'remote-valid', 'writeup.md'), 'inside');
+  assert.equal(findWriteup(nestedTask), path.join(nestedTask, 'artifacts', 'remote-valid', 'writeup.md'));
+});
 
 async function setup(t) {
   const app = harness(t);

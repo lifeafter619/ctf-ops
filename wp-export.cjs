@@ -5,12 +5,17 @@ const path = require('path');
 
 const WRITEUP = /^(writeup|wp)(?![a-z0-9]).*\.md$/i;
 const plainFile = file => { const entry = fs.lstatSync(file, { throwIfNoEntry: false }); return !!entry && entry.isFile() && entry.nlink === 1; };
+const plainDirectory = dir => { const entry = fs.lstatSync(dir, { throwIfNoEntry: false }); return !!entry && entry.isDirectory() && !entry.isSymbolicLink(); };
 const list = dir => { try { return fs.readdirSync(dir); } catch { return []; } };
 
 // 题目录根 → 远程执行器回收目录(artifacts/remote-*) → artifacts;同一层里 writeup.md 优先,其余取最近修改的
 function findWriteup(dir) {
   const artifacts = path.join(dir, 'artifacts');
-  const roots = [dir, ...list(artifacts).filter(name => name.startsWith('remote-')).sort().map(name => path.join(artifacts, name)), artifacts];
+  const roots = [dir];
+  if (plainDirectory(artifacts)) {
+    roots.push(...list(artifacts).filter(name => name.startsWith('remote-') && plainDirectory(path.join(artifacts, name)))
+      .sort().map(name => path.join(artifacts, name)), artifacts);
+  }
   for (const root of roots) {
     const files = list(root).filter(name => WRITEUP.test(name)).map(name => path.join(root, name)).filter(plainFile);
     if (!files.length) continue;
