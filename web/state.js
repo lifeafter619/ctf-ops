@@ -101,13 +101,19 @@ async function loadState(revision) {
 const defaultPageTitle = document.title;
 function updateStats() {
   if (!ST) return;
-  const active = ST.challenges.filter(c => !c.archived);
-  $('#st-total').textContent = active.length;
-  $('#st-run').textContent = active.filter(c => c.turnActive || c.status === 'running' || c.status === 'queued').length;
-  $('#st-solved').textContent = active.filter(c => c.status === 'solved').length;
-  $('#workspace-count').textContent = active.length;
+  let total = 0, running = 0, solved = 0, attention = 0;
+  for (const c of ST.challenges) {
+    if (c.archived) continue;
+    total++;
+    if (c.turnActive || c.status === 'running' || c.status === 'queued') running++;
+    if (c.status === 'solved') solved++;
+    if (needsAttention(c)) attention++;
+  }
+  $('#st-total').textContent = total;
+  $('#st-run').textContent = running;
+  $('#st-solved').textContent = solved;
+  $('#workspace-count').textContent = total;
   // 操作者多在 CTF 平台标签页:待确认、意外中断、等待权限的题数挂到标签标题,切走也能看到
-  const attention = active.filter(needsAttention).length;
   const title = ST.config.demo?.enabled ? ST.config.demo.title : '';
   const brand = $('#demo-brand');
   if (brand.textContent !== title) brand.textContent = title;

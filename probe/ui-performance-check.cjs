@@ -41,6 +41,28 @@ async function measurePage(browser, version, cards) {
     await page.goto('http://performance.fixture/');
     await page.waitForFunction(count => ST?.challenges.length === count && modelsVersion > 0, cards);
     await page.evaluate(() => { fetchStateSoon = () => {}; });
+    if (version === 'working') {
+      const challengeVisits = await page.evaluate(() => {
+        const challenges = ST.challenges;
+        let sourceVisits = 0, derivedVisits = 0;
+        const proxy = new Proxy(challenges, { get(target, key, receiver) {
+          if (typeof key === 'string' && /^(0|[1-9]\d*)$/.test(key)) sourceVisits++;
+          return Reflect.get(target, key, receiver);
+        } });
+        const filter = Array.prototype.filter;
+        ST.challenges = proxy;
+        Array.prototype.filter = function(callback, thisArg) {
+          const derived = this !== proxy;
+          return filter.call(this, function(...args) {
+            if (derived) derivedVisits++;
+            return callback.apply(thisArg, args);
+          });
+        };
+        try { updateStats(); return sourceVisits + derivedVisits; }
+        finally { Array.prototype.filter = filter; ST.challenges = challenges; }
+      });
+      assert.equal(challengeVisits, cards, 'stats should visit each challenge once');
+    }
     const measurements = [];
     const refreshSamples = await page.evaluate(async () => {
       const snapshot = JSON.stringify(ST), originalApi = api, samples = [];
