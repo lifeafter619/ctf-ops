@@ -71,7 +71,10 @@ function gzSeal(text, publicKey) {
   return Buffer.concat([pair.publicKey.export({ type: 'spki', format: 'der' }).subarray(spki.length), nonce, cipher.update(text, 'utf8'), cipher.final(), cipher.getAuthTag()]).toString('base64');
 }
 let gzKey; // Promise<string|null>
-const gzPublicKey = () => gzKey ||= http('GET', '/api/config').then(r => r.json?.apiPublicKey || null);
+const gzPublicKey = () => gzKey ||= http('GET', '/api/config').then(r => {
+  if (!r.ok || !r.json || typeof r.json !== 'object') throw new Error(`GZCTF 配置读取失败：HTTP ${r.status}`);
+  return r.json.apiPublicKey || null;
+}).catch(error => { gzKey = null; throw error; });
 
 // 交旗的非 2xx：429 是限流；5xx 时平台是否已记下这次提交不可知；其余是明确的拒绝
 const refused = r => r.status === 429 ? { status: 'rate_limited', message: errorText(r), ...retryAfter(r) }
@@ -168,12 +171,16 @@ const platformId = id => { const full = [PLATFORM, new URL(BASE).host, GAME, id]
 const normalize = c => ({ ...c, id: String(c.id), platformId: platformId(c.id) });
 
 // 附件落到暂存目录，返回本机路径。同名文件已在就直接复用：上层每轮重推题目列表时不重复下载
+function attachmentName(file) {
+  let name = file.name;
+  if (!name) try { name = decodeURIComponent(path.posix.basename(new URL(file.url, BASE + '/').pathname)); } catch {}
+  return path.basename(String(name || 'attachment')).replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').slice(0, 200) || 'attachment';
+}
 async function fetchFile(dir, file, forceRefresh = false) {
   const url = new URL(file.url, BASE + '/');
   if (file.url.startsWith('/')) url.href = BASE + file.url; // 平台挂在子路径下时，站内绝对路径也要带上前缀
   if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) throw new Error('附件地址只能是无账号密码的 http(s) URL');
-  let name = file.name; if (!name) try { name = decodeURIComponent(path.posix.basename(url.pathname)); } catch {}
-  name = path.basename(String(name || 'attachment')).replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').slice(0, 200) || 'attachment';
+  const name = attachmentName(file);
   const target = path.join(dir, name);
   const exists = fs.existsSync(target), cached = fileCache.get(target);
   if (exists && cached?.url === url.href && !cached.etag && !cached.lastModified && !forceRefresh) return target;
@@ -226,8 +233,17 @@ async function attachmentResponse(startUrl, validators) {
 async function challenge(id, refreshAttachments = false) {
   const { files, attachmentErrors = [], ...c } = await driver.detail(id);
   const dir = path.join(STAGING, PLATFORM, new URL(BASE).host.replace(/[^\w.-]/g, '_'), GAME || '_', String(id).replace(/[^\w.-]/g, '_')), attachments = [];
-  for (const file of files) try { attachments.push(await fetchFile(dir, file, refreshAttachments)); }
-  catch (error) { attachmentErrors.push(error.message); }
+  const nameCounts = new Map();
+  for (const file of files) try {
+    const key = attachmentName(file).toLowerCase();
+    nameCounts.set(key, (nameCounts.get(key) || 0) + 1);
+  } catch {}
+  for (const file of files) try {
+    const name = attachmentName(file), key = name.toLowerCase();
+    const uniqueName = nameCounts.get(key) > 1
+      ? `${path.parse(name).name} (${crypto.createHash('sha256').update(String(file.url)).digest('hex').slice(0, 12)})${path.extname(name)}` : name;
+    attachments.push(await fetchFile(dir, { ...file, name: uniqueName }, refreshAttachments));
+  } catch (error) { attachmentErrors.push(error.message); }
   return { ...normalize(c), attachments, ...(attachmentErrors.length ? { attachmentErrors } : {}) };
 }
 async function mapLimit(items, limit, fn) {

@@ -49,6 +49,11 @@ async function stateResponse(req, res, m, urlObj) {
   const body = req.method === 'POST' ? await readJsonBody(req) : null;
   if (body && body.have !== undefined && typeof body.have !== 'string') throw httpError(400, 'have 必须为字符串');
   const have = parseHave(body ? body.have : req.headers['x-have']);
+  const timelineSinceText = urlObj.searchParams.get('timelineSince');
+  const timelineSince = timelineSinceText === null ? null : Number(timelineSinceText);
+  if (timelineSinceText !== null && (!/^-?\d+$/.test(timelineSinceText) || !Number.isSafeInteger(timelineSince)))
+    throw httpError(400, 'timelineSince 必须为安全整数');
+  const timelineAt = lastTimelineAt;
   const logIssues = new Map();
   for (const s of sessions.values()) {
     if (!s.logWriteError && !s.logDropped) continue;
@@ -58,7 +63,17 @@ async function stateResponse(req, res, m, urlObj) {
     logIssues.set(s.challengeId, issue);
   }
   const queuePositions = new Map(queue.map((id, i) => [id, i + 1]));
-  const cards = [...store.challenges];
+  const allCards = [...store.challenges];
+  const timelineStats = timelineSince === null ? null : { total: allCards.length, running: 0, solved: 0 };
+  const cards = [];
+  for (const c of allCards) {
+    if (timelineStats) {
+      if (turnActive(c) || c.status === 'queued') timelineStats.running++;
+      if (c.status === 'solved') timelineStats.solved++;
+      if (!(c.timeline || []).some(e => e.t > timelineSince && e.t <= timelineAt)) continue;
+    }
+    cards.push(c);
+  }
   // logs=0:只要状态不要日志尾(MCP 轮询),省掉每卡 8KB 的读取与传输
   const wantLogs = urlObj.searchParams.get('logs') !== '0';
   const snapshot = c => {
@@ -66,7 +81,9 @@ async function stateResponse(req, res, m, urlObj) {
     const o = { ...c, ...challengeLocation(c),
       uploadProgress: uploadProgress.get(c.id)?.data || null,
       pendingUploads: uploadStore.pending(c.id),
-      _reconciledAt: undefined, turnActive: turnActive(c), timeline: (c.timeline || []).slice(-8) };
+      _reconciledAt: undefined, turnActive: turnActive(c),
+      timeline: timelineSince === null ? (c.timeline || []).slice(-8) : (c.timeline || []).filter(e => e.t > timelineSince && e.t <= timelineAt),
+      ...(timelineSince !== null && Array.isArray(c.timeline) && c.timeline.length === 120 && c.timeline[0].t > timelineSince ? { timelineTruncated: true } : {}) };
     const s = c.sessionId && sessions.get(c.sessionId);
     if (s?.logError) {
       try { const recovered = diskLogTail(c); if (!s.rb.tail(1)) s.rb.push(recovered); s.logError = null; }
@@ -106,7 +123,7 @@ async function stateResponse(req, res, m, urlObj) {
   const cfg = store.config;
   const metadata = JSON.stringify({
     // Cards are serialized in batches after this point; events stamped later belong to the next read.
-    timelineAt: lastTimelineAt,
+    timelineAt,
     boards: store.boards, variants, contests: store.contests,
     config: { port: cfg.port, zcodeCli: cfg.zcodeCli, workspace: cfg.workspace, defaultModel: cfg.defaultModel,
       demo: cfg.demo, defaultMode: cfg.defaultMode, maxConcurrent: cfg.maxConcurrent, flagRegex: cfg.flagRegex, flagFormats: cfg.flagFormats, flagAuto: cfg.flagAuto !== false, ringBufferKB: cfg.ringBufferKB,
@@ -129,7 +146,7 @@ async function stateResponse(req, res, m, urlObj) {
   if (req.method === 'HEAD') { res.end(); return; }
   // Bound each synchronous batch and let pipeline stop production for slow/disconnected readers.
   await pipeline(async function* ({ signal }) {
-    const stats = { total: 0, running: 0, solved: 0 };
+    const stats = timelineStats || { total: 0, running: 0, solved: 0 };
     let list = null, live = null, first = true;
     yield '{"challenges":[';
     for (let i = 0; i < cards.length;) {
@@ -143,9 +160,11 @@ async function stateResponse(req, res, m, urlObj) {
         const c = cards[i++];
         if (!live.has(c)) continue;
         const card = snapshot(c);
-        stats.total++;
-        if (card.turnActive || card.status === 'queued') stats.running++;
-        if (card.status === 'solved') stats.solved++;
+        if (!timelineStats) {
+          stats.total++;
+          if (card.turnActive || card.status === 'queued') stats.running++;
+          if (card.status === 'solved') stats.solved++;
+        }
         chunk += (first ? '' : ',') + JSON.stringify(card); first = false;
       }
       yield chunk;

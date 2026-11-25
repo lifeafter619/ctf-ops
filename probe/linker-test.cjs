@@ -142,12 +142,13 @@ test('gzctf: encrypted login, re-login on an expired cookie, async verdict polli
     const decipher = crypto.createDecipheriv('aes-256-gcm', key, data.subarray(32, 44)); decipher.setAuthTag(data.subarray(-16));
     return Buffer.concat([decipher.update(data.subarray(44, -16)), decipher.final()]).toString();
   };
-  let session = 0, logins = 0, status102 = 'FlagSubmitted'; const polls = new Map(), flags = new Map();
+  let session = 0, logins = 0, configReads = 0, status102 = 'FlagSubmitted'; const polls = new Map(), flags = new Map();
   const guard = handler => ctx => ctx.req.headers.cookie === 'GZCTF_Token=s' + session ? handler(ctx) : ctx.send(401, { title: 'unauthorized', status: 401 });
   const { call, staging } = await setup(t, 'gzctf', {
-    'GET /api/config': ({ send }) => send(200, { title: 'GZ::CTF', apiPublicKey: publicKey }),
+    'GET /api/config': ({ send }) => send(++configReads === 1 ? 503 : 200, configReads === 1 ? { title: 'temporary error' } : { title: 'GZ::CTF', apiPublicKey: publicKey }),
     'POST /api/account/login': ({ body, send }) => {
-      if (body.userName !== 'alice' || open(body.password) !== 'p@ss') return send(401, { title: 'bad credentials' });
+      let password; try { password = open(body.password); } catch { return send(401, { title: 'bad credentials' }); }
+      if (body.userName !== 'alice' || password !== 'p@ss') return send(401, { title: 'bad credentials' });
       logins++; send(200, null, { 'Set-Cookie': `GZCTF_Token=s${++session}; path=/; httponly` });
     },
     'GET /api/game/3/details': guard(({ send }) => send(200, { challenges: { Web: [{ id: 7, title: 'gz web', category: 'Web', score: 500, solved: 12 }], Misc: [{ id: 8, title: 'sign in', category: 'Misc', score: 10, solved: 99 }] },
@@ -161,7 +162,9 @@ test('gzctf: encrypted login, re-login on an expired cookie, async verdict polli
     'GET /api/game/3/challenges/7/status/102': guard(({ send }) => send(200, status102)),
   }, { LINKER_GAME: '3', LINKER_USER: 'alice', LINKER_PASSWORD: 'p@ss', LINKER_SETTLE_MS: '1200' });
 
+  assert.ok((await call('list_challenges')).error, 'a failed config read is reported');
   const list = await call('list_challenges', { details: true });
+  assert.equal(configReads, 2, 'a failed config read is retried on the next tool call');
   assert.equal(logins, 1, 'concurrent detail requests share one login');
   assert.deepEqual(list.map(c => [c.id, c.title, c.category, c.solved]), [['7', 'gz web', 'Web', false], ['8', 'sign in', 'Misc', true]]);
   assert.equal(path.basename(list[0].attachments[0]), 'a b.bin'); assert.equal(fs.readFileSync(list[0].attachments[0], 'utf8'), 'gz'); assert.ok(list[0].attachments[0].startsWith(staging));
@@ -192,8 +195,8 @@ test('ret2shell: basic auth, tags, file listing, queue-judged submissions and ra
     'GET /api/game/9/challenge': guard(({ send }) => send(200, [[item, { ...item, id: 6, name: 'draft', hidden: true }], 1])),
     'GET /api/game/9/challenge/5': guard(({ send }) => send(200, item)),
     'GET /api/game/9/challenge/5/file': guard(({ url, send }) => url.searchParams.get('file')
-      ? (assert.equal(url.searchParams.get('folder'), 'static'), send(200, Buffer.from('elf'), { 'Content-Disposition': 'attachment; filename="chall"' }))
-      : send(200, [{ folder: 'static', file: 'chall' }])),
+      ? send(200, Buffer.from(url.searchParams.get('folder') === 'static' ? 'elf' : 'archive'), { 'Content-Disposition': 'attachment; filename="chall"' })
+      : send(200, [{ folder: 'static', file: 'chall' }, { folder: 'archive', file: 'chall' }])),
     'GET /api/game/9/challenge/5/submit': guard(({ url, send }) => {
       const id = url.searchParams.get('id');
       if (!id) return send(200, { solved: false, solves: 3 });
@@ -211,7 +214,9 @@ test('ret2shell: basic auth, tags, file listing, queue-judged submissions and ra
   const list = await call('list_challenges');
   assert.deepEqual(list.map(c => [c.id, c.title, c.category, c.score]), [['5', 'r2 pwn', 'Pwn', 300]], 'hidden challenges are skipped and the primary tag is the category');
   const full = await call('get_challenge', { id: '5' });
-  assert.equal(full.desc, 'pwn me'); assert.equal(full.solved, false); assert.equal(fs.readFileSync(full.attachments[0], 'utf8'), 'elf'); assert.equal(path.basename(full.attachments[0]), 'chall');
+  assert.equal(full.desc, 'pwn me'); assert.equal(full.solved, false);
+  assert.notEqual(full.attachments[0], full.attachments[1], 'same-named attachments from different folders keep separate paths');
+  assert.deepEqual(full.attachments.map(file => fs.readFileSync(file, 'utf8')), ['elf', 'archive']);
   assert.deepEqual(await call('submit_flag', { id: '5', flag: 'flag{r2}' }), { status: 'correct', submissionId: '41', message: '' });
   assert.deepEqual(await call('submit_flag', { id: '5', flag: 'flag{bad}' }), { status: 'incorrect', submissionId: '42', message: 'wrong answer' });
   const flood = await call('submit_flag', { id: '5', flag: 'flag{flood}' });
