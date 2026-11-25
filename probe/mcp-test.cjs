@@ -327,6 +327,8 @@ test('an agent sees every competition and challenge in it, and the full page-sid
 
 test('an upper-layer agent syncs a platform challenge list idempotently and follows events', async t => {
   const { app, call } = await setup(t);
+  const stateReads = [];
+  app.server.on('request', req => { if (req.url.startsWith('/api/state')) stateReads.push(req.url); });
   // 比赛平台的附件下载:要登录态,没带 Cookie 时回 200 的登录页
   const platform = require('node:http').createServer((req, res) => {
     if (req.headers.cookie !== 'session=abc') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end('<html>login</html>'); }
@@ -382,6 +384,8 @@ test('an upper-layer agent syncs a platform challenge list idempotently and foll
   const beta = app.store.challenges.find(c => c.title === 'beta');
   const idle = await call('wait_for_events', { timeoutSeconds: 0 });
   assert.equal(idle.error, false, idle.text); assert.deepEqual([idle.data.timedOut, idle.data.changed.length], [true, 0]);
+  assert.ok(stateReads.some(url => url.includes('timelineSince=9007199254740991')),
+    'the initial cursor read requests an empty event delta instead of every challenge');
   // 快照分批生成期间落下的事件(时间晚于快照时钟)留给下一次读取,游标不能越过它
   beta.timeline.push({ t: idle.data.cursor + 3600000, event: 'candidate', note: 'flag{late}' });
   const early = await call('wait_for_events', { since: idle.data.cursor, timeoutSeconds: 0 });

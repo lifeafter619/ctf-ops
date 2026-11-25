@@ -4364,6 +4364,9 @@ test('timelineSince returns only cards with events after the cursor and marks ev
   assert.deepEqual(delta.body.challenges.map(c => c.id), [changed.id]);
   assert.equal(delta.body.stats.total, 101, 'filtered event reads preserve full state totals');
   assert.deepEqual(delta.body.challenges[0].timeline.map(e => e.event), ['delta-event']);
+  const emptyDelta = await api(app, 'GET', '/api/state?logs=0&timelineSince=' + Number.MAX_SAFE_INTEGER);
+  assert.deepEqual(emptyDelta.body.challenges, [], 'a cursor after all events does not serialize challenge snapshots');
+  assert.equal(emptyDelta.body.stats.total, 101, 'an empty event delta still reports global state statistics');
   assert.equal((await api(app, 'GET', '/api/state?logs=0&timelineSince=invalid')).status, 400);
 
   const cursor = delta.body.timelineAt;
