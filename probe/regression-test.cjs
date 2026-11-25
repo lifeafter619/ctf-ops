@@ -4354,6 +4354,25 @@ test('state POST carries thousands of known disk revisions and refreshes changed
   assert.equal((await api(app, 'POST', '/api/state', { have: '' }, 'wrong')).status, 401);
 });
 
+test('timelineSince returns only cards with events after the cursor and marks evicted history', async t => {
+  const app = harness(t), changed = app.add('timeline-delta');
+  for (let i = 0; i < 100; i++) app.store.challenges.push(app.newChallenge('web', 'quiet-' + i));
+  const first = await api(app, 'GET', '/api/state?logs=0');
+  app.setStatus(changed, changed.status, 'delta-event');
+  const deltaUrl = '/api/state?logs=0&timelineSince=' + first.body.timelineAt;
+  const delta = await api(app, 'GET', deltaUrl);
+  assert.deepEqual(delta.body.challenges.map(c => c.id), [changed.id]);
+  assert.equal(delta.body.stats.total, 101, 'filtered event reads preserve full state totals');
+  assert.deepEqual(delta.body.challenges[0].timeline.map(e => e.event), ['delta-event']);
+  assert.equal((await api(app, 'GET', '/api/state?logs=0&timelineSince=invalid')).status, 400);
+
+  const cursor = delta.body.timelineAt;
+  for (let i = 0; i < 130; i++) app.setStatus(changed, changed.status, 'overflow-' + i);
+  const overflow = await api(app, 'GET', '/api/state?logs=0&timelineSince=' + cursor);
+  assert.equal(overflow.body.challenges[0].timeline.length, 120);
+  assert.equal(overflow.body.challenges[0].timelineTruncated, true);
+});
+
 test('large state responses yield while preserving paired streaming snapshots', async t => {
   let reads = 0, beforeYield = 0, scheduled = false;
   const app = harness(t, { fs: { ...fs, statSync(file, ...args) {
@@ -4370,6 +4389,14 @@ test('large state responses yield while preserving paired streaming snapshots', 
   assert.ok(beforeYield > 0 && beforeYield < 160, `disk reads before first yield: ${beforeYield}`);
   const card = response.body.challenges.find(card => card.id === c.id), s = app.sessions.get(c.sessionId);
   assert.equal(card.logTail, s.rb.tail(8000)); assert.equal(card.logOffset, s.rb.total); assert.equal(card.streamId, s.streamId);
+});
+
+test('live state log tails never begin with half of a Unicode surrogate pair', async t => {
+  const app = harness(t), c = app.add('surrogate-state-tail');
+  await app.dispatchChallenge(c, true);
+  app.appendDelta(c, '🙂' + 'x'.repeat(7999));
+  const card = (await api(app, 'GET', '/api/state')).body.challenges[0];
+  assert.equal(card.logTail, 'x'.repeat(7999));
 });
 
 for (const phase of ['session/read', 'session/setModel', 'session/setMode', 'session/send'])

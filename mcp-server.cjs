@@ -74,8 +74,9 @@ const brief = (c, boards) => ({
   ...(c.stall ? { stall: { kind: c.stall.kind, since: new Date(c.stall.since).toISOString() } } : {}),
 });
 // 状态轮询不带日志尾(每卡 8KB);要输出用 get_output / get_challenge 单独取
-async function state() {
-  const st = await api('GET', '/api/state?logs=0');
+async function state(timelineSince) {
+  const events = timelineSince === undefined ? '' : '&timelineSince=' + encodeURIComponent(timelineSince);
+  const st = await api('GET', '/api/state?logs=0' + events);
   return { st, boards: new Map(st.boards.map(b => [b.id, b.name])) };
 }
 const challengeOutput = (id, offset, limit) =>
@@ -321,13 +322,13 @@ const TOOLS = [
       contest: { type: 'string', description: '只关注该比赛（空字符串 = 未分组）' },
       timeoutSeconds: { type: 'integer', description: '最长等待秒数，默认 30，最多 50；0 表示只查不等', minimum: 0, maximum: 50 } } },
     async run(a) {
-      if (a.since !== undefined && !Number.isInteger(a.since)) throw new Error('since 需为上次返回的 cursor');
+      if (a.since !== undefined && !Number.isSafeInteger(a.since)) throw new Error('since 需为上次返回的 cursor');
       text(a.contest, 'contest', false);
       const seconds = a.timeoutSeconds === undefined ? 30 : a.timeoutSeconds;
       if (!Number.isInteger(seconds) || seconds < 0 || seconds > 50) throw new Error('timeoutSeconds 需为 0 到 50 的整数');
       const deadline = Date.now() + seconds * 1000;
       for (let since = a.since; ; await new Promise(resolve => setTimeout(resolve, 2000))) {
-        const { st, boards } = await state();
+        const { st, boards } = await state(since);
         // 起点取控制台里最新一条事件的时间:cursor 始终是控制台的时钟(服务端保证严格递增),与本机时间无关
         // 快照分批生成:只认 timelineAt 之前的事件,之后落下的留给下一次读取,否则游标会越过还没读到的事件
         const upTo = st.timelineAt ?? Infinity;
@@ -336,9 +337,8 @@ const TOOLS = [
           .map(c => ({ c, events: (c.timeline || []).filter(e => e.t > since && e.t <= upTo) })).filter(x => x.events.length);
         if (changed.length || Date.now() >= deadline) return {
           cursor: changed.reduce((latest, x) => Math.max(latest, x.events.at(-1).t), since), timedOut: !changed.length,
-          // 状态快照每题只带最近 8 条事件:8 条全是新的,说明更早的可能已被挤掉
           changed: changed.map(({ c, events }) => ({ ...brief(c, boards), events: events.map(e => e.note ? `${e.event}: ${e.note}` : e.event),
-            ...(events.length >= 8 && events.length === c.timeline.length ? { truncated: true } : {}) })) };
+            ...(c.timelineTruncated ? { truncated: true } : {}) })) };
       }
     } },
   { name: 'dispatch_challenge', description: '派发（开跑）一道草稿题，或对已停下的题重新派发新会话（丢弃原会话上下文；想保留上下文用 continue_challenge）。传 ids 可一次派发多道（逐题串行，结果逐题返回）。可同时用 providerId/modelId/reasoningLevel 指定会话模型和思考强度。并发已满时进入队列。',

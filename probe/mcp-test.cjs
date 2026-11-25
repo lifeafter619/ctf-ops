@@ -405,6 +405,19 @@ test('an upper-layer agent syncs a platform challenge list idempotently and foll
   assert.ok(judged.data.changed[0].events.includes('flag-correct: flag{sync}'), judged.text); assert.equal(judged.data.changed[0].flag, 'flag{sync}');
   assert.equal((await call('wait_for_events', { since: idle.data.cursor, contest: 'Elsewhere', timeoutSeconds: 0 })).data.timedOut, true);
   assert.match((await call('wait_for_events', { timeoutSeconds: 99 })).text, /0 到 50/);
+  assert.match((await call('wait_for_events', { since: Number.MAX_SAFE_INTEGER + 1, timeoutSeconds: 0 })).text,
+    /since 需为上次返回的 cursor/, 'unsafe cursors are rejected before contacting the state API');
+
+  const burstCursor = judged.data.cursor;
+  const burstEvents = Array.from({ length: 10 }, (_, index) => 'fixture-' + index);
+  for (const event of burstEvents) app.setStatus(beta, beta.status, event, event);
+  const burst = await call('wait_for_events', { since: burstCursor, timeoutSeconds: 0 });
+  assert.deepEqual(burst.data.changed[0].events, burstEvents.map(event => `${event}: ${event}`), 'every retained event after the cursor is returned');
+  const retainedCursor = burst.data.cursor;
+  for (let i = 0; i < 130; i++) app.setStatus(beta, beta.status, 'overflow-' + i);
+  const overflow = await call('wait_for_events', { since: retainedCursor, timeoutSeconds: 0 });
+  assert.equal(overflow.data.changed[0].events.length, 120);
+  assert.equal(overflow.data.changed[0].truncated, true, 'history lost to the bounded timeline is reported');
 });
 
 test('URL attachment bytes reach the console before the source finishes downloading', async t => {
