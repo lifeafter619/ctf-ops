@@ -145,7 +145,7 @@ module.exports = async page => {
     await current.evaluate(async () => { $('#task-status').value = ''; await fetchState(true); });
     const profile = await current.evaluate(async () => {
       const savedStats = updateStats, savedFilters = applyTaskFilters, savedSoon = fetchStateSoon;
-      let statsCalls = 0, filterCalls = 0, statsMs = 0, filterMs = 0, controlsImmediate = true;
+      let statsCalls = 0, filterCalls = 0, statsMs = 0, filterMs = 0, controlsImmediate = true, countImmediate = true;
       updateStats = () => { statsCalls++; const start = performance.now(); savedStats(); statsMs += performance.now() - start; };
       applyTaskFilters = () => { filterCalls++; const start = performance.now(); savedFilters(); filterMs += performance.now() - start; };
       fetchStateSoon = () => {};
@@ -154,16 +154,18 @@ module.exports = async page => {
         for (const c of ST.challenges.slice(0, 64)) {
           handleSSE({ type: 'status', challengeId: c.id, sessionId: c.sessionId, data: 'running', active: true, alert: null });
           controlsImmediate &&= els.get(c.id).querySelector('[name=stop]').style.display !== 'none';
+          if (c.id === ST.challenges[0].id) countImmediate &&= $('#st-run').textContent === '1';
         }
         const burstMs = performance.now() - start;
         await new Promise(requestAnimationFrame);
-        return { statsCalls, filterCalls, statsMs, filterMs, burstMs, controlsImmediate,
+        return { statsCalls, filterCalls, statsMs, filterMs, burstMs, controlsImmediate, countImmediate,
           countCorrect: $('#st-run').textContent === '64' };
       } finally { updateStats = savedStats; applyTaskFilters = savedFilters; fetchStateSoon = savedSoon; }
     });
     check(profile.controlsImmediate, 'status events must update card buttons before the next animation frame');
+    check(profile.countImmediate, 'the first status event must update running statistics synchronously');
     check(profile.countCorrect, 'the next frame must show the final running count for the whole event burst');
-    check(profile.statsCalls === 64 && profile.filterCalls === 1, 'a status burst must keep counters immediate and refresh filters once per frame');
+    check(profile.statsCalls === 2 && profile.filterCalls === 1, 'a status burst must refresh counters at most twice and filters once per frame');
     const background = await current.evaluate(() => {
       const savedSoon = fetchStateSoon; fetchStateSoon = () => {};
       Object.defineProperty(document, 'hidden', { configurable: true, value: true });

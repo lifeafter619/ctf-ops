@@ -81,10 +81,16 @@ function connectSSE() {
     try { handleSSE(m); } catch (e) { console.error('[sse]', m.type, e); }
   };
 }
-let statusFilterFrame = 0;
+let statusSummaryFrame = 0, statusSummaryDirty = false;
 function refreshStatusSummary() {
-  updateStats(); // 计数与标签标题即时更新;筛选每帧最多一次,后台标签页暂停的帧在切回时补上
-  if (!statusFilterFrame) statusFilterFrame = requestAnimationFrame(() => { statusFilterFrame = 0; applyTaskFilters(); });
+  if (document.hidden) updateStats(); // 后台标签页的提醒计数直接更新
+  if (statusSummaryFrame) { statusSummaryDirty = true; return; }
+  if (!document.hidden) updateStats(); // 首条事件保持同步,同帧后续事件合并
+  statusSummaryFrame = requestAnimationFrame(() => {
+    statusSummaryFrame = 0;
+    if (statusSummaryDirty) updateStats();
+    statusSummaryDirty = false; applyTaskFilters();
+  });
 }
 function handleSSE(m) {
   if (m.type === 'quiz') { quizEvent(m); return; }
