@@ -328,7 +328,7 @@ const TOOLS = [
       if (!Number.isInteger(seconds) || seconds < 0 || seconds > 50) throw new Error('timeoutSeconds 需为 0 到 50 的整数');
       const deadline = Date.now() + seconds * 1000;
       for (let since = a.since; ; await new Promise(resolve => setTimeout(resolve, 2000))) {
-        const { st, boards } = await state(since);
+        const { st, boards } = await state(since ?? Number.MAX_SAFE_INTEGER);
         // 起点取控制台里最新一条事件的时间:cursor 始终是控制台的时钟(服务端保证严格递增),与本机时间无关
         // 快照分批生成:只认 timelineAt 之前的事件,之后落下的留给下一次读取,否则游标会越过还没读到的事件
         const upTo = st.timelineAt ?? Infinity;
