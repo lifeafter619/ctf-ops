@@ -17,20 +17,33 @@
  *   LINKER_COOKIE    gzctf 开了验证码登录不了时，直接给浏览器里的 Cookie
  *   LINKER_STAGING   附件暂存目录，默认 <系统临时目录>/ctf-linker
  */
-const crypto = require('node:crypto'), fs = require('node:fs'), os = require('node:os'), path = require('node:path');
-const { Readable } = require('node:stream'), { pipeline } = require('node:stream/promises');
+const crypto = require('node:crypto'), dns = require('node:dns').promises, fs = require('node:fs'), httpClient = require('node:http'), httpsClient = require('node:https');
+const net = require('node:net'), os = require('node:os'), path = require('node:path');
+const { pipeline } = require('node:stream/promises');
 
 const env = process.env;
 const PLATFORM = (env.LINKER_PLATFORM || '').toLowerCase(), BASE = (env.LINKER_URL || '').replace(/\/+$/, ''), GAME = env.LINKER_GAME || '';
 const STAGING = env.LINKER_STAGING || path.join(os.tmpdir(), 'ctf-linker');
 const REQUEST_MS = 30000, DOWNLOAD_MS = 600000, SETTLE_MS = Number(env.LINKER_SETTLE_MS) || 10000;
+const platformOrigin = (() => { try { return new URL(BASE).origin; } catch { return ''; } })();
+const blockedNetworks = new net.BlockList();
+for (const [subnet, prefix, family] of [
+  ['0.0.0.0', 8, 'ipv4'], ['10.0.0.0', 8, 'ipv4'], ['100.64.0.0', 10, 'ipv4'], ['127.0.0.0', 8, 'ipv4'],
+  ['169.254.0.0', 16, 'ipv4'], ['172.16.0.0', 12, 'ipv4'], ['192.0.0.0', 24, 'ipv4'], ['192.0.2.0', 24, 'ipv4'],
+  ['192.88.99.0', 24, 'ipv4'], ['192.168.0.0', 16, 'ipv4'], ['198.18.0.0', 15, 'ipv4'], ['198.51.100.0', 24, 'ipv4'],
+  ['203.0.113.0', 24, 'ipv4'], ['224.0.0.0', 4, 'ipv4'], ['240.0.0.0', 4, 'ipv4'],
+  ['::', 128, 'ipv6'], ['::1', 128, 'ipv6'], ['::ffff:0:0', 96, 'ipv6'], ['64:ff9b:1::', 48, 'ipv6'],
+  ['::', 96, 'ipv6'], ['64:ff9b::', 96, 'ipv6'],
+  ['100::', 64, 'ipv6'], ['2001::', 23, 'ipv6'], ['2001:db8::', 32, 'ipv6'], ['2002::', 16, 'ipv6'],
+  ['fc00::', 7, 'ipv6'], ['fe80::', 10, 'ipv6'], ['ff00::', 8, 'ipv6'],
+]) blockedNetworks.addSubnet(subnet, prefix, family);
 
 let cookie = env.LINKER_COOKIE || '';
 const errorText = r => String(r.json?.title || r.json?.message || r.json?.msg || r.json?.data?.message || r.text || '').slice(0, 300);
 
 // 401 只可能发生在平台接纳请求之前，所以重新登录后重发一次是安全的（包括交旗）
 async function http(method, route, body, retried) {
-  const response = await fetch(BASE + route, { method, signal: AbortSignal.timeout(REQUEST_MS),
+  const response = await fetch(BASE + route, { method, redirect: 'error', signal: AbortSignal.timeout(REQUEST_MS),
     headers: { Accept: 'application/json', ...driver.auth(), ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
   if (response.status === 401 && driver.login && env.LINKER_PASSWORD && !retried) { cookie = ''; loggedIn = null; await login(); return http(method, route, body, true); }
@@ -141,7 +154,10 @@ const driver = DRIVERS[PLATFORM];
 
 function ready() {
   if (!driver) throw new Error(`LINKER_PLATFORM 需为 ${Object.keys(DRIVERS).join(' / ')}，当前：${PLATFORM || '未设置'}`);
-  if (!/^https?:\/\//i.test(BASE)) throw new Error('LINKER_URL 需为平台的 http(s) 地址');
+  let url;
+  try { url = new URL(BASE); } catch { throw new Error('LINKER_URL 需为平台的 http(s) 地址'); }
+  if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash)
+    throw new Error('LINKER_URL 需为不含账号密码或查询参数的 http(s) 地址');
   const missing = driver.needs.filter(name => !env[name]);
   if (missing.length) throw new Error('缺少环境变量：' + missing.join('、'));
   if (driver.credentials && !driver.credentials()) throw new Error('缺少登录凭据：见本文件头部的环境变量说明');
@@ -152,27 +168,66 @@ const platformId = id => { const full = [PLATFORM, new URL(BASE).host, GAME, id]
 const normalize = c => ({ ...c, id: String(c.id), platformId: platformId(c.id) });
 
 // 附件落到暂存目录，返回本机路径。同名文件已在就直接复用：上层每轮重推题目列表时不重复下载
-async function fetchFile(dir, file) {
-  const url = new URL(file.url, BASE + '/'), sameOrigin = url.origin === new URL(BASE).origin;
+async function fetchFile(dir, file, forceRefresh = false) {
+  const url = new URL(file.url, BASE + '/');
   if (file.url.startsWith('/')) url.href = BASE + file.url; // 平台挂在子路径下时，站内绝对路径也要带上前缀
+  if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) throw new Error('附件地址只能是无账号密码的 http(s) URL');
   let name = file.name; if (!name) try { name = decodeURIComponent(path.posix.basename(url.pathname)); } catch {}
   name = path.basename(String(name || 'attachment')).replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').slice(0, 200) || 'attachment';
   const target = path.join(dir, name);
-  if (fs.existsSync(target)) return target;
-  // 外站链接（对象存储、网盘）不带平台凭据
-  const response = await fetch(url, { headers: sameOrigin ? driver.auth() : {}, signal: AbortSignal.timeout(DOWNLOAD_MS) });
-  if (!response.ok) throw new Error(`附件 ${name} 下载失败：HTTP ${response.status}`);
-  if (/^text\/html/i.test(response.headers.get('content-type') || '') && !/\.x?html?$/i.test(name)) throw new Error(`附件 ${name} 返回的是网页而不是文件（多半未登录）`);
+  const exists = fs.existsSync(target), cached = fileCache.get(target);
+  if (exists && cached?.url === url.href && !cached.etag && !cached.lastModified && !forceRefresh) return target;
+  const validators = exists && cached?.url === url.href ? cached : null;
+  const response = await attachmentResponse(url, validators);
+  if (response.statusCode === 304 && exists) { response.resume(); return target; }
+  if (response.statusCode < 200 || response.statusCode >= 300) {
+    response.resume(); throw new Error(`附件 ${name} 下载失败：HTTP ${response.statusCode}`);
+  }
+  if (/^text\/html/i.test(response.headers['content-type'] || '') && !/\.x?html?$/i.test(name)) {
+    response.resume(); throw new Error(`附件 ${name} 返回的是网页而不是文件（多半未登录）`);
+  }
   await fs.promises.mkdir(dir, { recursive: true });
   const part = `${target}.${crypto.randomBytes(4).toString('hex')}.part`;
-  try { await pipeline(Readable.fromWeb(response.body), fs.createWriteStream(part)); await fs.promises.rename(part, target); }
+  try { await pipeline(response, fs.createWriteStream(part)); await fs.promises.rename(part, target); }
   catch (error) { await fs.promises.rm(part, { force: true }); throw error; }
+  fileCache.set(target, { url: url.href, etag: response.headers.etag, lastModified: response.headers['last-modified'] });
   return target;
 }
-async function challenge(id) {
+const fileCache = new Map();
+async function attachmentResponse(startUrl, validators) {
+  let url = new URL(startUrl);
+  for (let redirects = 0; redirects <= 5; redirects++) {
+    const host = url.hostname.replace(/^\[|\]$/g, ''), family = net.isIP(host);
+    const addresses = family ? [{ address: host, family }] : await dns.lookup(host, { all: true, verbatim: true });
+    if (!addresses.length) throw new Error('附件主机名没有可用地址');
+    if (url.origin !== platformOrigin && addresses.some(item => blockedNetworks.check(item.address, item.family === 4 ? 'ipv4' : 'ipv6')))
+      throw new Error('附件重定向指向本机或内网地址，已拒绝');
+    const headers = url.origin === platformOrigin ? driver.auth() : {};
+    if (url.href === startUrl.href && validators?.etag) headers['If-None-Match'] = validators.etag;
+    if (url.href === startUrl.href && validators?.lastModified) headers['If-Modified-Since'] = validators.lastModified;
+    const response = await new Promise((resolve, reject) => {
+      const transport = url.protocol === 'https:' ? httpsClient : httpClient;
+      const request = transport.request(url, {
+        headers,
+        signal: AbortSignal.timeout(DOWNLOAD_MS),
+        lookup: (_hostname, _options, callback) => callback(null, addresses[0].address, addresses[0].family),
+      }, resolve);
+      request.on('error', reject);
+      request.end();
+    });
+    if (![301, 302, 303, 307, 308].includes(response.statusCode) || !response.headers.location) return response;
+    response.resume();
+    if (redirects === 5) throw new Error('附件重定向次数过多');
+    url = new URL(response.headers.location, url);
+    if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) throw new Error('附件重定向目标只能是无账号密码的 http(s) URL');
+  }
+  throw new Error('附件重定向次数过多');
+}
+async function challenge(id, refreshAttachments = false) {
   const { files, attachmentErrors = [], ...c } = await driver.detail(id);
   const dir = path.join(STAGING, PLATFORM, new URL(BASE).host.replace(/[^\w.-]/g, '_'), GAME || '_', String(id).replace(/[^\w.-]/g, '_')), attachments = [];
-  for (const file of files) try { attachments.push(await fetchFile(dir, file)); } catch (error) { attachmentErrors.push(error.message); }
+  for (const file of files) try { attachments.push(await fetchFile(dir, file, refreshAttachments)); }
+  catch (error) { attachmentErrors.push(error.message); }
   return { ...normalize(c), attachments, ...(attachmentErrors.length ? { attachmentErrors } : {}) };
 }
 async function mapLimit(items, limit, fn) {
@@ -181,25 +236,43 @@ async function mapLimit(items, limit, fn) {
   return out;
 }
 
-// 平台已给出明确判定的候选不再重交：平台按次数限流（Ret2Shell 5 分钟 10 次），重复提交只会消耗额度
-const judged = new Map();
+// 已提交的候选先缓存，避免超时或排队时重复消耗平台提交额度
+const attempts = new Map(), submitting = new Map(), submissionOwners = new Map();
 const settled = result => result.status === 'correct' || result.status === 'incorrect';
 async function submit(id, flag) {
   const key = id + '\0' + flag;
-  if (judged.has(key)) return { ...judged.get(key), cached: true };
+  if (attempts.has(key)) return { ...attempts.get(key), cached: true };
+  if (submitting.has(key)) return { ...await submitting.get(key), cached: true };
+  const request = submitNow(id, flag, key);
+  submitting.set(key, request);
+  let result;
+  try { result = await request; } finally { submitting.delete(key); }
+  if (result.submissionId || !['error', 'rate_limited'].includes(result.status)) attempts.set(key, result);
+  return result;
+}
+async function submitNow(id, flag, key) {
   let result;
   try { result = await driver.submit(id, flag); }
   // 超时或断线：请求可能已到平台。不判定，也不要盲目重交
   catch (error) { return { status: 'unknown', message: '提交结果不明：' + (error.cause?.message || error.message) }; }
   if (result.status === 'pending' && result.submissionId) {
+    submissionOwners.set(id + '\0' + result.submissionId, key);
     for (const deadline = Date.now() + SETTLE_MS; Date.now() < deadline;) {
       await new Promise(resolve => setTimeout(resolve, 500));
       try { result = { ...result, ...await driver.submission(id, result.submissionId) }; } catch (error) { result.message = '查询判定失败：' + error.message; }
       if (result.status !== 'pending') break;
     }
+    if (settled(result)) submissionOwners.delete(id + '\0' + result.submissionId);
   }
-  if (settled(result)) judged.set(key, result);
   return result;
+}
+async function getSubmission(id, submissionId) {
+  const result = await driver.submission(id, submissionId), key = submissionOwners.get(id + '\0' + submissionId);
+  if (key && attempts.has(key)) {
+    attempts.set(key, { ...attempts.get(key), ...result, submissionId });
+    if (settled(result)) submissionOwners.delete(id + '\0' + submissionId);
+  }
+  return { submissionId, ...result };
 }
 
 const text = (value, name) => { if (typeof value !== 'string' && typeof value !== 'number' || String(value).trim() === '') throw new Error(name + ' 需为非空字符串'); return String(value).trim(); };
@@ -212,7 +285,7 @@ const TOOLS = [
     inputSchema: { type: 'object', properties: {} },
     async run() {
       let problem = null; try { ready(); } catch (error) { problem = error.message; }
-      return { linkerContract: '1.0', platform: PLATFORM || null, instance: BASE || null, game: GAME || null, configured: !problem, ...(problem ? { problem } : {}),
+      return { linkerContract: '1.0', platform: PLATFORM || null, instance: (() => { try { const url = new URL(BASE); return url.origin + url.pathname; } catch { return null; } })(), game: GAME || null, configured: !problem, ...(problem ? { problem } : {}),
         capabilities: { listChallenges: true, challengeDetail: true, attachments: 'local-path', submitFlag: true, submissionQuery: !!driver?.submission, dynamicTargets: false },
         staging: STAGING,
         notes: ['attachments 是本机路径：Linker 与 CTF OPS 的 MCP 进程须在同一台机器上', '动态靶机不会自动开启；dynamic=true 的题需先在平台上开靶机再取 target',
@@ -230,8 +303,8 @@ const TOOLS = [
     } },
   { name: 'get_challenge', description: '一道题的完整信息：描述、提示、靶机地址，附件下载到本机暂存目录后给出路径。平台放出新提示或换了附件时用它重取。',
     inputSchema: { type: 'object', required: ['id'], properties: ID },
-    async run(a) { ready(); return challenge(text(a.id, 'id')); } },
-  { name: 'submit_flag', description: '向平台提交一个候选 flag 并返回判定。' + STATUS_HELP + '同一候选已有明确判定时直接返回上次结果（cached=true），不再消耗提交次数。',
+    async run(a) { ready(); return challenge(text(a.id, 'id'), true); } },
+  { name: 'submit_flag', description: '向平台提交一个候选 flag 并返回判定。' + STATUS_HELP + '同一候选已提交时直接返回上次结果（cached=true），不重复消耗提交次数。',
     inputSchema: { type: 'object', required: ['id', 'flag'], properties: { ...ID, flag: { type: 'string', description: '候选 flag 原文' } } },
     async run(a) {
       ready();
@@ -240,7 +313,7 @@ const TOOLS = [
     } },
   ...(driver?.submission ? [{ name: 'get_submission', description: '查询一次提交的判定结果，用于 submit_flag 返回 pending 之后。' + STATUS_HELP,
     inputSchema: { type: 'object', required: ['id', 'submissionId'], properties: { ...ID, submissionId: { type: 'string', description: 'submit_flag 返回的 submissionId' } } },
-    async run(a) { ready(); const submissionId = text(a.submissionId, 'submissionId'); return { submissionId, ...await driver.submission(text(a.id, 'id'), submissionId) }; } }] : []),
+    async run(a) { ready(); const submissionId = text(a.submissionId, 'submissionId'); return getSubmission(text(a.id, 'id'), submissionId); } }] : []),
 ];
 for (const tool of TOOLS) tool.annotations = { readOnlyHint: tool.name !== 'submit_flag', destructiveHint: false };
 
