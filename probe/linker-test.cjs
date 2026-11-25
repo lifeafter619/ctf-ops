@@ -1,0 +1,177 @@
+'use strict';
+// 用一个假的平台 HTTP 服务驱动真实的 Linker 进程（stdio MCP），三个平台各一组用例。
+// 假平台的路由、字段和状态取自各平台源码：CTFd api/v1/challenges.py、GZCTF GameController.cs、Ret2Shell routes/game/challenge。
+const assert = require('node:assert/strict');
+const { test } = require('node:test');
+const crypto = require('node:crypto'), fs = require('node:fs'), http = require('node:http'), os = require('node:os'), path = require('node:path');
+const { spawn } = require('node:child_process');
+
+async function setup(t, platform, routes, env = {}) {
+  const hits = [];
+  const server = http.createServer(async (req, res) => {
+    let body = ''; for await (const chunk of req) body += chunk;
+    const url = new URL(req.url, 'http://x'); hits.push(`${req.method} ${url.pathname}`);
+    const send = (status, value, headers = {}) => { res.writeHead(status, { 'Content-Type': Buffer.isBuffer(value) ? 'application/octet-stream' : 'application/json', ...headers }); res.end(Buffer.isBuffer(value) ? value : JSON.stringify(value)); };
+    const handler = routes[`${req.method} ${url.pathname}`];
+    if (!handler) return send(404, { title: 'no route ' + url.pathname });
+    handler({ req, url, body: body ? JSON.parse(body) : undefined, send });
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const staging = fs.mkdtempSync(path.join(os.tmpdir(), 'linker-test-'));
+  const child = spawn(process.execPath, [path.join(__dirname, '..', 'linkers', 'ctf-linker.cjs')], { stdio: ['pipe', 'pipe', 'inherit'], windowsHide: true,
+    env: { ...process.env, LINKER_PLATFORM: platform, LINKER_URL: `http://127.0.0.1:${server.address().port}`, LINKER_STAGING: staging, LINKER_SETTLE_MS: '3000',
+      LINKER_TOKEN: '', LINKER_USER: '', LINKER_PASSWORD: '', LINKER_COOKIE: '', LINKER_GAME: '', ...env } });
+  t.after(() => { child.kill(); server.close(); server.closeAllConnections(); fs.rmSync(staging, { recursive: true, force: true }); });
+  const waiting = new Map(); let buffer = '', next = 0;
+  child.stdout.setEncoding('utf8').on('data', chunk => {
+    buffer += chunk;
+    for (let end; (end = buffer.indexOf('\n')) >= 0; buffer = buffer.slice(end + 1)) { const message = JSON.parse(buffer.slice(0, end)); waiting.get(message.id)?.(message); waiting.delete(message.id); }
+  });
+  const rpc = (method, params) => new Promise(resolve => { const id = ++next; waiting.set(id, resolve); child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n'); });
+  const call = async (name, args = {}) => { const { result } = await rpc('tools/call', { name, arguments: args }); return result.isError ? { error: result.content[0].text } : JSON.parse(result.content[0].text); };
+  return { rpc, call, hits, staging, port: server.address().port };
+}
+
+test('ctfd: token auth, details with attachments, and every attempt status maps to the contract', async t => {
+  const authed = req => req.headers.authorization === 'Token t0k' && /json/.test(req.headers['content-type'] || '');
+  const guard = handler => ctx => authed(ctx.req) ? handler(ctx) : ctx.send(401, { message: 'Your access token is invalid' });
+  const { rpc, call, hits, staging, port } = await setup(t, 'ctfd', {
+    'GET /api/v1/challenges': guard(({ send }) => send(200, { success: true, data: [
+      { id: 1, name: 'ez sql', category: 'Web', value: 100, solved_by_me: false }, { id: 2, name: 'done', category: 'Pwn', value: 50, solved_by_me: true }] })),
+    'GET /api/v1/challenges/1': guard(({ send }) => send(200, { success: true, data: { id: 1, name: 'ez sql', category: 'Web', value: 100, solved_by_me: false,
+      description: 'login form', connection_info: 'http://10.0.0.1/', hints: [{ id: 1, cost: 0, content: 'try quotes' }, { id: 2, cost: 50 }], files: ['/files/abc/src.zip?token=signed'] } })),
+    'GET /api/v1/challenges/2': guard(({ send }) => send(500, { message: 'boom' })),
+    'GET /files/abc/src.zip': ({ send }) => send(200, Buffer.from([1, 2, 3])),
+    'POST /api/v1/challenges/attempt': guard(({ body, send }) => {
+      assert.equal(body.challenge_id, 1, 'numeric ids are sent as numbers');
+      const flag = body.submission;
+      if (flag === 'flag{ok}') return send(200, { success: true, data: { status: 'correct', message: 'Correct' } });
+      if (flag === 'flag{dup}') return send(200, { success: true, data: { status: 'already_solved', message: 'Correct but you already solved this' } });
+      if (flag === 'flag{slow}') return send(429, { success: true, data: { status: 'ratelimited', message: 'Not accepted. Try again in 17 seconds' } });
+      if (flag === 'flag{part}') return send(200, { success: true, data: { status: 'partial', message: 'Partially correct' } });
+      if (flag === 'flag{crash}') return send(502, 'bad gateway');
+      send(200, { success: true, data: { status: 'incorrect', message: 'Incorrect' } });
+    }),
+  }, { LINKER_TOKEN: 't0k' });
+
+  const init = await rpc('initialize', { protocolVersion: '2025-06-18' });
+  assert.equal(init.result.protocolVersion, '2025-06-18'); assert.equal(init.result.serverInfo.name, 'ctf-linker-ctfd');
+  const { tools } = (await rpc('tools/list')).result;
+  assert.deepEqual(tools.map(tool => tool.name), ['get_capabilities', 'list_challenges', 'get_challenge', 'submit_flag'], 'ctfd has no submission lookup, so the tool is not offered');
+  const caps = await call('get_capabilities');
+  assert.equal(caps.configured, true); assert.equal(caps.capabilities.submissionQuery, false); assert.ok(!JSON.stringify(caps).includes('t0k'), 'credentials never reach the agent');
+
+  const pid = `ctfd:127.0.0.1:${port}:1`;
+  assert.deepEqual(await call('list_challenges', { unsolvedOnly: true }), [{ id: '1', title: 'ez sql', category: 'Web', score: 100, solved: false, platformId: pid }]);
+  const [first, second] = await call('list_challenges', { details: true });
+  assert.equal(first.desc, 'login form'); assert.equal(first.target, 'http://10.0.0.1/'); assert.deepEqual(first.hints, ['try quotes']); assert.equal(first.platformId, pid);
+  assert.deepEqual([...fs.readFileSync(first.attachments[0])], [1, 2, 3]); assert.ok(first.attachments[0].startsWith(staging)); assert.equal(path.basename(first.attachments[0]), 'src.zip');
+  assert.match(second.error, /HTTP 500/, 'one broken challenge does not fail the list'); assert.equal(second.title, 'done');
+  await call('get_challenge', { id: '1' });
+  assert.equal(hits.filter(hit => hit === 'GET /files/abc/src.zip').length, 1, 'an attachment already in staging is not downloaded again');
+
+  assert.deepEqual(await call('submit_flag', { id: '1', flag: 'flag{ok}' }), { status: 'correct', message: 'Correct' });
+  assert.deepEqual(await call('submit_flag', { id: '1', flag: 'flag{no}' }), { status: 'incorrect', message: 'Incorrect' });
+  assert.equal((await call('submit_flag', { id: '1', flag: 'flag{dup}' })).status, 'already_solved');
+  assert.deepEqual(await call('submit_flag', { id: '1', flag: 'flag{slow}' }), { status: 'rate_limited', message: 'Not accepted. Try again in 17 seconds', retryAfter: 17 });
+  assert.equal((await call('submit_flag', { id: '1', flag: 'flag{part}' })).status, 'error', 'a partial solve is not a verdict on this candidate');
+  assert.equal((await call('submit_flag', { id: '1', flag: 'flag{crash}' })).status, 'unknown', 'a 5xx leaves acceptance unknown');
+  const before = hits.length;
+  assert.deepEqual(await call('submit_flag', { id: '1', flag: 'flag{no}' }), { status: 'incorrect', message: 'Incorrect', cached: true });
+  assert.equal(hits.length, before, 'a judged candidate is not submitted twice');
+  assert.match((await call('submit_flag', { id: '1', flag: ' ' })).error, /flag/);
+  // U+2028 inside a JSON string must not split the frame
+  assert.equal((await call('submit_flag', { id: '1', flag: 'flag{a b}' })).status, 'incorrect');
+});
+
+test('gzctf: encrypted login, re-login on an expired cookie, async verdict polling', async t => {
+  const server = crypto.generateKeyPairSync('x25519');
+  const publicKey = server.publicKey.export({ type: 'spki', format: 'der' }).subarray(12).toString('base64');
+  // GZCTF CryptoUtils.DecryptData: ephemeral key(32) | nonce(12) | ciphertext | tag(16)
+  const open = sealed => {
+    const data = Buffer.from(sealed, 'base64');
+    const peer = crypto.createPublicKey({ key: Buffer.concat([Buffer.from('302a300506032b656e032100', 'hex'), data.subarray(0, 32)]), format: 'der', type: 'spki' });
+    const key = crypto.createHash('sha256').update(crypto.diffieHellman({ privateKey: server.privateKey, publicKey: peer })).digest();
+    const decipher = crypto.createDecipheriv('aes-256-gcm', key, data.subarray(32, 44)); decipher.setAuthTag(data.subarray(-16));
+    return Buffer.concat([decipher.update(data.subarray(44, -16)), decipher.final()]).toString();
+  };
+  let session = 0, logins = 0; const polls = new Map(), flags = new Map();
+  const guard = handler => ctx => ctx.req.headers.cookie === 'GZCTF_Token=s' + session ? handler(ctx) : ctx.send(401, { title: 'unauthorized', status: 401 });
+  const { call, staging } = await setup(t, 'gzctf', {
+    'GET /api/config': ({ send }) => send(200, { title: 'GZ::CTF', apiPublicKey: publicKey }),
+    'POST /api/account/login': ({ body, send }) => {
+      if (body.userName !== 'alice' || open(body.password) !== 'p@ss') return send(401, { title: 'bad credentials' });
+      logins++; send(200, null, { 'Set-Cookie': `GZCTF_Token=s${++session}; path=/; httponly` });
+    },
+    'GET /api/game/3/details': guard(({ send }) => send(200, { challenges: { Web: [{ id: 7, title: 'gz web', category: 'Web', score: 500, solved: 12 }], Misc: [{ id: 8, title: 'sign in', category: 'Misc', score: 10, solved: 99 }] },
+      rank: { solvedChallenges: [{ id: 8, score: 10 }] } })),
+    'GET /api/game/3/challenges/7': guard(({ send }) => send(200, { id: 7, title: 'gz web', category: 'Web', score: 500, type: 'StaticAttachment', content: 'desc', hints: ['h1'], context: { url: '/assets/deadbeef/a b.bin', instanceEntry: null } })),
+    'GET /api/game/3/challenges/8': guard(({ send }) => send(200, { id: 8, title: 'sign in', category: 'Misc', score: 10, type: 'DynamicContainer', content: '', hints: null, context: { url: null, instanceEntry: null } })),
+    'GET /assets/deadbeef/a%20b.bin': ({ send }) => send(200, Buffer.from('gz')),
+    'POST /api/game/3/challenges/7': guard(({ body, send }) => { const id = flags.size + 100; flags.set(id, open(body.flag)); send(200, id); }),
+    'GET /api/game/3/challenges/7/status/100': guard(({ send }) => { const n = (polls.get(100) || 0) + 1; polls.set(100, n); send(200, n < 2 ? 'FlagSubmitted' : flags.get(100) === 'flag{gz}' ? 'Accepted' : 'WrongAnswer'); }),
+    'GET /api/game/3/challenges/7/status/101': guard(({ send }) => send(200, flags.get(101) === 'flag{never}' ? 'FlagSubmitted' : 'WrongAnswer')),
+    'GET /api/game/3/challenges/7/status/102': guard(({ send }) => send(200, 'FlagSubmitted')),
+  }, { LINKER_GAME: '3', LINKER_USER: 'alice', LINKER_PASSWORD: 'p@ss', LINKER_SETTLE_MS: '1200' });
+
+  const list = await call('list_challenges', { details: true });
+  assert.equal(logins, 1, 'concurrent detail requests share one login');
+  assert.deepEqual(list.map(c => [c.id, c.title, c.category, c.solved]), [['7', 'gz web', 'Web', false], ['8', 'sign in', 'Misc', true]]);
+  assert.equal(path.basename(list[0].attachments[0]), 'a b.bin'); assert.equal(fs.readFileSync(list[0].attachments[0], 'utf8'), 'gz'); assert.ok(list[0].attachments[0].startsWith(staging));
+  assert.equal(list[1].dynamic, true, 'a container challenge without a running instance is flagged'); assert.deepEqual(list[1].attachments, []);
+
+  session = 50; // the platform forgets our cookie
+  const accepted = await call('submit_flag', { id: '7', flag: 'flag{gz}' });
+  assert.equal(logins, 2, 'a 401 triggers one re-login and the request is retried');
+  assert.deepEqual(accepted, { status: 'correct', submissionId: '100', message: 'Accepted' }); assert.equal(flags.get(100), 'flag{gz}', 'the flag is sealed with the platform key');
+  assert.equal((await call('submit_flag', { id: '7', flag: 'flag{wrong}' })).status, 'incorrect');
+  const stuck = await call('submit_flag', { id: '7', flag: 'flag{never}' });
+  assert.equal(stuck.status, 'pending', 'an unjudged submission stays pending instead of becoming a verdict'); assert.equal(stuck.submissionId, '102');
+  assert.deepEqual(await call('get_submission', { id: '7', submissionId: '101' }), { submissionId: '101', status: 'incorrect', message: 'WrongAnswer' });
+});
+
+test('ret2shell: basic auth, tags, file listing, queue-judged submissions and rate limit', async t => {
+  const basic = 'Basic ' + Buffer.from('bob:pw').toString('base64');
+  const guard = handler => ctx => ctx.req.headers.authorization === basic ? handler(ctx) : ctx.send(401, 'unauthorized');
+  const item = { id: 5, name: 'r2 pwn', content: 'pwn me', hidden: false, game_id: 9, score: 300, tag: [{ name: 'heap', primary: false }, { name: 'Pwn', primary: true }] };
+  let submitted = 0;
+  const { call, rpc } = await setup(t, 'ret2shell', {
+    'GET /api/game/9/challenge': guard(({ send }) => send(200, [[item, { ...item, id: 6, name: 'draft', hidden: true }], 1])),
+    'GET /api/game/9/challenge/5': guard(({ send }) => send(200, item)),
+    'GET /api/game/9/challenge/5/file': guard(({ url, send }) => url.searchParams.get('file')
+      ? (assert.equal(url.searchParams.get('folder'), 'static'), send(200, Buffer.from('elf'), { 'Content-Disposition': 'attachment; filename="chall"' }))
+      : send(200, [{ folder: 'static', file: 'chall' }])),
+    'GET /api/game/9/challenge/5/submit': guard(({ url, send }) => {
+      const id = url.searchParams.get('id');
+      if (!id) return send(200, { solved: false, solves: 3 });
+      send(200, { id: Number(id), challenge_id: 5, user_id: 1, solved: id === '41' ? true : id === '42' ? false : null, result: id === '42' ? 'wrong answer' : null });
+    }),
+    'POST /api/game/9/challenge/5/submit': guard(({ body, send }) => {
+      if (body.content === 'flag{flood}') return send(429, 'too many submissions, please calmdown and try again 5 miniutes later');
+      if (body.content === 'flag{locked}') return send(403, 'please solve the prerequisite challenges first');
+      send(200, { id: 41 + submitted++, challenge_id: 5, content: body.content, solved: null, result: null });
+    }),
+  }, { LINKER_GAME: '9', LINKER_USER: 'bob', LINKER_PASSWORD: 'pw' });
+
+  assert.ok((await rpc('tools/list')).result.tools.some(tool => tool.name === 'get_submission'));
+  assert.ok((await call('get_capabilities')).notes.some(note => note.includes('10 次')), 'the platform submission budget is surfaced');
+  const list = await call('list_challenges');
+  assert.deepEqual(list.map(c => [c.id, c.title, c.category, c.score]), [['5', 'r2 pwn', 'Pwn', 300]], 'hidden challenges are skipped and the primary tag is the category');
+  const full = await call('get_challenge', { id: '5' });
+  assert.equal(full.desc, 'pwn me'); assert.equal(full.solved, false); assert.equal(fs.readFileSync(full.attachments[0], 'utf8'), 'elf'); assert.equal(path.basename(full.attachments[0]), 'chall');
+  assert.deepEqual(await call('submit_flag', { id: '5', flag: 'flag{r2}' }), { status: 'correct', submissionId: '41', message: '' });
+  assert.deepEqual(await call('submit_flag', { id: '5', flag: 'flag{bad}' }), { status: 'incorrect', submissionId: '42', message: 'wrong answer' });
+  const flood = await call('submit_flag', { id: '5', flag: 'flag{flood}' });
+  assert.equal(flood.status, 'rate_limited'); assert.equal(flood.retryAfter, 300);
+  assert.equal((await call('submit_flag', { id: '5', flag: 'flag{locked}' })).status, 'error');
+});
+
+test('a misconfigured linker explains what is missing and an unreachable platform leaves the submission unknown', async t => {
+  const missing = await setup(t, 'gzctf', {});
+  const caps = await missing.call('get_capabilities');
+  assert.equal(caps.configured, false); assert.match(caps.problem, /LINKER_GAME/);
+  assert.match((await missing.call('list_challenges')).error, /LINKER_GAME/);
+  const dead = await setup(t, 'ctfd', {}, { LINKER_TOKEN: 'x', LINKER_URL: 'http://127.0.0.1:1' });
+  assert.equal((await dead.call('submit_flag', { id: '1', flag: 'flag{x}' })).status, 'unknown', 'a transport failure is never reported as incorrect');
+  assert.ok((await dead.call('list_challenges')).error);
+});

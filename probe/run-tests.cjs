@@ -9,7 +9,7 @@ const path = require('node:path');
 
 const TIMEOUT_MS = 180000;
 const shards = Math.max(1, Math.trunc(Number(process.argv[2])) || Math.min(8, os.availableParallelism() - 1));
-const FILES = ['brain-check', 'desktop-client-test', 'remote-cli-test', 'archive-test', 'mcp-test', 'upload-test', 'upload-hash-test', 'launcher-test', 'resume-store-test'];
+const FILES = ['brain-check', 'desktop-client-test', 'remote-cli-test', 'archive-test', 'mcp-test', 'upload-test', 'upload-hash-test', 'launcher-test', 'resume-store-test', 'linker-test'];
 const jobs = [
   ...Array.from({ length: shards }, (_, i) => ({ name: `regression ${i + 1}/${shards}`, file: 'regression-test.cjs', env: { CTF_TEST_SHARD: `${i}/${shards}` } })),
   ...FILES.map(name => ({ name, file: name + '.cjs', env: {} })),
