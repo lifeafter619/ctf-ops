@@ -69,6 +69,12 @@ function paxRecords(data) {
   }
   return records;
 }
+function applyPax(target, records, globalPax) {
+  for (const [key, value] of Object.entries(records)) {
+    if (value === '') { delete target[key]; if (globalPax) delete globalPax[key]; }
+    else target[key] = value;
+  }
+}
 // 条目名 → 目标目录内的路径；'' 表示目录本身，null 表示不能落到本机
 function localPath(name) {
   const parts = name.split('/').filter(part => part && part !== '.');
@@ -90,8 +96,12 @@ function openForWrite(file) {
 
 async function main() {
   if (!process.argv[2] || !fs.statSync(root).isDirectory()) throw new Error('用法：node untar.cjs <已存在的目录>');
-  let longName = null, pax = Object.create(null), files = 0, ended = false;
-  const skipped = [];
+  let longName = null, pax = Object.create(null), globalPax = Object.create(null), files = 0, skipped = 0, ended = false;
+  const examples = [];
+  const recordSkipped = (name, reason) => {
+    skipped++;
+    if (examples.length < 5) examples.push(`${name}（${reason}）`);
+  };
   for (let block; (block = await take(BLOCK));) {
     if (block.every(byte => byte === 0)) { ended = true; break; } // 归档以全零块结尾
     if (!checksumOk(block)) throw new Error('产物流损坏：条目头校验和不符（远端登录脚本往标准输出里写了内容时也会这样）');
@@ -102,31 +112,38 @@ async function main() {
       await body(size, piece => chunks.push(Buffer.from(piece)));
       const data = Buffer.concat(chunks);
       if (type === 'L') longName = data.toString('utf8').replace(/\0+$/, '');
-      else if (type === 'x') pax = paxRecords(data);
+      else if (type === 'x') applyPax(pax, paxRecords(data), globalPax);
+      else if (type === 'g') applyPax(globalPax, paxRecords(data));
       continue;
     }
     const ustar = block.toString('latin1', 257, 263) === 'ustar\0', prefix = ustar ? field(block, 345, 155) : '';
-    const name = longName ?? pax.path ?? (prefix ? prefix + '/' : '') + field(block, 0, 100);
-    const size = pax.size === undefined ? number(block, 124, 12) : Number(pax.size);
-    const mtime = pax.mtime === undefined ? number(block, 136, 12) : Number(pax.mtime);
+    const name = pax.path ?? longName ?? globalPax.path ?? (prefix ? prefix + '/' : '') + field(block, 0, 100);
+    const sizeValue = pax.size ?? globalPax.size;
+    const mtimeValue = pax.mtime ?? globalPax.mtime;
+    const size = sizeValue === undefined ? number(block, 124, 12) : Number(sizeValue);
+    const mtime = mtimeValue === undefined ? number(block, 136, 12) : Number(mtimeValue);
     if (!Number.isSafeInteger(size) || size < 0) throw new Error('产物流损坏：条目大小非法');
     longName = null; pax = Object.create(null);
     const directory = type === '5' || ((type === '0' || type === '7') && name.endsWith('/'));
-    const target = directory || type === '0' || type === '7' ? localPath(name) : null;
+    const supported = directory || type === '0' || type === '7';
+    const target = supported ? localPath(name) : null;
     let fd;
-    try {
-      if (target === null) throw new Error(directory || type === '0' || type === '7' ? '名字不能用于本机' : '不是普通文件');
+    if (target === null) recordSkipped(name, supported ? '名字不能用于本机' : '不是普通文件');
+    else try {
       if (directory) { if (target) fs.mkdirSync(target, { recursive: true }); }
       else if (target) { fs.mkdirSync(path.dirname(target), { recursive: true }); fd = openForWrite(target); }
-    } catch (error) { skipped.push(`${name}（${error.code || error.message}）`); }
+    } catch (error) {
+      if (!['EINVAL', 'ENAMETOOLONG'].includes(error.code)) throw error;
+      recordSkipped(name, error.code);
+    }
     try {
-      await body(directory ? 0 : size, fd === undefined ? null : piece => { for (let at = 0; at < piece.length;) at += fs.writeSync(fd, piece, at); });
+      await body(size, fd === undefined ? null : piece => { for (let at = 0; at < piece.length;) at += fs.writeSync(fd, piece, at); });
       if (fd !== undefined) { if (Number.isFinite(mtime) && mtime > 0) fs.futimesSync(fd, mtime, mtime); files++; }
     } finally { if (fd !== undefined) fs.closeSync(fd); }
   }
   if (!ended) throw new Error('产物流提前结束');
   while (await fill()) pending = Buffer.alloc(0); // 读完结尾的填充再退出：提前关闭管道会让上游以写入错误收场
-  process.stdout.write(JSON.stringify({ files, skipped: skipped.length, examples: skipped.slice(0, 5) }) + '\n');
+  process.stdout.write(JSON.stringify({ files, skipped, examples }) + '\n');
 }
 
 main().catch(error => { console.error('[untar]', error.message || error); process.exit(2); });

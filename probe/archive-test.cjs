@@ -8,6 +8,28 @@ const { findWriteup } = require('../wp-export.cjs');
 const source = fs.readFileSync(path.join(__dirname, 'regression-test.cjs'), 'utf8');
 const harness = new Function('require', '__dirname', source.slice(0, source.indexOf("test('operator candidates")) + '\nreturn harness;')(require, __dirname);
 
+function tarEntry(name, data = Buffer.alloc(0), type = '0') {
+  const header = Buffer.alloc(512);
+  header.write(name, 0, 'utf8');
+  for (const [value, offset, length] of [[0o644, 100, 8], [0, 108, 8], [0, 116, 8], [data.length, 124, 12], [0, 136, 12]])
+    header.write(value.toString(8).padStart(length - 1, '0') + '\0', offset, 'ascii');
+  header[156] = type.charCodeAt(0);
+  header.write('ustar\0', 257, 'ascii'); header.write('00', 263, 'ascii'); header.fill(0x20, 148, 156);
+  let checksum = 0; for (const byte of header) checksum += byte;
+  header.write(checksum.toString(8).padStart(6, '0') + '\0 ', 148, 'ascii');
+  const padding = Buffer.alloc((512 - data.length % 512) % 512);
+  return Buffer.concat([header, data, padding]);
+}
+
+function paxRecord(key, value) {
+  const body = Buffer.from(`${key}=${value}\n`);
+  let length = body.length + 2;
+  while (String(length).length + 1 + body.length !== length) length = String(length).length + 1 + body.length;
+  return Buffer.from(`${length} ${body.toString()}`);
+}
+
+const archive = (...entries) => Buffer.concat([...entries, Buffer.alloc(1024)]);
+
 test('writeup discovery ignores linked artifact directories', t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'wp-export-links-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -26,19 +48,41 @@ test('writeup discovery ignores linked artifact directories', t => {
 test('remote artifact unpacker accepts UTF-8 filenames', t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'remote-unpack-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  const header = Buffer.alloc(512), data = Buffer.from('artifact');
-  header.write('目录/flag 🚩.txt', 0, 'utf8');
-  for (const [value, offset, length] of [[0o644, 100, 8], [0, 108, 8], [0, 116, 8], [data.length, 124, 12], [0, 136, 12]])
-    header.write(value.toString(8).padStart(length - 1, '0') + '\0', offset, 'ascii');
-  header.write('ustar\0', 257, 'ascii'); header.write('00', 263, 'ascii'); header.fill(0x20, 148, 156);
-  let checksum = 0; for (const byte of header) checksum += byte;
-  header.write(checksum.toString(8).padStart(6, '0') + '\0 ', 148, 'ascii');
-  const padding = Buffer.alloc((512 - data.length % 512) % 512);
-  const archive = Buffer.concat([header, data, padding, Buffer.alloc(1024)]);
+  const data = Buffer.from('artifact');
   const unpacker = path.join(__dirname, '..', 'server', 'untar.cjs');
-  const result = require('node:child_process').spawnSync(process.execPath, [unpacker, root], { input: archive, windowsHide: true });
+  const result = require('node:child_process').spawnSync(process.execPath, [unpacker, root], { input: archive(tarEntry('目录/flag 🚩.txt', data)), windowsHide: true });
   assert.equal(result.status, 0, result.stderr.toString());
   assert.equal(fs.readFileSync(path.join(root, '目录', 'flag 🚩.txt'), 'utf8'), 'artifact');
+});
+
+test('remote artifact unpacker consumes directory payloads and honors PAX path clearing', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'remote-unpack-pax-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const pax = paxRecord('path', 'global-name.txt');
+  const input = archive(
+    tarEntry('folder/', Buffer.from('dir payload'), '5'), tarEntry('pax', pax, 'g'), tarEntry('placeholder', Buffer.from('kept')),
+    tarEntry('pax', paxRecord('path', ''), 'x'), tarEntry('local-name.txt', Buffer.from('local')), tarEntry('after-clear.txt', Buffer.from('after')),
+  );
+  const unpacker = path.join(__dirname, '..', 'server', 'untar.cjs');
+  const result = require('node:child_process').spawnSync(process.execPath, [unpacker, root], { input, windowsHide: true });
+  assert.equal(result.status, 0, result.stderr.toString());
+  assert.equal(fs.readFileSync(path.join(root, 'global-name.txt'), 'utf8'), 'kept');
+  assert.equal(fs.readFileSync(path.join(root, 'local-name.txt'), 'utf8'), 'local');
+  assert.equal(fs.readFileSync(path.join(root, 'after-clear.txt'), 'utf8'), 'after');
+});
+
+test('remote artifact unpacker fails on disk errors instead of reporting skipped artifacts', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'remote-unpack-enospc-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const hook = path.join(root, 'fail-mkdir.cjs');
+  fs.writeFileSync(hook, `const fs = require('node:fs'); const mkdir = fs.mkdirSync; fs.mkdirSync = function (target, ...args) {
+    if (String(target).endsWith('\\\\nested')) { const error = new Error('fixture disk full'); error.code = 'ENOSPC'; throw error; }
+    return mkdir.call(this, target, ...args);
+  };`);
+  const unpacker = path.join(__dirname, '..', 'server', 'untar.cjs');
+  const result = require('node:child_process').spawnSync(process.execPath, ['--require', hook, unpacker, root],
+    { input: archive(tarEntry('nested/file.bin', Buffer.from('bytes'))), windowsHide: true });
+  assert.notEqual(result.status, 0, 'disk-full errors must abort the artifact pull');
 });
 
 async function setup(t) {

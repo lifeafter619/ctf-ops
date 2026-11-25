@@ -44,9 +44,9 @@ function remoteSafeName(name) {
 const remoteSafeNameOk = name => REMOTE_SAFE_NAME.test(String(name || '').trim()) && !String(name).includes('..');
 const shellQuote = value => "'" + String(value).replace(/'/g, "'\\''") + "'";
 // 附件哈希缓存:续喂、收尾、纠错每条消息都会走一遍附件校验,GB 级镜像不必每次重读一遍。
-// 以大小 + 修改时间 + 文件号判断文件没变;被改写(包括同名同大小的替换)时修改时间或文件号会变,届时重新计算
+// 以大小 + 修改时间 + 状态变更时间 + 文件号判断文件没变;命中缓存时无需重读大附件
 const fileHashes = new Map();
-const fileHashKey = stat => `${stat.size}:${stat.mtimeMs}:${stat.ino}`;
+const fileHashKey = stat => `${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}:${stat.ino}`;
 function rememberFileHash(file, stat, sha256) {
   fileHashes.delete(file); fileHashes.set(file, { key: fileHashKey(stat), sha256 });
   if (fileHashes.size > 512) fileHashes.delete(fileHashes.keys().next().value); // 只留最近记下的 512 个
