@@ -5914,6 +5914,34 @@ test('remote transfer sends replacement attachments even when their size is unch
   assert.ok(app.spawned.length > before, 'updated bytes must be transferred');
 });
 
+test('remote attachment hashing notices same-size edits after the original mtime is restored', async t => {
+  const app = remoteHarness(t), c = app.add('remote-same-mtime');
+  app.ex.cfg.engines = ['zcode']; app.ex.cfg.remoteRoot = '/opt/remote';
+  const file = path.join(app.root, 'tasks', c.dir, 'input.bin'); fs.writeFileSync(file, 'first');
+  const restoredTime = new Date(Math.floor(Date.now() / 1000) * 1000 - 5000);
+  fs.utimesSync(file, restoredTime, restoredTime);
+  c.attachments.push({ origName: 'input.bin', diskPath: 'tasks/' + c.dir + '/input.bin', size: 5 });
+  const manifests = [];
+  app.ex.exec = async (command, _timeout, input) => {
+    if (command.includes('--check')) {
+      const manifest = JSON.parse(input); manifests.push(manifest);
+      return '0'.repeat(manifest.length);
+    }
+    return '';
+  };
+  await app.ex.prepareWorkspace(c);
+  const original = fs.statSync(file);
+  await new Promise(resolve => setTimeout(resolve, 15));
+  fs.writeFileSync(file, 'other');
+  fs.utimesSync(file, original.atime, original.mtime);
+  const changed = fs.statSync(file);
+  assert.deepEqual([changed.size, changed.mtimeMs, changed.ino], [original.size, original.mtimeMs, original.ino]);
+  assert.notEqual(changed.ctimeMs, original.ctimeMs);
+  await app.ex.prepareWorkspace(c);
+  const latest = manifests.at(-1).find(item => item.name === 'input.bin');
+  assert.equal(latest.sha256, require('node:crypto').createHash('sha256').update('other').digest('hex'));
+});
+
 test('remote continuation transfers newly uploaded bytes before starting the engine', async t => {
   const app = remoteHarness(t), c = app.add('remote-feed-attachment');
   c.executor = 'srv1'; c.status = 'idle'; c.sessionId = 'r_resume';
@@ -7221,6 +7249,25 @@ test('native recovery handles live turns first and stays quiet for unchanged his
   assert.deepEqual([old.status, live.status, woke.status], ['solved', 'running', 'running']);
   assert.equal(app.sessions.get('sess_old')._releasable, true, 'a quiet finished session can still be released');
   assert.equal(app.sessions.get('sess_live').turnOpen, true);
+});
+
+test('native recovery persists completion of an already-finished writeup turn', async t => {
+  const app = harness(t), c = app.add('recovery-writeup-persist');
+  Object.assign(c, { sessionId: 'sess_writeup_persist', status: 'solved', flag: 'flag{persist}', pendingAction: {
+    kind: 'writeup', sessionId: 'sess_writeup_persist', revision: 1, value: 'flag{persist}', status: 'sent',
+  }, verdictRevision: 1 });
+  app.store._save('challenges.json', app.store.challenges);
+  app.store.load();
+  const restored = app.store.challenges.find(item => item.id === c.id);
+  let saves = 0;
+  const saveSoon = app.store.saveSoon;
+  app.store.saveSoon = function (name) { if (name === 'challenges') saves++; return saveSoon.call(this, name); };
+  app.zc.desktop = {};
+  app.zc.subscribe = async () => {};
+  app.zc.req = async () => ({ result: { session: { status: 'idle' }, runtime: { activeTurnId: null } } });
+  await app.reconcile();
+  assert.ok(restored.pendingAction.completedAt, 'the recovered completion timestamp is recorded');
+  assert.ok(saves > 0, 'the in-memory completion is scheduled for persistence');
 });
 
 test('an unparseable request target is a client error, not a logged failure', async t => {
