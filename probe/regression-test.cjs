@@ -22,6 +22,7 @@ function harness(t, options = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ctf-console-test-'));
   fs.cpSync(path.join(__dirname, '..', 'remote'), path.join(root, 'remote'), { recursive: true, filter: source => !source.endsWith('__pycache__') });
   fs.copyFileSync(path.join(__dirname, '..', 'upload-hash.js'), path.join(root, 'upload-hash.js'));
+  fs.copyFileSync(path.join(__dirname, '..', 'server', 'untar.cjs'), path.join(root, 'untar.cjs'));
   fs.copyFileSync(path.join(__dirname, '..', 'console.html'), path.join(root, 'console.html'));
   fs.cpSync(path.join(__dirname, '..', 'web'), path.join(root, 'web'), { recursive: true });
   const timers = new Set();
@@ -7025,7 +7026,7 @@ test('quote marks are stripped from dir names; unusable remote names surface a w
   const app = harness(t);
   assert.equal(app.sanitizeTitle('Am-时间域隐蔽通道-“扫描幽灵”'), 'Am-时间域隐蔽通道-扫描幽灵');
   assert.equal(app.remoteSafeNameOk('Am-时间域隐蔽通道-扫描幽灵'), true);
-  const created = await api(app, 'POST', '/api/challenges', { boardId: 'web', title: 'Pwn 😀 题', executor: 'local', contest: '' });
+  const created = await api(app, 'POST', '/api/challenges', { boardId: 'web', title: 'Pwn & 题', executor: 'local', contest: '' });
   assert.equal(created.status, 200);
   assert.match(created.body.dirWarning, /远程执行器不支持/);
 });
@@ -7194,4 +7195,35 @@ test('a remote writeup is checked after its artifacts are pulled, and accepted w
   for (let i = 0; i < 12; i++) await tick();
   assert.deepEqual([pulls, c.pendingAction.status], [2, 'sent'], 'a pull that began before the writeup turn ended is not the one that is checked');
   assert.ok(!c.timeline.some(e => e.event === 'writeup-missing'));
+});
+
+test('timeline cursors continue past persisted events after a restart', t => {
+  const app = harness(t), future = Date.now() + 600000;
+  app.add('restart-cursor').timeline = [{ t: future, event: 'created' }];
+  app.store._save('challenges.json', app.store.challenges); app.store.load();
+  const c = app.store.challenges[0];
+  app.setStatus(c, 'draft', 'stopped');
+  assert.ok(c.timeline.at(-1).t > future, 'a restarted console never stamps below what wait_for_events cursors already hold');
+});
+
+test('native recovery handles live turns first and stays quiet for unchanged history', async t => {
+  const app = harness(t), old = app.add('recovery-old'), live = app.add('recovery-live'), woke = app.add('recovery-woke');
+  Object.assign(old, { sessionId: 'sess_old', status: 'solved', flag: 'flag{old}' });
+  Object.assign(live, { sessionId: 'sess_live', status: 'running' });
+  Object.assign(woke, { sessionId: 'sess_woke', status: 'idle' });
+  const events = [], order = []; app.sseClients.add({ write(data) { events.push(JSON.parse(data.slice(6))); } });
+  app.zc.desktop = {};
+  app.zc.subscribe = async sid => order.push(sid);
+  app.zc.req = async (method, params) => { const active = params.sessionId !== 'sess_old'; return { result: { session: { status: active ? 'running' : 'idle' }, runtime: { activeTurnId: active ? 'turn_fixture' : null } } }; };
+  await app.reconcile();
+  assert.equal(order[0], 'sess_live', 'a running card is recovered before finished ones');
+  assert.deepEqual(events.filter(e => e.type === 'status').map(e => e.challengeId), [woke.id], 'only the card whose state changed is announced');
+  assert.deepEqual([old.status, live.status, woke.status], ['solved', 'running', 'running']);
+  assert.equal(app.sessions.get('sess_old')._releasable, true, 'a quiet finished session can still be released');
+  assert.equal(app.sessions.get('sess_live').turnOpen, true);
+});
+
+test('an unparseable request target is a client error, not a logged failure', async t => {
+  const app = harness(t);
+  assert.equal((await api(app, 'GET', '//')).status, 400);
 });

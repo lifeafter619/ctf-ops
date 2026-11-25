@@ -55,8 +55,10 @@ function flagPatternSource(format) {
 // ponytail: 启发式,漏报靠 FLAG: 行与「额外格式」兜底,误报多时在设置里关掉 flagAuto。
 const GENERIC_FLAG = /(?<![\w\\$.#@%-])([A-Za-z0-9][\w-]{1,31})\{([^{}\r\n]{1,256})\}/g;
 const FLAG_CODE_WORDS = /^(?:import|export|return|else|try|catch|finally|do|struct|interface|class|enum|union|namespace|function|switch|while|if|for|new|typeof|void|delete|case|default|async|await|yield|static|get|set|var|let|const|fn|impl|trait|mod|use|match|loop|unsafe|def|lambda|with|map|dict|list|object|array|style|script|body|html|div|span|media|root|keyframes|supports|font-face)$/i;
+// 内容里的表情照认(hgame{🎉_x_🎉}):代码和样式表里不会出现表情,放开它不增加误报
+const FLAG_LIKE_BODY = new RegExp(`^[\\w!@#$%^&*+=/.?~${EMOJI_CHARS}-]{4,}$`, 'u');
 const flagLike = (prefix, body) => /flag|ctf/i.test(prefix) ? !!body.trim()
-  : /[A-Za-z]/.test(prefix) && !FLAG_CODE_WORDS.test(prefix) && /^[\w!@#$%^&*+=/.?~-]{4,}$/.test(body);
+  : /[A-Za-z]/.test(prefix) && !FLAG_CODE_WORDS.test(prefix) && FLAG_LIKE_BODY.test(body);
 function genericFlags(text, trimmed = false) {
   const values = [];
   GENERIC_FLAG.lastIndex = 0;
@@ -64,12 +66,17 @@ function genericFlags(text, trimmed = false) {
   return values;
 }
 // FLAG:/CANDIDATE: 行的取值:去掉 markdown 包裹;带空白时若只含一个 前缀{...} 就取它(容忍行尾附注)。
+// flag 之外的装饰不算值:贴着 flag 的表情(flag{x}✅、🚩flag{x})、用空白隔开的首尾表情(3f2a9c ✅)、两端看不见的零宽字符。
+// 花括号里的表情属于 flag,通篇只有表情的值也原样保留;要逐字上报带装饰的值,用 FLAG: {"value": "..."}
+const unwrapValue = value => value.replace(/^[\s\p{Cf}`*]+|[\s\p{Cf}`*]+$/gu, '');
 function protocolValue(raw) {
-  let value = raw.trim().replace(/^[`*]+|[`*]+$/g, '').replace(/(\})_+$/, '$1').trim();
+  let value = unwrapValue(raw).replace(/(\})_+$/, '$1');
   const quoted = /^(["'])(.+)\1$/.exec(value) || /^(“)(.+)”$/.exec(value);
   if (quoted) value = quoted[2].trim();
-  if (!/\s/.test(value)) return value;
   const tokens = [...value.matchAll(/[A-Za-z0-9][\w-]{1,31}\{[^{}\r\n]{1,256}\}/g)];
+  if (tokens.length === 1 && !NOT_DECOR.test(value.replace(tokens[0][0], ''))) return tokens[0][0];
+  if (!tokens.length && NOT_DECOR.test(value)) value = unwrapValue(value.replace(DECOR_WORDS, ''));
+  if (!/\s/.test(value)) return value;
   return tokens.length === 1 ? tokens[0][0] : tokens.length ? '' : value;
 }
 const flagValueOk = value => typeof value === 'string' && value.length >= 1 && value.length <= 512 && !/[\r\n\t]/.test(value) && value === value.trim();
@@ -92,6 +99,7 @@ function validateFlagFormats(formats) {
   }))];
 }
 
+const PROTOCOL_LINE = new RegExp(`(?:^|\\n)[ \\t>*_\`#${EMOJI_CHARS}-]*(FLAG|CANDIDATE)[*_\`]*[ \\t]*[:：][*_\`]*[ \\t]*([^\\r\\n]{1,2048})(?=\\r?\\n)`, 'gu');
 function makeFlagWindow(regexStr, formats = [], auto = false) {
   // trimmed: the window lost its head, so it may begin inside a token. Whatever matches at its first character was
   // either reported while still whole or is the tail of a longer token ("lag{...}" of "flag{...}"); skip it.
@@ -115,9 +123,9 @@ function makeFlagWindow(regexStr, formats = [], auto = false) {
       win += delta;
       const out = [];
       let m;
-      // 行首容忍 markdown 修饰(> - * # `)与全角冒号:模型常把协议行写成 **FLAG:** x 或 `FLAG: x`
-      const re1 = /(?:^|\n)[ \t>*_`#-]*(FLAG|CANDIDATE)[*_`]*[ \t]*[:：][*_`]*[ \t]*([^\r\n]{1,2048})(?=\r?\n)/g;
-      while ((m = re1.exec(win))) {
+      // 行首容忍 markdown 修饰(> - * # `)、表情和零宽字符,以及全角冒号:模型常把协议行写成 **FLAG:** x、`FLAG: x` 或 🚩 FLAG: x
+      PROTOCOL_LINE.lastIndex = 0;
+      while ((m = PROTOCOL_LINE.exec(win))) {
         if (m.index === 0 && !atLineStart && win[0] !== '\n') continue;
         let value = m[2].trim(), confidence = null;
         if (value.startsWith('{')) {

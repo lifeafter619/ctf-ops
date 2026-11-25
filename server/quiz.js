@@ -125,18 +125,22 @@ function quizModel(channels) {
 
 // --- 题型识别:只看回复里的「答案：」行 ---
 function quizKind(value) {
-  const letters = value.match(/^([A-Ha-h](?:\s*[,，、\/]?\s*[A-Ha-h])*)(?=$|[\s.．。、:：;；)）(（])/)?.[1].replace(/[^A-Ha-h]/g, '').toUpperCase();
+  const letters = value.match(/^([A-Ha-h](?:\s*(?:[,，、\/]\s*)?[A-Ha-h])*)(?=$|[\s.．。、:：;；)）(（])/)?.[1].replace(/[^A-Ha-h]/g, '').toUpperCase();
   // 字母须不重复且按序:CBC、BAD 这类填空答案不算选项
   if (letters && [...letters].every((letter, index) => index === 0 || letter > letters[index - 1])) return { kind: letters.length > 1 ? '多选' : '单选', value: letters };
-  const verdict = value.match(/^(正确|错误|对|错|是|否|√|×|✓|✗|✔|✘|true|false|T)(?=$|[\s.．。，,、:：;；)）(（])/i)?.[1];
-  if (verdict) return { kind: '判断', value: /^(正确|对|是|√|✓|✔|true|T)$/i.test(verdict) ? '正确' : '错误' };
+  const verdict = value.match(/^(正确|错误|对|错|是|否|[√✓✔✅☑⭕○×✗✘✖❌❎]|true|false|T)\uFE0F?(?=$|[\s.．。，,、:：;；)）(（])/iu)?.[1];
+  if (verdict) return { kind: '判断', value: /^(正确|对|是|[√✓✔✅☑⭕○]|true|T)$/iu.test(verdict) ? '正确' : '错误' };
   return { kind: value.length > 30 ? '简答' : '填空', value };
 }
+// 行首容忍 markdown 修饰和表情(✅ 答案：A);取值随后会 trim,尾部写成 (.+?)\s*$ 在长空白行上是平方级回溯
+const QUIZ_ANSWER_LINE = new RegExp(`^[\\s>#*${EMOJI_CHARS}-]*(?:第?\\s*(\\d+)\\s*[题、.．)）:：]?\\s*)?\\**\\s*(?:正确)?答案\\s*\\**\\s*[:：]\\s*(.+)$`, 'u');
 function parseQuizAnswers(reply) {
   const answers = [];
   for (const line of String(reply || '').split(/\r?\n/)) {
-    const match = line.match(/^[\s>#*-]*(?:第?\s*(\d+)\s*[题、.．)）:：]?\s*)?\**\s*(?:正确)?答案\s*\**\s*[:：]\s*(.+?)\s*$/);
-    const value = match?.[2].replace(/\*\*|`/g, '').trim();
+    const match = line.match(QUIZ_ANSWER_LINE);
+    let value = match?.[2].replace(/\*\*|`/g, '').trim();
+    // 首尾用空白隔开的装饰表情不算答案(✅ A、正确 🎉);通篇只有表情的答案(✅、❌)原样交给题型识别
+    if (value && NOT_DECOR.test(value)) value = value.replace(DECOR_WORDS, '');
     if (value) answers.push({ no: match[1] || '', ...quizKind(value) });
   }
   return answers;
@@ -287,11 +291,13 @@ route('POST', /^\/api\/quiz$/, async (req, res, m, urlObj) => {
   });
   const item = { id: uniqueId('q_', quizStore().items), contest, text: text.trim(), images: [], createdAt: now() };
   fs.mkdirSync(QUIZ_DIR, { recursive: true });
-  decoded.forEach((image, index) => {
-    const file = `${item.id}-${index}.${QUIZ_IMAGE_TYPES[image.type]}`;
-    fs.writeFileSync(path.join(QUIZ_DIR, file), image.bytes);
-    item.images.push({ type: image.type, file });
-  });
+  try {
+    decoded.forEach((image, index) => {
+      const file = `${item.id}-${index}.${QUIZ_IMAGE_TYPES[image.type]}`;
+      item.images.push({ type: image.type, file });
+      fs.writeFileSync(path.join(QUIZ_DIR, file), image.bytes);
+    });
+  } catch (error) { quizRemove(item); throw error; } // 写到一半失败(磁盘满):已写的截图一并清掉
   quizStore().items.push(item);
   try { await quizBegin(item); }
   catch (error) { quizRemove(item); throw error; }
@@ -309,7 +315,10 @@ route('POST', /^\/api\/quiz\/(q_[0-9a-f]+)\/retry$/, async (req, res, m) => {
   await readJsonBody(req);
   const item = quizItem(m[1]); if (!item) throw httpError(404, '题目不存在');
   if (item.status === 'running') throw httpError(409, '正在作答，请稍候');
-  await quizBegin(item); quizRun(item);
+  // 先占位再等桌面:否则两个并发的重试都能通过上面的检查,同一题跑两次模型
+  const prior = item.status; item.status = 'running';
+  try { await quizBegin(item); } catch (error) { item.status = prior; throw error; }
+  quizRun(item);
   json(res, 200, { ok: true, item });
 });
 route('DELETE', /^\/api\/quiz\/(q_[0-9a-f]+)$/, async (req, res, m) => {

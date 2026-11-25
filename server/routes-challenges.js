@@ -78,7 +78,8 @@ async function stateResponse(req, res, m, urlObj) {
       o.streamId = s ? s.streamId : disk?.streamId ?? 'logs-skipped';
       o.logOffset = s ? s.rb.total : disk ? disk.logOffset ?? disk.tail.length : 0;
       const synced = !wantLogs || (!s?.logError && known?.streamId === o.streamId && known.offset >= o.logOffset);
-      o.logTail = synced ? '' : s ? s.rb.tail(8000) : disk.tail;
+      // 环形缓冲按码元裁剪,尾巴可能从半个表情开始:去掉这半个(磁盘尾 diskLogTail 同样处理),页面顶上不出 �
+      o.logTail = synced ? '' : s ? s.rb.tail(8000).replace(/^[\uDC00-\uDFFF]/, '') : disk.tail;
       o.logMessages = synced ? [] : (s?.outputMessages || []).filter((message, index, messages) =>
         index === messages.length - 1 || messages[index + 1].id > o.logOffset - o.logTail.length);
     } catch (e) { o.logTail = ''; o.logError = '日志读取失败: ' + e.message; }
@@ -320,6 +321,7 @@ route('POST', /^\/api\/challenges\/(c_[0-9a-f]+)\/action$/, async (req, res, m) 
   if (!['failed', 'uncertain'].includes(action.status)) throw httpError(409, '该指令已处理或正在发送');
   const delivered = action.status === 'uncertain' && await reconcileActionDelivery(c);
   if (body.action === 'retry' && !delivered) {
+    if (challengeById(c.id) !== c) throw httpError(404, '题目不存在'); // 核对送达期间题目被删:不能再为它起会话
     if (c.pendingAction !== action || action.revision !== c.verdictRevision) throw httpError(409, '判定已改变，请刷新');
     if (!['failed', 'uncertain'].includes(action.status)) throw httpError(409, '该指令已处理或正在发送');
     if (turnActive(c) || dispatches.has(c.id) || hasPendingUploads(c)) throw httpError(409, '当前回合或附件操作尚未结束');

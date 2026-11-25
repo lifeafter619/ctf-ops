@@ -56,6 +56,8 @@ test('the server completes the handshake and lists tools with schemas', async t 
   assert.deepEqual(hints('import_challenges'), { readOnlyHint: false, destructiveHint: false });
   assert.deepEqual(hints('delete_challenge'), { readOnlyHint: false, destructiveHint: true });
   assert.equal((await rpc('nope')).error.code, -32601);
+  const separators = await rpc('tools/call', { name: 'test_flag_format', arguments: { text: 'a' + String.fromCharCode(0x2028, 0x2029) + 'b' } });
+  assert.equal(separators.result?.isError, undefined, 'U+2028 / U+2029 inside a string do not split the frame');
   assert.equal((await rpc('tools/call', { name: 'nope' })).error.code, -32602);
   assert.equal(lines.filter(line => line.includes('-32700')).length, 1, 'malformed input gets one parse error and notifications get no reply');
   assert.ok(lines.every(line => !line.includes('\r') && JSON.parse(line).jsonrpc === '2.0'));

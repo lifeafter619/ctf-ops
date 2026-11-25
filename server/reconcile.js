@@ -17,6 +17,9 @@ async function reconcile() {
     for (const c of store.challenges) if (c.status === 'queued' && !queue.includes(c.id)) queue.push(c.id);
     const jobs = store.challenges.filter(c => c.sessionId && (executorIdOf(c) === 'local' || c.remoteSession?.native)
       && c.status !== 'draft' && !starting.has(c.id));
+    // 在跑、排队和有后续指令在途的卡片先对账:历史题再多,也不让活着的回合排在它们后面等恢复跟踪
+    const urgent = c => c.status === 'running' || c.status === 'queued' || ['sending', 'sent', 'uncertain'].includes(c.pendingAction?.status);
+    jobs.sort((a, b) => urgent(b) - urgent(a));
     let next = 0;
     await Promise.all(Array.from({ length: Math.min(4, jobs.length) }, async () => {
       while (next < jobs.length) {
@@ -58,11 +61,14 @@ async function reconcile() {
           }
           delete s.connectionLost; delete s.awaitingTurnStart;
           const unfinishedWriteup = sameAction() && action.kind === 'writeup' && action.status === 'sent' && !action.completedAt;
-          const wasOpen = s.turnOpen || unfinishedWriteup;
+          const turnWasOpen = !!s.turnOpen, wasOpen = turnWasOpen || unfinishedWriteup;
           if (c.status === 'queued' && active) turnStarted(c);
           s.turnOpen = active; s.seenEventAt = now(); c._reconciledAt = now();
           if (!active) { s.turnPurpose = null; if (unfinishedWriteup) action.completedAt = now(); }
-          if (c.status !== 'queued') setStatus(c, c.flag ? 'solved' : active && idleStatus(c) !== 'review' ? 'running' : idleStatus(c));
+          const status = c.flag ? 'solved' : active && idleStatus(c) !== 'review' ? 'running' : idleStatus(c);
+          // 状态、回合、提醒都没变的卡片(历史题的绝大多数)不重发状态:每条 status 事件会让所有页面重拉一次状态,并各写一次 meta.json、同步一次标题
+          if (c.status === status && turnWasOpen === active && !c.alert) markReleasable(c);
+          else if (c.status !== 'queued') setStatus(c, status);
           if (wasOpen && !active && c.remoteSession?.native) pullRemoteArtifacts(c, remoteExecutors.get(executorIdOf(c)));
           if (active) startSolve(c, s);
           autoWriteup(c);

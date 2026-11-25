@@ -29,7 +29,27 @@ const now = () => Date.now();
 let lastTimelineAt = 0;
 const timelineStamp = () => lastTimelineAt = Math.max(now(), lastTimelineAt + 1);
 const rid = n => crypto.randomBytes(Math.ceil(n / 2)).toString('hex').slice(0, n);
-const log = (...a) => console.log(new Date().toISOString().slice(11, 19), ...a);
+// --- 表情与截断 ---
+// 字符串按 UTF-16 码元计长:一个表情是两个码元(代理对),家庭、旗帜、肤色、键帽表情还是多个码点拼成的一个字形。
+// 按码元 slice 会把字符劈成两半:剩下的半个落盘变成 �,进了提示词还会让模型接口拒收整条请求。截断一律走这两个函数
+const graphemes = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
+function clipText(text, max) {
+  if (text.length <= max) return text;
+  let end = 0;
+  for (const { index, segment } of graphemes.segment(text)) {
+    if (index + segment.length > max) break;
+    end = index + segment.length;
+  }
+  // 第一个字形就超长(叠了上百个组合符的 zalgo 文字):退一步,只保证不劈开代理对
+  return end ? text.slice(0, end) : text.slice(0, max).replace(/[\uD800-\uDBFF]$/, '');
+}
+const clipTail = (text, max) => text.length <= max ? text : text.slice(-max).replace(/^[\uDC00-\uDFFF]/, '');
+// 正则字符类的内容:表情及其拼接成分(肤色、旗帜字母、键帽、变体选择符),加上不可见的格式字符(零宽、双向控制、BOM)。需配 u 标志
+const EMOJI_CHARS = '\\p{Extended_Pictographic}\\p{Emoji_Modifier}\\p{Regional_Indicator}\\p{Variation_Selector}\\p{Cf}\\u20E3';
+// 模型爱给答案加装饰(🚩 FLAG: x ✅):装饰 = 空白、markdown 强调符和上面这些字符
+const NOT_DECOR = new RegExp(`[^\\s\`*${EMOJI_CHARS}]`, 'u');
+const DECOR_WORDS = new RegExp(`^(?:[${EMOJI_CHARS}]+\\s+)+|(?:\\s+[${EMOJI_CHARS}]+)+$`, 'gu'); // 首尾用空白隔开的装饰
+const log =(...a) => console.log(new Date().toISOString().slice(11, 19), ...a);
 function logFailure(context, error) {
   console.error(`${context}: ${String(error.message || error).split(/\r?\n/)[0].slice(0, 240)}`);
   try {
@@ -217,6 +237,8 @@ const store = {
       }
       c.executor = 'local';
     }
+    // 重启后游标接着上次的最大时间戳走:否则 timelineAt 在第一条新事件之前是 0,wait_for_events 会把全部历史当成新动态
+    for (const c of this.challenges) lastTimelineAt = Math.max(lastTimelineAt, c.timeline?.at(-1)?.t || 0);
     this.templates = readJson('templates.json', null) || DEFAULT_TEMPLATES();
     if (!Array.isArray(this.boards) || !Array.isArray(this.challenges) || !this.templates.byBoard)
       throw new Error('data/ 中的板块、题目或模板格式非法，请修复后重启');

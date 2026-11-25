@@ -3,23 +3,28 @@
 // ---------------------------------------------------------------------------
 // 磁盘路径工具
 // ---------------------------------------------------------------------------
+// 题目录名不留表情和不可见字符,题名照常显示。留着的后果:Windows 自带的 tar 按本地代码页取参数,进不了带表情的目录(实测 could not chdir);
+// 远程执行器的名字白名单不接受表情,派发前就被拒绝;零宽字符和变体选择符看不见,照着路径敲不出来。
+// 孤立的代理项(\p{Cs})和它在入口被换成的 U+FFFD 一并去掉;各种 Unicode 空白(全角空格、不换行空格、行分隔符)统一成一个普通空格
+const DIR_UNSAFE = new RegExp(`[${EMOJI_CHARS}\\p{Cs}\\uFFFD]`, 'gu');
 function sanitizeTitle(t) {
   // 全角引号在 Windows 合法,但会进题目录名并被远程同步拒绝(2026-11 实战:「Am-…-“扫描幽灵”」卡上传),
   // 建题时直接剥掉,已存在的目录不受影响(改名才重算)
-  let s = String(t || '').replace(/[“”„‟«»「」『』]/g, '').replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').trim();
-  s = s.replace(/^[. ]+|[. ]+$/g, '').slice(0, 80).trim().replace(/[. ]+$/g, '').toWellFormed();
+  let s = String(t || '').replace(DIR_UNSAFE, '').replace(/[“”„‟«»「」『』]/g, '').replace(/\p{Z}+/gu, ' ').replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').trim();
+  s = clipText(s.replace(/^[. ]+|[. ]+$/g, ''), 80).trim().replace(/[. ]+$/g, '');
   if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(s)) s = '_' + s;
   return s || 'untitled';
 }
 function sanitizeFileName(n) {
   let s = path.basename(String(n || 'file')).replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').trim();
-  s = s.replace(/^[. ]+|[. ]+$/g, '').slice(0, 120).replace(/[. ]+$/g, '').toWellFormed();
+  // 附件名是原始工件的一部分:表情原样保留,只保证不被截成半个
+  s = clipText(s.replace(/^[. ]+|[. ]+$/g, '').toWellFormed(), 120).replace(/[. ]+$/g, '');
   return s || 'file';
 }
 // 题目录全局唯一:重名(其他比赛的同名题、删除时保留下来的现场)自动加 (2)、(3)…,不让操作员停下来改名
 function uniqueDir(base, root, self) {
   for (let n = 1; ; n++) {
-    const suffix = n > 1 ? ` (${n})` : '', dir = base.slice(0, 80 - suffix.length).replace(/[. ]+$/, '') + suffix, key = dir.toLowerCase();
+    const suffix = n > 1 ? ` (${n})` : '', dir = clipText(base, 80 - suffix.length).replace(/[. ]+$/, '') + suffix, key = dir.toLowerCase();
     if (self && self.dir.toLowerCase() === key) return self.dir;
     if (!store.challenges.some(x => x !== self && x.dir.toLowerCase() === key) && !fs.existsSync(path.join(root, dir))) return dir;
   }
