@@ -11,7 +11,6 @@
  */
 const fs = require('node:fs');
 const path = require('node:path');
-const readline = require('node:readline');
 
 function settings() {
   let config = {};
@@ -36,7 +35,11 @@ async function api(method, route, body, raw) {
       ...(raw && typeof raw.getReader === 'function' ? { duplex: 'half' } : {}),
       body: raw || (body === undefined ? undefined : JSON.stringify(body)),
     });
-  } catch (error) { throw new Error(`连不上控制台 ${url}（是否已启动？）：${error.cause?.message || error.message}`); }
+  } catch (error) {
+    // 超时不等于没送到:控制台可能仍在处理,提示里说清楚,免得调用方盲目重发
+    if (error.name === 'TimeoutError') throw new Error(`控制台 ${url} 在限时内没有应答，请求可能仍在处理：先查询当前状态再决定是否重试`);
+    throw new Error(`连不上控制台 ${url}（是否已启动？）：${error.cause?.message || error.message}`);
+  }
   const text = await response.text();
   let data;
   try { data = JSON.parse(text); } catch { data = { error: text.slice(0, 300) }; }
@@ -210,7 +213,7 @@ const PUSH_PROPS = {
 };
 // 建题是幂等的:同一场比赛里 platformId 相同(没给 platformId 时按题名)就认作同一道题,原样返回、不重复创建。
 // 上层 Agent 因此可以每轮把平台的整份题目列表重推一遍,不必自己记哪些推过
-async function pushChallenge(a) {
+async function pushChallengeNow(a) {
   const title = text(a.title, 'title').trim(), board = await findBoard(a.board);
   const contest = (text(a.contest, 'contest', false) || '').trim(), platformId = (text(a.platformId, 'platformId', false) || '').trim();
   const files = checkFiles(a.attachments || []), headers = checkHeaders(a.attachmentHeaders);
@@ -233,6 +236,10 @@ async function pushChallenge(a) {
   } catch (error) { throw new Error(`题目已建为草稿（id ${challenge.id}），但后续步骤失败：${error.message}`); }
   return { ...done, status: 'draft' };
 }
+// 建题是「先查再建」:同一道题的两次调用（上一批还没跑完就重推）并发时会各建一份，所以在本进程内排队
+let pushChain = Promise.resolve();
+const pushChallenge = a => pushChain = pushChain.catch(() => {}).then(() => pushChallengeNow(a));
+
 const TOOLS = [
   { name: 'list_models', description: '可用模型渠道、模型与推理等级，供 push_challenge / dispatch_challenge 指定会话模型和思考强度。不指定则用控制台默认模型。',
     inputSchema: { type: 'object', properties: {} },
@@ -329,7 +336,9 @@ const TOOLS = [
           .map(c => ({ c, events: (c.timeline || []).filter(e => e.t > since && e.t <= upTo) })).filter(x => x.events.length);
         if (changed.length || Date.now() >= deadline) return {
           cursor: changed.reduce((latest, x) => Math.max(latest, x.events.at(-1).t), since), timedOut: !changed.length,
-          changed: changed.map(({ c, events }) => ({ ...brief(c, boards), events: events.map(e => e.note ? `${e.event}: ${e.note}` : e.event) })) };
+          // 状态快照每题只带最近 8 条事件:8 条全是新的,说明更早的可能已被挤掉
+          changed: changed.map(({ c, events }) => ({ ...brief(c, boards), events: events.map(e => e.note ? `${e.event}: ${e.note}` : e.event),
+            ...(events.length >= 8 && events.length === c.timeline.length ? { truncated: true } : {}) })) };
       }
     } },
   { name: 'dispatch_challenge', description: '派发（开跑）一道草稿题，或对已停下的题重新派发新会话（丢弃原会话上下文；想保留上下文用 continue_challenge）。传 ids 可一次派发多道（逐题串行，结果逐题返回）。可同时用 providerId/modelId/reasoningLevel 指定会话模型和思考强度。并发已满时进入队列。',
@@ -661,9 +670,15 @@ async function handle(message) {
 
 // stdout 只能出现 MCP 消息;任何诊断走 stderr
 const send = message => { if (message) process.stdout.write(JSON.stringify(message) + '\n'); };
-readline.createInterface({ input: process.stdin }).on('line', line => {
+// 只按换行符分帧:readline 把 U+2028 / U+2029 也当换行,题目描述里带这两个字符(网页、PDF 复制来的常见)的消息会被拆成两半,调用方永远等不到应答
+let inbox = '';
+process.stdin.setEncoding('utf8').on('data', chunk => {
+  inbox += chunk;
+  for (let end; (end = inbox.indexOf('\n')) >= 0; inbox = inbox.slice(end + 1)) onLine(inbox.slice(0, end));
+});
+function onLine(line) {
   if (!line.trim()) return;
   let message;
   try { message = JSON.parse(line); } catch { return send({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } }); }
   handle(message).then(send, error => { console.error('[ctf-ops-mcp]', error); if (message?.id !== undefined) send({ jsonrpc: '2.0', id: message.id, error: { code: -32603, message: 'Internal error' } }); });
-});
+}

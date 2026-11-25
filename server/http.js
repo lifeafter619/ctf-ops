@@ -65,7 +65,8 @@ async function readJsonBody(req) {
   if (!checkToken(req, new URL(req.url, 'http://x'))) throw httpError(401, '未授权：token 已失效');
   if (!buf.length) return {};
   let body;
-  try { body = JSON.parse(buf.toString('utf8')); } catch { throw httpError(400, 'JSON 解析失败'); }
+  // 孤立的代理项(被别处截成半个的表情)在入口换成 U+FFFD:它一旦进了提示词,模型接口会拒收整条请求
+  try { body = JSON.parse(buf.toString('utf8'), (key, value) => typeof value === 'string' ? value.toWellFormed() : value); } catch { throw httpError(400, 'JSON 解析失败'); }
   if (!body || typeof body !== 'object' || Array.isArray(body)) throw httpError(400, '请求体必须为 JSON 对象');
   return body;
 }

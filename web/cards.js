@@ -5,12 +5,14 @@ function syncCards() {
   for (const cid of failedUploads.keys()) if (!ids.has(cid)) failedUploads.delete(cid);
   for (const [cid, card] of els) if (!ids.has(cid)) { card.remove(); els.delete(cid); terms.delete(cid); }
   if (ST.challenges.length && [...folded].some(cid => !ids.has(cid))) { for (const cid of folded) if (!ids.has(cid)) folded.delete(cid); localStorage.setItem('ops-folded', JSON.stringify([...folded])); }
+  // 板块列只查一次:逐卡 querySelector 要从文档头扫到所在列,题越多、板块越靠后越慢
+  const cols = new Map([...document.querySelectorAll('.col[data-bid]')].map(col => [col.dataset.bid, col]));
   for (const c of ST.challenges) {
     const card = els.get(c.id);
-    if (card && !$(`.col[data-bid="${c.boardId}"]`)) card.remove();
+    if (card && !cols.has(c.boardId)) card.remove();
   }
   for (const b of ST.boards) {
-    const body = $(`.col[data-bid="${b.id}"] .col-b`); if (!body) continue;
+    const body = cols.get(b.id)?.querySelector('.col-b'); if (!body) continue;
     const list = ST.challenges.filter(c => c.boardId === b.id);
     for (const c of list) {
       let card = els.get(c.id);
@@ -29,7 +31,9 @@ function syncCards() {
   for (const c of ST.challenges) {
     const card = els.get(c.id); if (!card) continue;
     // Log tails share their existing string; do not duplicate large logs in the render cache.
-    const { logTail, ...fields } = c;
+    // logOffset / logMessages 随每个增量变化而卡片外壳不读它们(终端由 syncTermSnapshot 单独同步):
+    // 计入快照的话,在流的卡片每次状态刷新都要整卡重绘
+    const { logTail, logOffset, logMessages, ...fields } = c;
     const snapshot = JSON.stringify([fields, folded.has(c.id)]);
     const editing = card.contains(document.activeElement) || unsavedEdits.has(c.id) || attachmentsPending(c)
       || card._feeding || card._dispatching || card._deletingAttachment || card._verdictSaving;

@@ -43,6 +43,14 @@ function remoteSafeName(name) {
 // 建题/改名时的非阻断提示用:不合法返回 false,不 throw
 const remoteSafeNameOk = name => REMOTE_SAFE_NAME.test(String(name || '').trim()) && !String(name).includes('..');
 const shellQuote = value => "'" + String(value).replace(/'/g, "'\\''") + "'";
+// 附件哈希缓存:续喂、收尾、纠错每条消息都会走一遍附件校验,GB 级镜像不必每次重读一遍。
+// 以大小 + 修改时间 + 文件号判断文件没变;被改写(包括同名同大小的替换)时修改时间或文件号会变,届时重新计算
+const fileHashes = new Map();
+const fileHashKey = stat => `${stat.size}:${stat.mtimeMs}:${stat.ino}`;
+function rememberFileHash(file, stat, sha256) {
+  fileHashes.delete(file); fileHashes.set(file, { key: fileHashKey(stat), sha256 });
+  if (fileHashes.size > 512) fileHashes.delete(fileHashes.keys().next().value); // 只留最近记下的 512 个
+}
 const PAUSED_REMOTE_ENGINES = new Set(['claude', 'codex']);
 const activeRemoteEngines = cfg => (cfg?.engines || []).filter(engine => !PAUSED_REMOTE_ENGINES.has(engine));
 const selectedRemoteEngine = (c, cfg) => c.engine || c.remoteSession?.engine || activeRemoteEngines(cfg)[0] || cfg?.engines[0];
@@ -173,10 +181,11 @@ class RemoteCliExecutor {
       try { p.stdin.end(input); } catch (e) { fail(e); }
     });
   }
+  // 结果是接收端标准输出的尾部:解包子进程在那里报告跳过了多少条目
   transfer(sourceCmd, sourceArgs, destCmd, destArgs, progress) {
     return new Promise((resolve, reject) => {
       const children = [];
-      let err = '', closed = 0, settled = false;
+      let err = '', output = '', closed = 0, settled = false;
       const fail = e => {
         if (settled) return;
         settled = true; clearTimeout(timer);
@@ -193,8 +202,8 @@ class RemoteCliExecutor {
           p.stderr.setEncoding('utf8'); p.stderr.on('data', d => { err = (err + d).slice(-4000); });
           p.on('close', code => {
             if (settled) return;
-            if (code !== 0) return fail(new Error(`${cmd} 传输失败(退出码 ${code}): ${err.trim().slice(-500)}`));
-            if (++closed === 2) { settled = true; clearTimeout(timer); resolve(); }
+            if (code !== 0) return fail(new Error(`${path.basename(cmd)} 传输失败(退出码 ${code}): ${err.trim().slice(-500)}`));
+            if (++closed === 2) { settled = true; clearTimeout(timer); resolve(output); }
           });
         }
         children[0].stdin.end();
@@ -202,7 +211,7 @@ class RemoteCliExecutor {
         let bytes = 0;
         children[0].stdout.on('data', chunk => { timer.refresh(); bytes += chunk.length; progress?.(bytes, false); });
         children[0].stdout.on('end', () => progress?.(bytes, true));
-        children[1].stdout.on('data', () => timer.refresh());
+        children[1].stdout.on('data', chunk => { timer.refresh(); output = (output + chunk).slice(-2000); });
         children[0].stdout.pipe(children[1].stdin);
       } catch (e) { fail(e); }
     });
@@ -245,13 +254,19 @@ class RemoteCliExecutor {
     let hashed = 0;
     progress('hashing', 0, total);
     for (const name of names) {
-      const file = checkedTaskFile(c, path.join(localDir, name)), hash = crypto.createHash('sha256');
-      if (knownHash && selected?.length === 1 && name === selected[0]) {
-        manifest.push({ name, size: fs.statSync(file).size, sha256: knownHash }); continue;
+      const file = checkedTaskFile(c, path.join(localDir, name)), before = fs.statSync(file);
+      if (knownHash && selected?.length === 1 && name === selected[0]) rememberFileHash(file, before, knownHash);
+      const known = fileHashes.get(file);
+      if (known?.key === fileHashKey(before)) {
+        hashed += before.size; progress('hashing', hashed, total);
+        manifest.push({ name, size: before.size, sha256: known.sha256 }); continue;
       }
+      const hash = crypto.createHash('sha256');
       let size = 0;
       for await (const chunk of fs.createReadStream(file)) { hash.update(chunk); size += chunk.length; hashed += chunk.length; progress('hashing', hashed, total); }
-      manifest.push({ name, size, sha256: hash.digest('hex') });
+      const sha256 = hash.digest('hex'), after = fs.statSync(file);
+      if (after.size === size && fileHashKey(after) === fileHashKey(before)) rememberFileHash(file, after, sha256); // 读的过程中被改写的不记
+      manifest.push({ name, size, sha256 });
     }
     const helper = fs.readFileSync(path.join(__dirname, 'remote', 'attachments.py'), 'utf8');
     const command = mode => `python3 -I -c ${shellQuote(helper)} ${mode} ${shellQuote(this.cfg.remoteRoot)} ${shellQuote(c.dir)} ${shellQuote(c.id)}`;
@@ -307,9 +322,11 @@ class RemoteCliExecutor {
       if (entry && (!entry.isDirectory() || entry.isSymbolicLink())) throw httpError(403, '产物目录不能是链接或普通文件');
       if (!entry) fs.mkdirSync(target);
     }
-    // Windows tar follows existing nested junctions, even without -P.
+    // 写入前先确认目录树里没有链接:解包按路径逐级创建,树里已有的目录联接会把写入带到题目录之外
     const pending = [target];
-    while (pending.length) {
+    for (let visited = 1; pending.length; visited++) {
+      // 远端解包出的固件、APK 目录可达十万项(实测每项约 7 微秒,冷缓存更慢):每 1024 项让出一次事件循环,不让全部 SSE 和会话事件干等
+      if (visited % 1024 === 0) await yieldToIO();
       const disk = pending.pop(), entry = fs.lstatSync(disk);
       if (entry.isSymbolicLink() || (!entry.isDirectory() && (!entry.isFile() || entry.nlink > 1)))
         throw httpError(403, '产物目录内部不能包含链接或特殊文件');
@@ -317,10 +334,15 @@ class RemoteCliExecutor {
     }
     const excludes = ['AGENTS.md', 'notes.md', '.ctf-ops-owner', '.ctf-upload-*', ...c.attachments.map(a => remoteSafeName(path.basename(a.diskPath)))]
       .map(f => `--exclude='./${f.replace(/\[/g, '[[]')}'`).join(' ');
-    // ssh tar -cf - | 本地 tar -xf -:拉回流必须双进程管道(exec 只看退出码拿不到 stdout)
-    // GNU tar (Git Bash first in PATH) unescapes "\t" "\a" "\r" in an extract-mode -C path; "/" suits both tars.
-    await this.transfer('ssh', this.sshArgs(`tar -C ${dir} ${excludes} -cf - .`),
-      'tar', ['-C', target.replaceAll(path.sep, '/'), '-xf', '-']);
+    // ssh tar -cf - | 本机解包:拉回流必须双进程管道(exec 只看退出码拿不到 stdout)。
+    // 本机一侧不用系统 tar:Windows 自带的 bsdtar 把中文文件名解成乱码,表情、韩文等代码页之外的名字直接失败(见 untar.cjs)
+    const report = await this.transfer('ssh', this.sshArgs(`tar -C ${dir} ${excludes} -cf - .`),
+      process.execPath, [path.join(__dirname, 'untar.cjs'), target]);
+    // 返回给时间线的附注:有条目没落到本机(链接、Windows 不能用的名字)时说明数量和例子
+    try {
+      const { skipped, examples } = JSON.parse(String(report).trim().split('\n').pop());
+      if (skipped) return `${skipped} 个条目未拉回：${examples.join('、')}`;
+    } catch {}
   }
   // 启动一个引擎回合进程(派发与续喂共用):返回 { proc } 由调用方挂解析
   async spawnTurn(c, prompt, resumeSid) {

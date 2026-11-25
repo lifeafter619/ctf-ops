@@ -73,7 +73,7 @@ function renderPrompt(c, rctx) {
   if (rctx) out = `远程 Linux 项目根目录：${rctx.root}\n本题规则绝对路径：${rctx.ruleFile}\n本题工件绝对路径：${rctx.dir}/artifacts/\n项目根目录与本题目录不同，所有文件操作明确指定本题绝对路径。\n\n` + out;
   if (!out.includes(SEARCH_POLICY)) out = SEARCH_POLICY + '\n\n' + out;
   if (v && v.body && String(v.body).trim()) out += '\n\n---\n\n' + render(rctx ? v.body.replace('切对应分类模块', '按对应题型方法分析') : v.body);
-  return out;
+  return out.toWellFormed(); // 半个表情(孤立代理项,旧数据里可能残留)一旦发出去,模型接口会拒收整条请求
 }
 
 const modelKey = model => JSON.stringify([model.providerId, model.modelId, model.reasoningLevel || 'high']);
@@ -348,7 +348,7 @@ function watchRemoteRun(c, ex, run) {
     if (s) s.turnOpen = false;
     pushLine(c, `\n⚠ 远程回合进程失败: ${msg}\n`);
     appendDelta(c, '\n');
-    setStatus(c, c.flag ? 'solved' : 'interrupted', 'remote-proc-error', msg.slice(0, 160));
+    setStatus(c, c.flag ? 'solved' : 'interrupted', 'remote-proc-error', clipText(msg, 160));
     flushLogBuf(c); pump();
   };
   run.proc.on('error', e => fail('ssh 启动失败: ' + (e.message || e)));
@@ -364,7 +364,7 @@ function watchRemoteRun(c, ex, run) {
     }
     if (code !== 0 || sig) {
       pushLine(c, `\n⚠ 引擎进程退出(码 ${code ?? sig})${errTail.trim() ? ': ' + errTail.trim().split('\n').slice(-2).join(' | ') : ''}\n`);
-      setStatus(c, c.flag ? 'solved' : 'interrupted', 'remote-exit-error', errTail.trim().slice(-160));
+      setStatus(c, c.flag ? 'solved' : 'interrupted', 'remote-exit-error', clipTail(errTail.trim(), 160));
     }
     // Reserve the pull before turnCompleted can start an automatic follow-up.
     pullRemoteArtifacts(c, ex);
@@ -379,8 +379,8 @@ function pullRemoteArtifacts(c, ex) {
   const sid = c.sessionId;
   const current = () => challengeById(c.id) === c && c.sessionId === sid;
   const pulling = Promise.resolve(uploads.get(c.id)).then(() => { assertRemoteSessionRoute(c, ex.cfg); return ex.pullArtifacts(c); })
-    .then(() => { if (current()) { addTimeline(c, 'artifacts-pulled', ex.id); saveChallenges(); } })
-    .catch(e => { if (current()) { addTimeline(c, 'artifacts-pull-failed', String(e.message || e.code || e).slice(0, 160)); saveChallenges(); } })
+    .then(note => { if (current()) { addTimeline(c, 'artifacts-pulled', note ? clipText(`${ex.id}，${note}`, 160) : ex.id); saveChallenges(); } })
+    .catch(e => { if (current()) { addTimeline(c, 'artifacts-pull-failed', clipText(String(e.message || e.code || e), 160)); saveChallenges(); } })
     .finally(() => { if (artifactPulls.get(c.id) === pulling) artifactPulls.delete(c.id); });
   artifactPulls.set(c.id, pulling);
   return pulling;
@@ -481,7 +481,7 @@ async function feedRemote(c, ex, text, options = {}) {
     if (!sameTurn() || !validAction()) { try { spawned.proc.kill(); } catch {} return; }
     watchRemoteRun(c, ex, { ...spawned, remoteSid: s.remoteSid });
     turnStarted(c);
-    addTimeline(c, 'manual-message', text.slice(0, 120));
+    addTimeline(c, 'manual-message', clipText(text, 120));
     pushLine(c, `\n▶ 续喂(远程 ${ex.id}): ${text}\n`, 'user');
     mirrorMeta(c); sseSend({ type: 'refresh' }); saveChallenges();
   } catch (e) {
@@ -539,6 +539,7 @@ function markSessionDead(c) {
 }
 
 async function feedChallenge(c, text, options = {}) {
+  if (typeof text === 'string') text = text.toWellFormed(); // 同 renderPrompt:不把半个表情发给模型
   if (c.archived) throw httpError(409, '题目已归档，请恢复后再续喂');
   if (turnActive(c) || dispatches.has(c.id)) throw httpError(409, '回合进行中，等本轮结束后再续喂');
   if (hasPendingUploads(c)) throw httpError(409, '附件仍在上传，请上传完成后续喂');
@@ -625,7 +626,7 @@ async function feedChallenge(c, text, options = {}) {
     }
     if (r.error) throw Object.assign(new Error(r.error.message || String(r.error.code)), { code: r.error.code, rpcMethod: 'session/send' });
     if (!sameTurn()) return;
-    addTimeline(c, 'manual-message', text.slice(0, 120));
+    addTimeline(c, 'manual-message', clipText(text, 120));
     const echo = `\n▶ 续喂: ${text}\n`;
     pushLine(c, echo, 'user');
     indexer.updateTask(c);
@@ -670,7 +671,7 @@ async function feedChallenge(c, text, options = {}) {
 
 async function stopChallenge(c, note) {
   if (dispatches.has(c.id) || stopping.has(c.id)) throw httpError(409, '会话正在初始化或停止，请稍后重试');
-  const noteText = String(note || '').trim().slice(0, 160);
+  const noteText = clipText(String(note || '').trim(), 160);
   if (c.status === 'queued') { // 取消排队
     const qi = queue.indexOf(c.id); if (qi >= 0) queue.splice(qi, 1);
     setStatus(c, queuedReturnStatus(c), 'unqueued');

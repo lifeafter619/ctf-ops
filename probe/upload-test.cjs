@@ -403,3 +403,14 @@ test('upload progress distinguishes transmission from remote verification and cl
   assert.equal((await state()).uploadProgress, null);
   assert.equal(events.filter(e => e.type === 'upload').at(-1).data, null);
 });
+
+test('an unavailable executor rejects a new upload up front and never blocks cancelling one', async t => {
+  const { app, request } = await setup(t), data = Buffer.from('bytes');
+  const started = await request('POST', '/uploads', JSON.stringify(descriptor('kept.bin', data)));
+  assert.equal(started.status, 200, JSON.stringify(started.body));
+  app.remoteExecutors.delete('fixture'); // saved in settings but not running
+  const refused = await request('POST', '/uploads', JSON.stringify(descriptor('late.bin', data)));
+  assert.equal(refused.status, 503, 'no upload state is created for an executor that cannot finish it');
+  const cancelled = await request('DELETE', '/uploads/' + started.body.upload.id);
+  assert.deepEqual([cancelled.status, cancelled.body.ok], [200, true], 'the pending upload can always be released');
+});

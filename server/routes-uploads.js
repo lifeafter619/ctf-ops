@@ -75,6 +75,8 @@ route('POST', /^\/api\/challenges\/(c_[0-9a-f]+)\/uploads$/, async (req, res, m)
   const input = await readJsonBody(req);
   const c = challengeById(m[1]); if (!c) throw httpError(404, '题目不存在');
   uploadAllowed(c);
+  // 执行器用不了(新存的配置尚未启用、引擎已暂停)就在建立任何上传状态之前拒绝:否则文件落了盘却完成不了,题卡被未完成上传一直锁住
+  if (executorIdOf(c) !== 'local') resolveExecutor(c);
   const { name } = uploadDestination(c, input.name);
   const s = uploadStore.init(c.id, { ...input, name }, checkedTaskDir(c), maxUploadBytes());
   sseSend({ type: 'refresh' }); json(res, 200, { upload: uploadReply(s) });
@@ -99,6 +101,7 @@ route('POST', /^\/api\/challenges\/(c_[0-9a-f]+)\/uploads\/([0-9a-f]{64})\/compl
   const c = challengeById(m[1]); if (!c) throw httpError(404, '题目不存在');
   const s = uploadStore.get(c.id, m[2]);
   await withResumableUpload(c, s, async () => {
+    if (executorIdOf(c) !== 'local') resolveExecutor(c);
     const { disk } = uploadDestination(c, s.name);
     updateUpload(c, 'hashing', 0, s.size, s.name);
     await uploadStore.install(s, disk, executorIdOf(c) !== 'local');
@@ -146,7 +149,8 @@ route('DELETE', /^\/api\/challenges\/(c_[0-9a-f]+)\/uploads\/([0-9a-f]{64})$/, a
   const c = challengeById(m[1]); if (!c) throw httpError(404, '题目不存在');
   const s = uploadStore.get(c.id, m[2]);
   await withResumableUpload(c, s, async () => {
-    const ex = executorIdOf(c) === 'local' ? null : resolveExecutor(c);
+    // 取消永远放行:执行器不可用时没有远端可清,只释放本机题卡
+    const ex = remoteExecutors.get(executorIdOf(c));
     let remoteCleanupPending = false;
     if (s.sha256 && !s.done && ex?.cancelUpload) {
       try { await ex.cancelUpload(c, s); }

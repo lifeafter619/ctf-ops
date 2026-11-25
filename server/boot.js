@@ -11,8 +11,9 @@ const saveConfig = () => store.saveSoon('config');
 const server = http.createServer(async (req, res) => {
   let pathname = req.url;
   try {
-    const urlObj = new URL(req.url, 'http://x');
-    try { pathname = decodeURIComponent(urlObj.pathname); }
+    // `GET //` 之类解析不了的地址是请求方的错:回 400,不当成内部错误写进错误日志
+    let urlObj;
+    try { urlObj = new URL(req.url, 'http://x'); pathname = decodeURIComponent(urlObj.pathname); }
     catch { throw httpError(400, 'URL 编码非法'); }
     for (const r of routes) {
       const m = pathname.match(r.pattern);

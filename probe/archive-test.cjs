@@ -23,6 +23,24 @@ test('writeup discovery ignores linked artifact directories', t => {
   assert.equal(findWriteup(nestedTask), path.join(nestedTask, 'artifacts', 'remote-valid', 'writeup.md'));
 });
 
+test('remote artifact unpacker accepts UTF-8 filenames', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'remote-unpack-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const header = Buffer.alloc(512), data = Buffer.from('artifact');
+  header.write('目录/flag 🚩.txt', 0, 'utf8');
+  for (const [value, offset, length] of [[0o644, 100, 8], [0, 108, 8], [0, 116, 8], [data.length, 124, 12], [0, 136, 12]])
+    header.write(value.toString(8).padStart(length - 1, '0') + '\0', offset, 'ascii');
+  header.write('ustar\0', 257, 'ascii'); header.write('00', 263, 'ascii'); header.fill(0x20, 148, 156);
+  let checksum = 0; for (const byte of header) checksum += byte;
+  header.write(checksum.toString(8).padStart(6, '0') + '\0 ', 148, 'ascii');
+  const padding = Buffer.alloc((512 - data.length % 512) % 512);
+  const archive = Buffer.concat([header, data, padding, Buffer.alloc(1024)]);
+  const unpacker = path.join(__dirname, '..', 'server', 'untar.cjs');
+  const result = require('node:child_process').spawnSync(process.execPath, [unpacker, root], { input: archive, windowsHide: true });
+  assert.equal(result.status, 0, result.stderr.toString());
+  assert.equal(fs.readFileSync(path.join(root, '目录', 'flag 🚩.txt'), 'utf8'), 'artifact');
+});
+
 async function setup(t) {
   const app = harness(t);
   await new Promise(resolve => app.server.listen(0, '127.0.0.1', resolve));
