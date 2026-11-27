@@ -15,12 +15,6 @@ function sanitizeTitle(t) {
   if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(s)) s = '_' + s;
   return s || 'untitled';
 }
-function sanitizeFileName(n) {
-  let s = path.basename(String(n || 'file')).replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').trim();
-  // 附件名是原始工件的一部分:表情原样保留,只保证不被截成半个
-  s = clipText(s.replace(/^[. ]+|[. ]+$/g, '').toWellFormed(), 120).replace(/[. ]+$/g, '');
-  return s || 'file';
-}
 // 题目录全局唯一:重名(其他比赛的同名题、删除时保留下来的现场)自动加 (2)、(3)…,不让操作员停下来改名
 function uniqueDir(base, root, self) {
   for (let n = 1; ; n++) {
