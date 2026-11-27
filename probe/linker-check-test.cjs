@@ -69,7 +69,7 @@ test('CLI rejects usage errors and handles an executable that cannot start', asy
     const result = await invoke(args); assert.equal(result.code, 2); assert.match(result.stderr, /Usage:/);
   }
   const missing = await invoke(['--', path.join(os.tmpdir(), 'ctf-linker-nonexistent-executable')]);
-  assert.equal(missing.code, 1); assert.match(JSON.parse(missing.stdout).error, /start Linker process/);
+  assert.equal(missing.code, 1); assert.match(JSON.parse(missing.stdout).error, /start MCP server process/);
 });
 
 test('versioned examples validate all submission shapes but reject ambiguous values', () => {

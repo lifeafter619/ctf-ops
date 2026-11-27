@@ -168,7 +168,7 @@ test('attachment staging separates instance paths and IDs that sanitize to the s
   const first = await spring.call('get_challenge', { id: 'a:b' });
   const second = await spring.call('get_challenge', { id: 'a?b' });
   const third = await autumn.call('get_challenge', { id: 'a:b' });
-  const files = [first, second, third].map(c => { assert.equal(c.attachmentErrors, undefined); return c.attachments[0]; });
+  const files = [first, second, third].map(c => { assert.equal(c.error, undefined, JSON.stringify(c)); assert.equal(c.attachmentErrors, undefined); return c.attachments[0]; });
   assert.equal(new Set(files).size, 3, 'distinct source identities must keep distinct files');
   assert.deepEqual(files.map(file => fs.readFileSync(file, 'utf8')), ['/spring:a:b', '/spring:a?b', '/autumn:a:b']);
 });

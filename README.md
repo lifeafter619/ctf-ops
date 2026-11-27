@@ -64,6 +64,7 @@ web/              前端样式 console.css 与按功能拆开的脚本
 wp-export.cjs     导出 WP（查找并复制 writeup）
 desktop-client.cjs / upload-store.cjs / upload-hash.js   桌面桥接、断点续传存储、浏览器端分块校验
 mcp-server.cjs    MCP 服务（stdio，零依赖）：让外部 Agent 推题、选模型、派发、打断/续喂、查状态与输出、判定 flag、同步比赛平台题目
+mcp-stdio-client.cjs / providers/   共用 MCP 工具传输、Provider v1 客户端与持久化 Mock（尚未接入控制台派发）
 AGENTS.md         派发 Agent 的路由大脑（常驻硬规则 + 标准流程）
 brain/            Agent 按需知识库：prompt-modules(root+分类) / memory / tools
 data/             运行时状态 + 索引备份（勿提交 git）
@@ -110,6 +111,7 @@ probe/            已验证探针（事件捕获/SQLite 写库/API 冒烟/E2E/�
 | [docs/agent-brain.md](docs/agent-brain.md) | brain/ 从旧框架移植的映射与接入机制 |
 | [docs/linkers.md](docs/linkers.md) | **平台 Linker**：CTFd / GZCTF / Ret2Shell 接入、分页筛选与恢复、身份迁移、附件与提交边界 |
 | [Linker v1 契约](docs/linker-contract-v1.md) | 第三方扩展字段、能力声明、读取兼容性检查与离线样例 |
+| [Provider v1 会话](docs/providers.md) | 持久化 Mock、会话创建/恢复/打断、幂等回执、事件游标与隔离演示 |
 | [MCP 扩展路线](docs/superpowers/plans/2026-11-22-mcp-first-extensibility.md) | 当前分支进度、Linker / Agent Provider 契约与待验收工作 |
 
 > 历轮审计记录、旧实施计划与环境盘点可在 git 历史（`docs/audit-*.md`、`docs/superpowers/` 等路径）中查阅；本分支继续维护上方的 MCP 扩展路线。

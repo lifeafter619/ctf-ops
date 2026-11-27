@@ -438,7 +438,7 @@ test('an upper-layer agent syncs a platform challenge list idempotently and foll
   ];
   const first = await call('import_challenges', { contest: 'Sync Cup', attachmentHeaders: login, challenges: list });
   assert.equal(first.error, false, first.text);
-  assert.deepEqual([first.data.created, first.data.existed, first.data.failed], [2, 0, 1]);
+  assert.deepEqual([first.data.created, first.data.existed, first.data.failed], [2, 0, 1], first.text);
   assert.match(first.data.results[2].error, /可用：.*Reverse/, 'an unknown category lists the boards to map it to');
   const alpha = app.store.challenges.find(c => c.title === 'alpha');
   assert.deepEqual([alpha.contest, alpha.platformId, alpha.status, alpha.extra.target], ['Sync Cup', '101', 'draft', 'http://10.0.0.9/']);

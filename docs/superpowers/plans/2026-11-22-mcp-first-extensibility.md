@@ -8,7 +8,7 @@
 >
 > **日期**：2026-11-22
 >
-> **状态**：Linker 已有参考实现，Provider 与社区发布仍处于设计阶段。
+> **状态**：Linker 已有参考实现；Provider v1 已有客户端与持久化 Mock，真实 Agent 接入及社区发布尚未完成。
 
 ## 分支进度（2026-11-27）
 
@@ -22,9 +22,9 @@
 | 身份与附件 | 子路径赛事和含冒号的 ID 使用完整身份摘要；附件不再因来源清洗重名而覆盖；无冒号的根路径 ID（含中文和旧长 ID 摘要）保持兼容 | 旧子路径赛事或含冒号的比赛/题目 ID 须按接入文档核对迁移 |
 | MCP 导入链 | `probe/mcp-test.cjs` 串起真实 Linker 和 CTF OPS MCP：同名题按来源逐页导入、附件字节完整、重导幂等；附件名称清洗/截断导致批内覆盖的修复已独立同步 `main`（`fb2a6b2`） | 真实 Agent Host 的完整取题、派发、候选观察、交旗和恢复循环 |
 | 提交恢复 | 原文提交；同一进程内合并并发请求并缓存未知结果，异步查询可刷新判定 | 缓存不跨 Linker 重启；Host 须持久化进度并在恢复时对账 |
-| Agent Provider | 保留本文契约草案与已有 zcode 桥接作为参考 | 独立 Provider、通用 MCP Client、CLI/桌面同会话验收均未完成 |
+| Agent Provider | `providers/client.cjs` 验证 v1 能力、工具、会话与事件；持久化 Mock 覆盖创建、观察、输入、指定回合打断、重连、崩溃恢复、幂等回执、独占存储和容量限制；`providers/demo.cjs` 可独立演示 | 控制台派发映射、真实 Agent CLI、权限交互和原生桌面共享均未验收；Mock 不代表任何真实产品可用 |
 
-下一步落实 Provider 契约与 Mock Provider，再为控制台派发接入通用客户端；Linker 轨道继续补齐社区 Manifest 与提交行为的离线验证入口。当前检查器的 stdio 客户端只服务读取检查，尚未接入控制台，也未完成双代协议/SDK 比较。没有可丢弃赛事凭据时继续离线验证，不把假平台通过等同于真实平台可用。下方未勾选项表示整项退出条件尚未满足，不能据局部实现宣告阶段完成。
+下一步将 Provider 客户端映射到控制台派发与会话生命周期，再针对真实 Runtime 独立验收；Linker 轨道继续补齐社区 Manifest 与提交行为的离线验证入口。`mcp-stdio-client.cjs` 已供 Linker 检查器和 Provider 客户端复用，限定 `2025-11-25` stdio 工具协议，尚未完成双代协议/SDK 比较。Provider 使用方式与边界见 [`docs/providers.md`](../../providers.md)。没有可丢弃赛事凭据时继续离线验证，不把假平台通过等同于真实平台可用。下方未勾选项表示整项退出条件尚未满足，不能据局部实现宣告阶段完成。
 
 ## 方向
 
@@ -37,7 +37,7 @@
 
 首期由用户选择的 Agent Host 连接 CTF OPS 与 Linker，并负责导题、派发或自行解题、提交和判定循环。MCP 连接不会自行持续运行循环，Host 需要保持运行或具备自己的恢复机制。CTF OPS 不需要内置一个长期运行的主 Agent。
 
-用户从 CTF OPS 控制台派发到外部 Agent 时，CTF OPS 需要作为 MCP Client 调用 Provider。当前仓库只有 MCP Server，还没有通用 Provider Client，这是首轮核心开发的一项明确工作。
+用户从 CTF OPS 控制台派发到外部 Agent 时，CTF OPS 需要作为 MCP Client 调用 Provider。当前已有独立 Provider Client 和 Mock 生命周期验证，接入实际派发路径仍是核心待办。
 
 第一阶段先建立一个 GitHub 扩展仓库和目录清单，包含 Linker 与 Provider 两套契约、参考实现、Fixture 和 Conformance 测试。扩展以独立 MCP Server 进程运行，CTF OPS 不加载社区代码到自身进程。稳定后再考虑发布到官方 MCP Registry。Registry 当前仍处于 Preview，托管的是指向包或 Server 的元数据，不托管插件代码，也不替代项目自身的兼容测试与信任判断 [1][2]。
 

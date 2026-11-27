@@ -2,7 +2,7 @@
 'use strict';
 const fs = require('node:fs');
 const { isDeepStrictEqual } = require('node:util');
-const { StdioClient } = require('./stdio-client.cjs');
+const { StdioClient } = require('../mcp-stdio-client.cjs');
 const { need, nonempty, validateCapabilities, validateTools, validateChallenge, validateList } = require('./contract-v1.cjs');
 
 async function check(command, args, options = {}) {
