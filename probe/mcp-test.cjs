@@ -127,39 +127,48 @@ test('an agent can create a competition, push a challenge with an attachment and
   assert.equal(detail.data.desc, 'login form'); assert.equal(detail.data.attachments[0].name, 'payload sample.bin'); assert.equal(detail.data.output, undefined);
 });
 
-test('real Linker and console MCP processes import distinct deployments without losing attachments', async t => {
+test('real Linker and console MCP processes import pages from distinct deployments without losing attachments', async t => {
   const { app, call } = await setup(t);
   const platform = require('node:http').createServer((req, res) => {
     assert.equal(req.headers.authorization, 'Token fixture');
     const [, instance, ...parts] = new URL(req.url, 'http://fixture').pathname.split('/');
     const route = parts.join('/');
-    if (route === 'files/payload.bin') {
+    if (/^files\/\d\/payload\.bin$/.test(route)) {
       res.writeHead(200, { 'Content-Type': 'application/octet-stream' });
-      return res.end(Buffer.from(instance + '\0attachment'));
+      return res.end(Buffer.from(`${instance}-${parts[1]}\0attachment`));
     }
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    const challenge = { id: 1, name: 'shared title', category: 'Web', description: instance,
-      connection_info: 'http://challenge.invalid/', files: ['/files/payload.bin'] };
-    res.end(JSON.stringify({ data: route.endsWith('/1') ? challenge : [challenge] }));
+    const challenges = [1, 2, 3].map(id => ({ id, name: 'shared title', category: 'Web', description: `${instance}-${id}`,
+      connection_info: 'http://challenge.invalid/', files: [`/files/${id}/payload.bin`] }));
+    res.end(JSON.stringify({ data: route === 'api/v1/challenges' ? challenges : challenges.find(c => String(c.id) === parts.at(-1)) }));
   });
   await new Promise(resolve => platform.listen(0, '127.0.0.1', resolve));
   t.after(() => { platform.close(); platform.closeAllConnections(); });
-  const challenges = [];
+  const challenges = [], importedIds = [];
   for (const instance of ['spring', 'autumn']) {
     const linker = connect(t, 'linkers/ctf-linker.cjs', { LINKER_PLATFORM: 'ctfd', LINKER_TOKEN: 'fixture', LINKER_GAME: '',
       LINKER_URL: `http://127.0.0.1:${platform.address().port}/${instance}`, LINKER_STAGING: path.join(app.root, 'staging') });
     const initialized = await linker.rpc('initialize', { protocolVersion: '2025-11-25' });
     assert.equal(initialized.result.protocolVersion, '2025-11-25');
-    const listed = await linker.call('list_challenges', { details: true });
-    assert.equal(listed.error, false, listed.text);
-    assert.equal(listed.data.length, 1);
-    assert.equal(listed.data[0].attachmentErrors, undefined);
-    challenges.push(...listed.data.map(c => ({ ...c, board: c.category })));
+    let cursor;
+    for (let page = 0; page < 3; page++) {
+      const listed = await linker.call('list_challenges_page', { details: true, limit: 1, cursor });
+      assert.equal(listed.error, false, listed.text);
+      assert.equal(listed.data.total, 3);
+      assert.equal(listed.data.challenges.length, 1);
+      assert.equal(listed.data.challenges[0].attachmentErrors, undefined);
+      const batch = listed.data.challenges.map(c => ({ ...c, board: c.category }));
+      const imported = await call('import_challenges', { contest: 'Linker fixture', challenges: batch });
+      assert.equal(imported.error, false, imported.text);
+      assert.deepEqual([imported.data.created, imported.data.existed, imported.data.failed], [1, 0, 0]);
+      importedIds.push(...imported.data.results.map(c => c.id));
+      challenges.push(...batch);
+      cursor = listed.data.nextCursor;
+      if (page < 2) assert.equal(typeof cursor, 'string');
+      else assert.equal(cursor, null);
+    }
   }
-  const args = { contest: 'Linker fixture', challenges };
-  const imported = await call('import_challenges', args);
-  assert.equal(imported.error, false, imported.text);
-  assert.deepEqual([imported.data.created, imported.data.existed, imported.data.failed], [2, 0, 0]);
+  assert.equal(app.store.challenges.length, 6);
   for (const source of challenges) {
     const card = app.store.challenges.find(c => c.platformId === source.platformId);
     assert.ok(card);
@@ -168,10 +177,10 @@ test('real Linker and console MCP processes import distinct deployments without 
     assert.equal(card.attachments.length, 1);
     assert.equal(fs.readFileSync(path.join(app.root, 'tasks', card.dir, card.attachments[0].origName), 'utf8'), source.desc + '\0attachment');
   }
-  const repeated = await call('import_challenges', args);
+  const repeated = await call('import_challenges', { contest: 'Linker fixture', challenges });
   assert.equal(repeated.error, false, repeated.text);
-  assert.deepEqual([repeated.data.created, repeated.data.existed, repeated.data.failed], [0, 2, 0]);
-  assert.deepEqual(repeated.data.results.map(c => c.id), imported.data.results.map(c => c.id));
+  assert.deepEqual([repeated.data.created, repeated.data.existed, repeated.data.failed], [0, 6, 0]);
+  assert.deepEqual(repeated.data.results.map(c => c.id), importedIds);
 });
 
 test('an agent can start, stop and judge a challenge, and failures come back as tool errors', async t => {

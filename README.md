@@ -108,7 +108,7 @@ probe/            已验证探针（事件捕获/SQLite 写库/API 冒烟/E2E/�
 | [docs/console-design.md](docs/console-design.md) | 最初设计蓝图（含实现时确认的协议细节） |
 | [docs/zcode-integration.md](docs/zcode-integration.md) | app-server 协议、远程身份、桌面恢复条件与验证范围 |
 | [docs/agent-brain.md](docs/agent-brain.md) | brain/ 从旧框架移植的映射与接入机制 |
-| [docs/linkers.md](docs/linkers.md) | **平台 Linker**：CTFd / GZCTF / Ret2Shell 接入、身份迁移、附件与提交恢复边界 |
+| [docs/linkers.md](docs/linkers.md) | **平台 Linker**：CTFd / GZCTF / Ret2Shell 接入、分页筛选与恢复、身份迁移、附件与提交边界 |
 | [MCP 扩展路线](docs/superpowers/plans/2026-11-22-mcp-first-extensibility.md) | 当前分支进度、Linker / Agent Provider 契约与待验收工作 |
 
 > 历轮审计记录、旧实施计划与环境盘点可在 git 历史（`docs/audit-*.md`、`docs/superpowers/` 等路径）中查阅；本分支继续维护上方的 MCP 扩展路线。
@@ -134,7 +134,7 @@ node probe/stream-load-check.cjs
 - `regex-check.cjs`：由主回归调用，也可单独执行；在有父进程超时的隔离进程中验证恶意正则中断、跨会话停用、告警与配置恢复。浏览器驱动另运行 `ui-regex-check.cjs` 检查后台高亮、页面响应和过期结果。
 - `brain-check.cjs`：模块引用、验旗工具契约、native 环境巡检。
 - `remote-cli-test.cjs`：用隔离 SSH 替身验证诊断脚本的引擎选择，不连接远端或调用模型。
-- `linker-test.cjs`：三个平台的 stdio Linker、来源身份与附件隔离、提交原文、异步判定和重复提交缓存；`mcp-test.cjs` 另覆盖 Linker 到控制台的真实进程导入链。
+- `linker-test.cjs`：三个平台的 stdio Linker、分页筛选与游标恢复、来源身份与附件隔离、提交原文、异步判定和重复提交缓存；`mcp-test.cjs` 另覆盖 Linker 到控制台的真实进程逐页导入及批量附件重名保全。
 - `mcp-test.cjs`：经 stdio 驱动真实 MCP 服务进程，对接隔离控制台：握手、工具清单、推题与附件、模型/推理等级校验、派发、打断、输出分块轮询、判定 flag、比赛全貌、改题/归档/删除/附件、板块/模板/配置与 flag 自检、平台题目幂等同步（platformId、链接附件）与事件等待，以及错误回传。主回归另覆盖「设置 → 接入」的导入接口：用 PATH 替身和假的协议处理器调用，不改动本机真实配置。
 - `memory-check.cjs`：隔离进程 + 显式 GC，检查环形缓冲、flag 窗口、日志截断/重试及 RPC 剩余行的保留内存。
 - `performance-check.cjs`：真实控制台/桥接代码配合合成原生服务，对比 `da99a78` 与工作区的 1/4/16 并发续喂；不调用真实模型。

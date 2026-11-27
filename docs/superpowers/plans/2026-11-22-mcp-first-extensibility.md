@@ -16,9 +16,10 @@
 
 | 工作 | 已验证范围 | 尚未完成 |
 |---|---|---|
-| 平台 Linker | `linkers/ctf-linker.cjs` 提供 CTFd、GZCTF、Ret2Shell 的取题、同机附件、提交及可选查询；`probe/linker-test.cjs` 用真实 stdio 进程和假平台覆盖认证、状态、缓存与隔离 | 真实参赛者账号、真实赛事、分页和独立 Conformance Runner |
+| 平台 Linker | `linkers/ctf-linker.cjs` 提供 CTFd、GZCTF、Ret2Shell 的取题、同机附件、提交及可选查询；`probe/linker-test.cjs` 用真实 stdio 进程和假平台覆盖认证、状态、缓存与隔离 | 真实参赛者账号、真实赛事和独立 Conformance Runner |
+| 分页导入 | 新增 `list_challenges_page`，先按分类/解题状态筛选再切页，仅下载本页附件；校验游标来源、筛选与题目顺序，可跨进程恢复；保留旧全量数组契约 | 上游原生分页尚未实现，每页仍读取摘要全集；Ret2Shell 无列表解题状态，拒绝未解题筛选 |
 | 身份与附件 | 子路径赛事和含冒号的 ID 使用完整身份摘要；附件不再因来源清洗重名而覆盖；无冒号的根路径 ID（含中文和旧长 ID 摘要）保持兼容 | 旧子路径赛事或含冒号的比赛/题目 ID 须按接入文档核对迁移 |
-| MCP 导入链 | `probe/mcp-test.cjs` 串起真实 Linker 和 CTF OPS MCP：同名题按来源导入、附件字节完整、重导幂等 | 真实 Agent Host 的完整取题、派发、候选观察、交旗和恢复循环 |
+| MCP 导入链 | `probe/mcp-test.cjs` 串起真实 Linker 和 CTF OPS MCP：同名题按来源逐页导入、附件字节完整、重导幂等；附件名称清洗/截断导致批内覆盖的修复已独立同步 `main`（`fb2a6b2`） | 真实 Agent Host 的完整取题、派发、候选观察、交旗和恢复循环 |
 | 提交恢复 | 原文提交；同一进程内合并并发请求并缓存未知结果，异步查询可刷新判定 | 缓存不跨 Linker 重启；Host 须持久化进度并在恢复时对账 |
 | Agent Provider | 保留本文契约草案与已有 zcode 桥接作为参考 | 独立 Provider、通用 MCP Client、CLI/桌面同会话验收均未完成 |
 

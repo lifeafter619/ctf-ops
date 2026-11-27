@@ -6,8 +6,8 @@
 
 上层 Agent Host（Claude Code、Codex、Cursor 等）同时连接两个 MCP Server：CTF OPS（`mcp-server.cjs`）和本 Linker。循环由 Host 跑：
 
-1. `list_challenges(details=true)`：取题，附件落到本机暂存目录。
-2. 把结果交给 CTF OPS 的 `import_challenges`：`platformId`、`title`、`desc`、`target`、`attachments` 原样传，`category` 映射成 `board`。
+1. `get_capabilities` 检查配置；`list_challenges_page(details=true)` 按页取题，附件落到本机暂存目录。
+2. 把每页 `challenges` 交给 CTF OPS 的 `import_challenges`：`platformId`、`title`、`desc`、`target`、`attachments` 原样传，`category` 映射成 `board`。处理完当前页再读取下一页。
 3. `wait_for_events` 出候选后调 `submit_flag`。
 4. 只有 `correct` / `incorrect` 才回填 `judge_flag`。其余状态都不是判定。
 
@@ -34,6 +34,26 @@ Host 的 MCP 配置示例：
 | Ret2Shell | `ret2shell` | `LINKER_URL`、`LINKER_GAME` | `LINKER_USER` + `LINKER_PASSWORD`（Basic），或 `LINKER_TOKEN`（Bearer） |
 
 `LINKER_STAGING` 改附件暂存目录，默认 `<系统临时目录>/ctf-linker`。
+
+## 分页导入
+
+`list_challenges_page` 返回 `{ challenges, total, nextCursor }`。`total` 是筛选后的题数；`nextCursor` 为 `null` 时结束。旧 `list_challenges` 仍返回全量数组，已有调用不必改返回值解析。
+
+| 参数 | 行为 |
+|---|---|
+| `limit` | 每页 1–100 题，默认 20；下一页可以调整 |
+| `cursor` | 首页省略；后续原样传上一页的 `nextCursor`，结束后不再调用 |
+| `category` | 分类完整名称，忽略大小写及首尾空白；省略表示全部分类 |
+| `unsolvedOnly` | 布尔值，默认 `false`；先检查 `capabilities.unsolvedFilter`。Ret2Shell 列表无解题状态，两个列表工具均拒绝 `true` |
+| `details` | 布尔值，默认 `false`；`true` 才取当前页详情与附件，详情并发最多 4 |
+
+例如，调用 Linker 的 `list_challenges_page`，参数为 `{"category":"Web","unsolvedOnly":true,"details":true,"limit":10}`。导入该页后，把返回的 `nextCursor` 作为 `cursor` 传入下一次调用，同时保留相同的 `category` 与 `unsolvedOnly`。`limit`、`details` 可以改变。
+
+单题详情失败会在该条返回 `error`，附件失败返回 `attachmentErrors`，其他题继续返回。Host 应先处理这些失败，再导入完整条目；可用 `get_challenge` 重取失败题。检查 `import_challenges` 的逐题结果后再保存游标，失败项保留重试清单；同一 `platformId` 重导只返回已有卡片，不会补齐先前缺失的字段或附件，已有卡片须用 `update_challenge` / `add_attachments` 修复。
+
+游标可跨 Linker 重启恢复。每次调用都会重新读取摘要列表；平台来源、筛选参数、所选题目 ID 集合或顺序变化会拒绝旧游标。收到过期错误时从首页重取，并依靠 `platformId` 幂等导入；使用 `unsolvedOnly=true` 时，题目被解出也可能使游标过期。游标只校验所选题目身份与顺序，不冻结题目内容。
+
+这是工具层分页：筛选、切页后才取详情和下载附件，但各平台适配器每页仍读取摘要全集，尚未实现上游原生分页。`capabilities.paginatedChallenges=true` 表示支持这个工具。
 
 ## 题目身份与升级
 
@@ -74,4 +94,4 @@ node --test probe/linker-test.cjs
 node --test probe/mcp-test.cjs
 ```
 
-前者覆盖三个假平台、身份与附件隔离、提交原文、并发去重和状态映射；后者额外通过真实 Linker 与控制台 MCP 进程验证取题 → 附件导入 → 重复导入。平台 HTTP 服务和控制台数据均为隔离 Fixture，不代表真实赛事或 Agent Host 已完成验收。
+前者覆盖三个假平台、分页筛选、当前页附件、游标恢复与过期、身份隔离、提交原文、并发去重和状态映射；后者通过真实 Linker 与控制台 MCP 进程验证逐页取题 → 附件导入 → 重复导入，并验证批量附件清洗、截断后重名时不丢文件。平台 HTTP 服务和控制台数据均为隔离 Fixture，不代表真实赛事或 Agent Host 已完成验收。

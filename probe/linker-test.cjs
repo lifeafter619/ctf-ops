@@ -40,6 +40,80 @@ test('capabilities never return URL credentials or query tokens', async t => {
   assert.equal(caps.instance, 'http://127.0.0.1:1/path', 'the sanitized instance keeps its reverse-proxy path');
 });
 
+test('paged challenge lists filter before downloading and reject stale or foreign cursors', async t => {
+  let items = [
+    { id: 1, name: 'first', category: 'Web', solved_by_me: false },
+    { id: 2, name: 'solved', category: 'Web', solved_by_me: true },
+    { id: 3, name: 'third', category: 'Pwn', solved_by_me: false },
+    { id: 4, name: 'fourth', category: 'Web', solved_by_me: false },
+    { id: 5, name: 'fifth', category: 'Web', solved_by_me: false },
+  ];
+  const routes = { 'GET /api/v1/challenges': ({ send }) => send(200, { data: items }) };
+  for (const c of items) {
+    routes[`GET /api/v1/challenges/${c.id}`] = ({ send }) => c.id === 4 ? send(500, { message: 'detail unavailable' })
+      : send(200, { data: { ...c, description: 'description ' + c.id, files: [`/files/${c.id}.bin`] } });
+    routes[`GET /files/${c.id}.bin`] = ({ send }) => send(200, Buffer.from('file-' + c.id));
+  }
+  const root = await setup(t, 'ctfd', routes, { LINKER_TOKEN: 'fixture' });
+  const { call, rpc, hits } = root;
+  assert.ok((await rpc('tools/list')).result.tools.some(tool => tool.name === 'list_challenges_page'));
+  assert.equal((await call('get_capabilities')).capabilities.paginatedChallenges, true);
+  const args = { category: ' web ', unsolvedOnly: true, limit: 1, details: true };
+  const first = await call('list_challenges_page', args);
+  assert.equal(first.total, 3); assert.equal(first.challenges[0].id, '1'); assert.ok(first.nextCursor);
+  assert.equal(fs.readFileSync(first.challenges[0].attachments[0], 'utf8'), 'file-1');
+  assert.deepEqual(hits.filter(hit => /\/challenges\/\d|\/files\//.test(hit)), ['GET /api/v1/challenges/1', 'GET /files/1.bin']);
+  const second = await call('list_challenges_page', { ...args, cursor: first.nextCursor });
+  assert.equal(second.challenges[0].id, '4'); assert.match(second.challenges[0].error, /500/); assert.ok(second.nextCursor);
+  const third = await call('list_challenges_page', { ...args, cursor: second.nextCursor });
+  assert.equal(third.challenges[0].id, '5'); assert.equal(third.nextCursor, null);
+  const beforeSummary = hits.length;
+  const summary = await call('list_challenges_page', { category: 'Web', unsolvedOnly: true, limit: 2 });
+  assert.deepEqual(summary.challenges.map(c => c.id), ['1', '4']);
+  assert.deepEqual(hits.slice(beforeSummary), ['GET /api/v1/challenges']);
+  const resumed = await setup(t, 'ctfd', {}, { LINKER_TOKEN: 'fixture', LINKER_URL: `http://127.0.0.1:${root.port}` });
+  assert.equal((await resumed.call('list_challenges_page', { ...args, details: false, cursor: first.nextCursor })).challenges[0].id, '4', 'cursor survives a new Linker process');
+  assert.match((await call('list_challenges_page', { ...args, category: 'Pwn', cursor: first.nextCursor })).error, /cursor/);
+  const other = await setup(t, 'ctfd', routes, { LINKER_TOKEN: 'fixture' });
+  assert.match((await other.call('list_challenges_page', { ...args, cursor: first.nextCursor })).error, /cursor/);
+  items = [...items].reverse();
+  assert.match((await call('list_challenges_page', { ...args, cursor: first.nextCursor })).error, /cursor/);
+  items = items.filter(c => c.id !== 4);
+  assert.match((await call('list_challenges_page', { ...args, cursor: second.nextCursor })).error, /cursor/);
+  assert.deepEqual(await call('list_challenges_page', { category: 'Crypto' }), { challenges: [], total: 0, nextCursor: null });
+});
+
+test('pages default to twenty summaries and allow changing page size without skipping items', async t => {
+  const items = Array.from({ length: 25 }, (_, i) => ({ id: i + 1, name: 'challenge ' + i, category: 'Web' }));
+  const { call, hits } = await setup(t, 'ctfd', { 'GET /api/v1/challenges': ({ send }) => send(200, { data: items }) }, { LINKER_TOKEN: 'fixture' });
+  const first = await call('list_challenges_page');
+  assert.equal(first.challenges.length, 20); assert.equal(first.total, 25); assert.ok(first.nextCursor);
+  const second = await call('list_challenges_page', { cursor: first.nextCursor, limit: 2 });
+  assert.equal(second.challenges.length, 2); assert.equal(second.total, 25); assert.ok(second.nextCursor);
+  const third = await call('list_challenges_page', { cursor: second.nextCursor, limit: 100 });
+  assert.equal(third.challenges.length, 3); assert.equal(third.total, 25); assert.equal(third.nextCursor, null);
+  assert.deepEqual([...first.challenges, ...second.challenges, ...third.challenges], await call('list_challenges'), 'old array contract and paged results agree');
+  assert.deepEqual(hits, Array(4).fill('GET /api/v1/challenges'), 'summary pages do not fetch details or attachments');
+});
+
+test('list options reject invalid values and unsupported filters before platform requests', async t => {
+  const { call, rpc, hits } = await setup(t, 'ctfd', {}, { LINKER_TOKEN: 'fixture' });
+  assert.ok((await rpc('tools/list')).result.tools.some(tool => tool.name === 'list_challenges_page'));
+  for (const args of [{ limit: 0 }, { limit: 101 }, { limit: 1.5 }, { limit: '2' }, { limit: null }, { category: 7 }, { category: '' },
+    { cursor: null }, { cursor: 'not json' }, { cursor: 'a'.repeat(1025) },
+    { cursor: Buffer.from(JSON.stringify({ v: 1, offset: -1, snapshot: 'a'.repeat(64) })).toString('base64url') }]) {
+    assert.ok((await call('list_challenges_page', args)).error, JSON.stringify(args));
+  }
+  for (const name of ['list_challenges', 'list_challenges_page']) {
+    for (const args of [{ details: 'false' }, { unsolvedOnly: 'false' }, { details: null }]) assert.ok((await call(name, args)).error);
+  }
+  assert.deepEqual(hits, [], 'invalid arguments cannot trigger a download or platform read');
+  const r2 = await setup(t, 'ret2shell', {}, { LINKER_GAME: '1', LINKER_TOKEN: 'fixture' });
+  assert.equal((await r2.call('get_capabilities')).capabilities.unsolvedFilter, false);
+  for (const name of ['list_challenges', 'list_challenges_page']) assert.match((await r2.call(name, { unsolvedOnly: true })).error, /Ret2Shell|unsolvedOnly/);
+  assert.deepEqual(r2.hits, []);
+});
+
 test('challenge identity separates reverse-proxy instances and preserves existing root IDs', async t => {
   const routes = {};
   for (const prefix of ['', '/spring', '/autumn']) routes[`GET ${prefix}/api/v1/challenges`] = ({ send }) =>
@@ -155,7 +229,7 @@ test('ctfd: token auth, details with attachments, and every attempt status maps 
   const init = await rpc('initialize', { protocolVersion: '2025-06-18' });
   assert.equal(init.result.protocolVersion, '2025-06-18'); assert.equal(init.result.serverInfo.name, 'ctf-linker-ctfd');
   const { tools } = (await rpc('tools/list')).result;
-  assert.deepEqual(tools.map(tool => tool.name), ['get_capabilities', 'list_challenges', 'get_challenge', 'submit_flag'], 'ctfd has no submission lookup, so the tool is not offered');
+  assert.deepEqual(tools.map(tool => tool.name), ['get_capabilities', 'list_challenges', 'list_challenges_page', 'get_challenge', 'submit_flag'], 'ctfd has no submission lookup, so the tool is not offered');
   const caps = await call('get_capabilities');
   assert.equal(caps.configured, true); assert.equal(caps.capabilities.submissionQuery, false); assert.ok(!JSON.stringify(caps).includes('t0k'), 'credentials never reach the agent');
 
