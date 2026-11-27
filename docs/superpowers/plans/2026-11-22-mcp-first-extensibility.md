@@ -4,11 +4,25 @@
 >
 > **架构**：CTF OPS 继续作为题目和会话控制的 MCP Server。每个平台 Linker、每种 Agent Session Provider 都是独立 MCP Server，并遵守项目定义的版本化契约。用户自己的 MCP Host 负责运行自动化循环。控制台要派发到外部 Agent 时，CTF OPS 需要作为 MCP Client 调用 Provider。
 >
-> **范围**：本文是设计与分阶段开发路线，不包含运行时代码改动。
+> **范围**：本文保留设计与分阶段开发路线；运行时实现和离线验收进度见下方记录。
 >
 > **日期**：2026-11-22
 >
-> **状态**：待审阅草案
+> **状态**：Linker 已有参考实现，Provider 与社区发布仍处于设计阶段。
+
+## 分支进度（2026-11-27）
+
+工作分支：`feat/agent-plugins-and-ctf-linkers`。当前可使用的接入方式见 [`docs/linkers.md`](../../linkers.md)。
+
+| 工作 | 已验证范围 | 尚未完成 |
+|---|---|---|
+| 平台 Linker | `linkers/ctf-linker.cjs` 提供 CTFd、GZCTF、Ret2Shell 的取题、同机附件、提交及可选查询；`probe/linker-test.cjs` 用真实 stdio 进程和假平台覆盖认证、状态、缓存与隔离 | 真实参赛者账号、真实赛事、分页和独立 Conformance Runner |
+| 身份与附件 | 子路径赛事和含冒号的 ID 使用完整身份摘要；附件不再因来源清洗重名而覆盖；无冒号的根路径 ID（含中文和旧长 ID 摘要）保持兼容 | 旧子路径赛事或含冒号的比赛/题目 ID 须按接入文档核对迁移 |
+| MCP 导入链 | `probe/mcp-test.cjs` 串起真实 Linker 和 CTF OPS MCP：同名题按来源导入、附件字节完整、重导幂等 | 真实 Agent Host 的完整取题、派发、候选观察、交旗和恢复循环 |
+| 提交恢复 | 原文提交；同一进程内合并并发请求并缓存未知结果，异步查询可刷新判定 | 缓存不跨 Linker 重启；Host 须持久化进度并在恢复时对账 |
+| Agent Provider | 保留本文契约草案与已有 zcode 桥接作为参考 | 独立 Provider、通用 MCP Client、CLI/桌面同会话验收均未完成 |
+
+下一步先把现有 Linker 的输入输出固化为版本化 Fixture 与可供第三方运行的 Conformance 检查，同时落实 Provider 契约和 Mock Provider。没有可丢弃赛事凭据时继续离线验证，不把假平台通过等同于真实平台可用。下方未勾选项表示整项退出条件尚未满足，不能据局部实现宣告阶段完成。
 
 ## 方向
 
@@ -279,7 +293,7 @@ Linker 使用 Mock HTTP 平台和仓库现有的 `probe/` 测试习惯。验证�
 
 Provider 使用契约测试与人工桌面矩阵。自动化测试覆盖 API 语义、事件游标和断线恢复。原生 App 是否显示相同会话、双向同时输入必须针对每个声称支持的产品和版本人工验收。至少对一个 CLI Provider 和 zcode 桌面候选做端到端验收。验证 CTF OPS MCP Client 只接受已声明 Provider 契约，协议版本不匹配时能给出可操作错误，恢复时不会产生重复会话。
 
-只有实现需要改变 CTF OPS 核心时，才扩展 `probe/mcp-test.cjs` 和相关 `probe/remote-cli-test.cjs`。本文不改变运行时行为。
+跨进程导入契约由 `probe/mcp-test.cjs` 验证；Provider 接入时再扩展相关会话与 `probe/remote-cli-test.cjs` 测试。本文不改变运行时行为。
 
 ## 竞品与模式对照
 

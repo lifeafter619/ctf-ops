@@ -12,8 +12,14 @@ const harness = new Function('require', '__dirname', source.slice(0, source.inde
 async function setup(t, token) {
   const app = harness(t);
   await new Promise(resolve => app.server.listen(0, '127.0.0.1', resolve));
-  const child = spawn(process.execPath, [path.join(__dirname, '..', 'mcp-server.cjs')], {
-    env: { ...process.env, CTF_OPS_URL: 'http://127.0.0.1:' + app.server.address().port, CTF_OPS_TOKEN: token || app.store.config.token },
+  return { app, ...connect(t, 'mcp-server.cjs', {
+    CTF_OPS_URL: 'http://127.0.0.1:' + app.server.address().port, CTF_OPS_TOKEN: token || app.store.config.token,
+  }) };
+}
+
+function connect(t, script, env) {
+  const child = spawn(process.execPath, [path.join(__dirname, '..', script)], {
+    env: { ...process.env, ...env },
     stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
   });
   t.after(() => child.kill());
@@ -32,7 +38,7 @@ async function setup(t, token) {
     const { result } = await rpc('tools/call', { name, arguments: args });
     return { error: !!result.isError, text: result.content[0].text, data: result.isError ? null : JSON.parse(result.content[0].text) };
   };
-  return { app, child, rpc, call, lines };
+  return { child, rpc, call, lines };
 }
 
 test('the server completes the handshake and lists tools with schemas', async t => {
@@ -87,6 +93,53 @@ test('an agent can create a competition, push a challenge with an attachment and
   assert.equal((await call('list_challenges', { archived: true })).data.length, 0);
   const detail = await call('get_challenge', { id: c.id, logChars: 0 });
   assert.equal(detail.data.desc, 'login form'); assert.equal(detail.data.attachments[0].name, 'payload sample.bin'); assert.equal(detail.data.output, undefined);
+});
+
+test('real Linker and console MCP processes import distinct deployments without losing attachments', async t => {
+  const { app, call } = await setup(t);
+  const platform = require('node:http').createServer((req, res) => {
+    assert.equal(req.headers.authorization, 'Token fixture');
+    const [, instance, ...parts] = new URL(req.url, 'http://fixture').pathname.split('/');
+    const route = parts.join('/');
+    if (route === 'files/payload.bin') {
+      res.writeHead(200, { 'Content-Type': 'application/octet-stream' });
+      return res.end(Buffer.from(instance + '\0attachment'));
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    const challenge = { id: 1, name: 'shared title', category: 'Web', description: instance,
+      connection_info: 'http://challenge.invalid/', files: ['/files/payload.bin'] };
+    res.end(JSON.stringify({ data: route.endsWith('/1') ? challenge : [challenge] }));
+  });
+  await new Promise(resolve => platform.listen(0, '127.0.0.1', resolve));
+  t.after(() => { platform.close(); platform.closeAllConnections(); });
+  const challenges = [];
+  for (const instance of ['spring', 'autumn']) {
+    const linker = connect(t, 'linkers/ctf-linker.cjs', { LINKER_PLATFORM: 'ctfd', LINKER_TOKEN: 'fixture', LINKER_GAME: '',
+      LINKER_URL: `http://127.0.0.1:${platform.address().port}/${instance}`, LINKER_STAGING: path.join(app.root, 'staging') });
+    const initialized = await linker.rpc('initialize', { protocolVersion: '2025-11-25' });
+    assert.equal(initialized.result.protocolVersion, '2025-11-25');
+    const listed = await linker.call('list_challenges', { details: true });
+    assert.equal(listed.error, false, listed.text);
+    assert.equal(listed.data.length, 1);
+    assert.equal(listed.data[0].attachmentErrors, undefined);
+    challenges.push(...listed.data.map(c => ({ ...c, board: c.category })));
+  }
+  const args = { contest: 'Linker fixture', challenges };
+  const imported = await call('import_challenges', args);
+  assert.equal(imported.error, false, imported.text);
+  assert.deepEqual([imported.data.created, imported.data.existed, imported.data.failed], [2, 0, 0]);
+  for (const source of challenges) {
+    const card = app.store.challenges.find(c => c.platformId === source.platformId);
+    assert.ok(card);
+    assert.equal(card.desc, source.desc);
+    assert.equal(card.extra.target, source.target);
+    assert.equal(card.attachments.length, 1);
+    assert.equal(fs.readFileSync(path.join(app.root, 'tasks', card.dir, card.attachments[0].origName), 'utf8'), source.desc + '\0attachment');
+  }
+  const repeated = await call('import_challenges', args);
+  assert.equal(repeated.error, false, repeated.text);
+  assert.deepEqual([repeated.data.created, repeated.data.existed, repeated.data.failed], [0, 2, 0]);
+  assert.deepEqual(repeated.data.results.map(c => c.id), imported.data.results.map(c => c.id));
 });
 
 test('an agent can start, stop and judge a challenge, and failures come back as tool errors', async t => {

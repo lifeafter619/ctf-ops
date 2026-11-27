@@ -40,6 +40,73 @@ test('capabilities never return URL credentials or query tokens', async t => {
   assert.equal(caps.instance, 'http://127.0.0.1:1/path', 'the sanitized instance keeps its reverse-proxy path');
 });
 
+test('challenge identity separates reverse-proxy instances and preserves existing root IDs', async t => {
+  const routes = {};
+  for (const prefix of ['', '/spring', '/autumn']) routes[`GET ${prefix}/api/v1/challenges`] = ({ send }) =>
+    send(200, { data: [{ id: 1, name: 'same title', category: 'Web' }] });
+  const root = await setup(t, 'ctfd', routes, { LINKER_TOKEN: 'token' });
+  const base = `http://127.0.0.1:${root.port}`;
+  const spring = await setup(t, 'ctfd', {}, { LINKER_TOKEN: 'token', LINKER_URL: base + '/spring' });
+  const autumn = await setup(t, 'ctfd', {}, { LINKER_TOKEN: 'token', LINKER_URL: base + '/autumn' });
+  const alias = await setup(t, 'ctfd', {}, { LINKER_TOKEN: 'token', LINKER_URL: base + '/spring/' });
+  const ids = await Promise.all([root, spring, autumn, alias].map(async linker => (await linker.call('list_challenges'))[0].platformId));
+  assert.equal(ids[0], `ctfd:127.0.0.1:${root.port}:1`, 'ordinary root deployments retain their import identity');
+  assert.equal(new Set(ids.slice(0, 3)).size, 3, 'different deployments on one host must not merge on import');
+  assert.equal(ids[1], ids[3], 'a trailing slash is the same instance');
+});
+
+test('root identity retains Unicode and long legacy IDs while separating ambiguous delimiters', async t => {
+  const items = ['ordinary', '中文', 'a?b', 'x'.repeat(250), 'c', 'b:c'].map(id => ({ id, name: id }));
+  const root = await setup(t, 'ctfd', {
+    'GET /api/v1/challenges': ({ send }) => send(200, { data: items }),
+  }, { LINKER_TOKEN: 'token' });
+  const listed = await root.call('list_challenges');
+  for (const item of listed.filter(c => !c.id.includes(':'))) {
+    const legacy = `ctfd:127.0.0.1:${root.port}:${item.id}`;
+    assert.equal(item.platformId, legacy.length <= 200 ? legacy : 'sha256:' + crypto.createHash('sha256').update(legacy).digest('hex'));
+  }
+  const first = await setup(t, 'ctfd', {}, { LINKER_TOKEN: 'token', LINKER_URL: `http://127.0.0.1:${root.port}`, LINKER_GAME: 'a:b' });
+  const second = await setup(t, 'ctfd', {}, { LINKER_TOKEN: 'token', LINKER_URL: `http://127.0.0.1:${root.port}`, LINKER_GAME: 'a' });
+  assert.notEqual((await first.call('list_challenges')).find(c => c.id === 'c').platformId,
+    (await second.call('list_challenges')).find(c => c.id === 'b:c').platformId, 'game/id boundaries must remain distinct');
+});
+
+test('attachment staging separates instance paths and IDs that sanitize to the same name', async t => {
+  const routes = {};
+  for (const prefix of ['/spring', '/autumn']) {
+    for (const id of ['a:b', 'a?b']) routes[`GET ${prefix}/api/v1/challenges/${encodeURIComponent(id)}`] = ({ send }) =>
+      send(200, { data: { id, name: 'same title', files: [`/files/${encodeURIComponent(id)}/same.bin`] } });
+    for (const id of ['a:b', 'a?b']) routes[`GET ${prefix}/files/${encodeURIComponent(id)}/same.bin`] = ({ send }) =>
+      send(200, Buffer.from(prefix + ':' + id));
+  }
+  const platform = await setup(t, 'ctfd', routes, { LINKER_TOKEN: 'token' });
+  const base = `http://127.0.0.1:${platform.port}`;
+  const spring = await setup(t, 'ctfd', {}, { LINKER_TOKEN: 'token', LINKER_URL: base + '/spring', LINKER_STAGING: platform.staging });
+  const autumn = await setup(t, 'ctfd', {}, { LINKER_TOKEN: 'token', LINKER_URL: base + '/autumn', LINKER_STAGING: platform.staging });
+  const first = await spring.call('get_challenge', { id: 'a:b' });
+  const second = await spring.call('get_challenge', { id: 'a?b' });
+  const third = await autumn.call('get_challenge', { id: 'a:b' });
+  const files = [first, second, third].map(c => { assert.equal(c.attachmentErrors, undefined); return c.attachments[0]; });
+  assert.equal(new Set(files).size, 3, 'distinct source identities must keep distinct files');
+  assert.deepEqual(files.map(file => fs.readFileSync(file, 'utf8')), ['/spring:a:b', '/spring:a?b', '/autumn:a:b']);
+});
+
+test('submission preserves the exact candidate and rejects non-string flags before posting', async t => {
+  const submitted = [];
+  const { call } = await setup(t, 'ctfd', {
+    'POST /api/v1/challenges/attempt': ({ body, send }) => { submitted.push(body.submission); send(200, { data: { status: 'incorrect' } }); },
+  }, { LINKER_TOKEN: 'token' });
+  for (const flag of [' flag{spaces} ', 'flag{spaces}', '\tflag{spaces}\n']) {
+    const result = await call('submit_flag', { id: '1', flag });
+    assert.equal(result.status, 'incorrect');
+    assert.equal(result.cached, undefined, 'different candidate bytes are different submissions');
+  }
+  assert.deepEqual(submitted, [' flag{spaces} ', 'flag{spaces}', '\tflag{spaces}\n']);
+  assert.equal((await call('submit_flag', { id: '1', flag: ' flag{spaces} ' })).cached, true);
+  for (const flag of [123, null, {}, '', ' \t\n', 'x'.repeat(1001)]) assert.match((await call('submit_flag', { id: '1', flag })).error, /flag/);
+  assert.equal(submitted.length, 3, 'invalid arguments never consume a submission attempt');
+});
+
 test('attachment redirects cannot reach a different local service', async t => {
   let privateHits = 0;
   const privateServer = http.createServer((_req, res) => { privateHits++; res.end('private'); });

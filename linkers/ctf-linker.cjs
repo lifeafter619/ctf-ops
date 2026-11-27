@@ -166,8 +166,16 @@ function ready() {
   if (driver.credentials && !driver.credentials()) throw new Error('缺少登录凭据：见本文件头部的环境变量说明');
 }
 
-// 契约里的题目身份：平台 + 实例 + 比赛 + 题目 id，作为 CTF OPS 的 platformId（上限 200 字，超长取摘要）
-const platformId = id => { const full = [PLATFORM, new URL(BASE).host, GAME, id].filter(part => part !== '').join(':'); return full.length <= 200 ? full : 'sha256:' + crypto.createHash('sha256').update(full).digest('hex'); };
+// Preserve legacy root IDs; hash the complete tuple when paths or separators would make them ambiguous.
+function identityHash(id) {
+  const url = new URL(BASE);
+  return crypto.createHash('sha256').update(JSON.stringify([PLATFORM, url.host, url.pathname.replace(/\/+$/, ''), GAME, String(id)])).digest('hex');
+}
+const platformId = id => {
+  const url = new URL(BASE), full = [PLATFORM, url.host, GAME, id].filter(part => part !== '').join(':');
+  if (url.pathname !== '/' || GAME.includes(':') || String(id).includes(':')) return 'sha256:' + identityHash(id);
+  return full.length <= 200 ? full : 'sha256:' + crypto.createHash('sha256').update(full).digest('hex');
+};
 const normalize = c => ({ ...c, id: String(c.id), platformId: platformId(c.id) });
 
 // 附件落到暂存目录，返回本机路径。同名文件已在就直接复用：上层每轮重推题目列表时不重复下载
@@ -232,7 +240,7 @@ async function attachmentResponse(startUrl, validators) {
 }
 async function challenge(id, refreshAttachments = false) {
   const { files, attachmentErrors = [], ...c } = await driver.detail(id);
-  const dir = path.join(STAGING, PLATFORM, new URL(BASE).host.replace(/[^\w.-]/g, '_'), GAME || '_', String(id).replace(/[^\w.-]/g, '_')), attachments = [];
+  const dir = path.join(STAGING, PLATFORM, identityHash(id)), attachments = [];
   const nameCounts = new Map();
   for (const file of files) try {
     const key = attachmentName(file).toLowerCase();
@@ -324,7 +332,9 @@ const TOOLS = [
     inputSchema: { type: 'object', required: ['id', 'flag'], properties: { ...ID, flag: { type: 'string', description: '候选 flag 原文' } } },
     async run(a) {
       ready();
-      const flag = text(a.flag, 'flag'); if (flag.length > 1000) throw new Error('flag 过长');
+      const flag = a.flag;
+      if (typeof flag !== 'string' || !flag.trim()) throw new Error('flag 需为非空字符串');
+      if (flag.length > 1000) throw new Error('flag 过长');
       return submit(text(a.id, 'id'), flag);
     } },
   ...(driver?.submission ? [{ name: 'get_submission', description: '查询一次提交的判定结果，用于 submit_flag 返回 pending 之后。' + STATUS_HELP,
