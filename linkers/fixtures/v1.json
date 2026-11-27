@@ -1,0 +1,37 @@
+{
+  "linkerContract": "1.0",
+  "capabilities": {
+    "linkerContract": "1.0",
+    "configured": true,
+    "platform": "fixture",
+    "instance": "https://ctf.example.invalid/spring",
+    "game": "1",
+    "capabilities": {
+      "listChallenges": true,
+      "paginatedChallenges": true,
+      "unsolvedFilter": true,
+      "challengeDetail": true,
+      "attachments": false,
+      "submitFlag": true,
+      "submissionQuery": true,
+      "dynamicTargets": false
+    }
+  },
+  "challenges": [
+    { "id": "1", "platformId": "fixture:spring:1:1", "title": "First challenge", "category": "Web", "solved": false, "score": 100 },
+    { "id": "2", "platformId": "fixture:spring:1:2", "title": "Unicode 中文 😀", "category": "Misc", "solved": true, "score": 200 }
+  ],
+  "detail": {
+    "id": "1", "platformId": "fixture:spring:1:1", "title": "First challenge", "category": "Web",
+    "desc": "An isolated fixture with no live target.", "target": "", "hints": [], "attachments": []
+  },
+  "submissions": [
+    { "status": "correct", "submissionId": "101" },
+    { "status": "incorrect", "message": "Rejected candidate" },
+    { "status": "already_solved", "cached": true },
+    { "status": "rate_limited", "retryAfter": 30 },
+    { "status": "pending", "submissionId": "102" },
+    { "status": "unknown", "message": "Response lost" },
+    { "status": "error", "message": "Access denied" }
+  ]
+}

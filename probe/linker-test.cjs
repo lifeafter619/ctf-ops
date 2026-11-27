@@ -18,9 +18,10 @@ async function setup(t, platform, routes, env = {}) {
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const staging = fs.mkdtempSync(path.join(os.tmpdir(), 'linker-test-'));
-  const child = spawn(process.execPath, [path.join(__dirname, '..', 'linkers', 'ctf-linker.cjs')], { stdio: ['pipe', 'pipe', 'inherit'], windowsHide: true,
-    env: { ...process.env, LINKER_PLATFORM: platform, LINKER_URL: `http://127.0.0.1:${server.address().port}`, LINKER_STAGING: staging, LINKER_SETTLE_MS: '3000',
-      LINKER_TOKEN: '', LINKER_USER: '', LINKER_PASSWORD: '', LINKER_COOKIE: '', LINKER_GAME: '', ...env } });
+  const childEnv = { ...process.env, LINKER_PLATFORM: platform, LINKER_URL: `http://127.0.0.1:${server.address().port}`, LINKER_STAGING: staging, LINKER_SETTLE_MS: '3000',
+    LINKER_TOKEN: '', LINKER_USER: '', LINKER_PASSWORD: '', LINKER_COOKIE: '', LINKER_GAME: '', ...env };
+  const script = path.join(__dirname, '..', 'linkers', 'ctf-linker.cjs');
+  const child = spawn(process.execPath, [script], { stdio: ['pipe', 'pipe', 'inherit'], windowsHide: true, env: childEnv });
   t.after(() => { child.kill(); server.close(); server.closeAllConnections(); fs.rmSync(staging, { recursive: true, force: true }); });
   const waiting = new Map(); let buffer = '', next = 0;
   child.stdout.setEncoding('utf8').on('data', chunk => {
@@ -28,8 +29,15 @@ async function setup(t, platform, routes, env = {}) {
     for (let end; (end = buffer.indexOf('\n')) >= 0; buffer = buffer.slice(end + 1)) { const message = JSON.parse(buffer.slice(0, end)); waiting.get(message.id)?.(message); waiting.delete(message.id); }
   });
   const rpc = (method, params) => new Promise(resolve => { const id = ++next; waiting.set(id, resolve); child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n'); });
-  const call = async (name, args = {}) => { const { result } = await rpc('tools/call', { name, arguments: args }); return result.isError ? { error: result.content[0].text } : JSON.parse(result.content[0].text); };
-  return { rpc, call, hits, staging, port: server.address().port };
+  const call = async (name, args = {}) => {
+    const { result } = await rpc('tools/call', { name, arguments: args });
+    if (result.isError) return { error: result.content[0].text };
+    const value = JSON.parse(result.content[0].text);
+    if (name === 'submit_flag' || name === 'get_submission') require('../linkers/contract-v1.cjs').validateSubmission(value, platform !== 'ctfd');
+    return value;
+  };
+  const verify = () => require('../linkers/check.cjs').check(process.execPath, [script], { env: childEnv, details: true, timeoutMs: 5000 });
+  return { rpc, call, hits, staging, verify, port: server.address().port };
 }
 
 test('capabilities never return URL credentials or query tokens', async t => {
@@ -202,7 +210,7 @@ test('ctfd: token auth, details with attachments, and every attempt status maps 
   let fileVersion = 1, sendValidators = true, duplicatePosts = 0;
   const authed = req => req.headers.authorization === 'Token t0k' && /json/.test(req.headers['content-type'] || '');
   const guard = handler => ctx => authed(ctx.req) ? handler(ctx) : ctx.send(401, { message: 'Your access token is invalid' });
-  const { rpc, call, hits, staging, port } = await setup(t, 'ctfd', {
+  const { rpc, call, hits, staging, port, verify } = await setup(t, 'ctfd', {
     'GET /api/v1/challenges': guard(({ send }) => send(200, { success: true, data: [
       { id: 1, name: 'ez sql', category: 'Web', value: 100, solved_by_me: false }, { id: 2, name: 'done', category: 'Pwn', value: 50, solved_by_me: true }] })),
     'GET /api/v1/challenges/1': guard(({ send }) => send(200, { success: true, data: { id: 1, name: 'ez sql', category: 'Web', value: 100, solved_by_me: false,
@@ -270,6 +278,7 @@ test('ctfd: token auth, details with attachments, and every attempt status maps 
   assert.match((await call('submit_flag', { id: '1', flag: ' ' })).error, /flag/);
   // U+2028 inside a JSON string must not split the frame
   assert.equal((await call('submit_flag', { id: '1', flag: 'flag{a b}' })).status, 'incorrect');
+  const report = await verify(); assert.equal(report.ok, true, JSON.stringify(report));
 });
 
 test('gzctf: encrypted login, re-login on an expired cookie, async verdict polling', async t => {
@@ -285,7 +294,7 @@ test('gzctf: encrypted login, re-login on an expired cookie, async verdict polli
   };
   let session = 0, logins = 0, configReads = 0, status102 = 'FlagSubmitted'; const polls = new Map(), flags = new Map();
   const guard = handler => ctx => ctx.req.headers.cookie === 'GZCTF_Token=s' + session ? handler(ctx) : ctx.send(401, { title: 'unauthorized', status: 401 });
-  const { call, staging } = await setup(t, 'gzctf', {
+  const { call, staging, verify } = await setup(t, 'gzctf', {
     'GET /api/config': ({ send }) => send(++configReads === 1 ? 503 : 200, configReads === 1 ? { title: 'temporary error' } : { title: 'GZ::CTF', apiPublicKey: publicKey }),
     'POST /api/account/login': ({ body, send }) => {
       let password; try { password = open(body.password); } catch { return send(401, { title: 'bad credentials' }); }
@@ -325,6 +334,7 @@ test('gzctf: encrypted login, re-login on an expired cookie, async verdict polli
   assert.equal((await call('submit_flag', { id: '7', flag: 'flag{never}' })).status, 'correct', 'a manual lookup refreshes the cached verdict');
   assert.equal(flags.size, 3);
   assert.deepEqual(await call('get_submission', { id: '7', submissionId: '101' }), { submissionId: '101', status: 'incorrect', message: 'WrongAnswer' });
+  const report = await verify(); assert.equal(report.ok, true, JSON.stringify(report));
 });
 
 test('ret2shell: basic auth, tags, file listing, queue-judged submissions and rate limit', async t => {
@@ -332,7 +342,7 @@ test('ret2shell: basic auth, tags, file listing, queue-judged submissions and ra
   const guard = handler => ctx => ctx.req.headers.authorization === basic ? handler(ctx) : ctx.send(401, 'unauthorized');
   const item = { id: 5, name: 'r2 pwn', content: 'pwn me', hidden: false, game_id: 9, score: 300, tag: [{ name: 'heap', primary: false }, { name: 'Pwn', primary: true }] };
   let submitted = 0;
-  const { call, rpc } = await setup(t, 'ret2shell', {
+  const { call, rpc, verify } = await setup(t, 'ret2shell', {
     'GET /api/game/9/challenge': guard(({ send }) => send(200, [[item, { ...item, id: 6, name: 'draft', hidden: true }], 1])),
     'GET /api/game/9/challenge/5': guard(({ send }) => send(200, item)),
     'GET /api/game/9/challenge/5/file': guard(({ url, send }) => url.searchParams.get('file')
@@ -363,6 +373,7 @@ test('ret2shell: basic auth, tags, file listing, queue-judged submissions and ra
   const flood = await call('submit_flag', { id: '5', flag: 'flag{flood}' });
   assert.equal(flood.status, 'rate_limited'); assert.equal(flood.retryAfter, 300);
   assert.equal((await call('submit_flag', { id: '5', flag: 'flag{locked}' })).status, 'error');
+  const report = await verify(); assert.equal(report.ok, true, JSON.stringify(report));
 });
 
 test('a misconfigured linker explains what is missing and an unreachable platform leaves the submission unknown', async t => {

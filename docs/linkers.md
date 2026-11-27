@@ -89,9 +89,35 @@ flag 必须是非空字符串，按原文提交，保留首尾空白；不同原
 
 ## 测试
 
+### 第三方 Linker 兼容性检查
+
+在仓库根目录运行，`--` 后给出已审查的 Linker 可执行文件和参数，凭据仍通过该进程的环境变量传入：
+
+```powershell
+node linkers/check.cjs -- node linkers/ctf-linker.cjs
+node linkers/check.cjs --details --timeout-ms 60000 -- node linkers/ctf-linker.cjs
 ```
+
+默认仅检查能力、工具参数、全量摘要、完整分页和重复读取身份；`--details` 额外取第一道题的详情、下载其附件并检查本机文件可读。检查器从不调用 `submit_flag` / `get_submission`，也不启动控制台或模型。零依赖，使用本机 stdio；开发者可在终端或 CI 中直接运行。
+
+输出是 JSON：`ok`、`profile`、`protocolVersion`、题数、页数、`checks` 与 `unchecked`。通过退出码为 `0`，不兼容、平台错误或列表变化为 `1`，命令用法错误为 `2`。失败只报告检查阶段/字段，不复制服务端错误正文、stderr 或附件路径。例如：
+
+```json
+{"ok":false,"profile":"linker-v1-read","error":"page.count: expected all challenges before final null cursor"}
+```
+
+以上为错误字段节选；完整报告还包含已完成检查和未验证项。未配置时先失败；空比赛不会被当成已验证详情或逐题身份。平台解锁/隐藏题目或改顺序时，选择稳定时间重跑，不能把不完整分页当成成功。
+
+资源上限：单帧及待写队列各 8 MiB、10,000 道题、100 页题目、100 页工具清单、1,000 个工具；达到上限且仍有数据时失败。每次请求默认超时 30 秒，`--timeout-ms` 可设 100–600,000 毫秒。结束时先关闭 stdin，必要时终止直接子进程；检查器不接管插件自行启动的后代进程。Windows 下应传 `.exe` 或 `node script.cjs`，不经过 shell 启动 `.cmd` 包装器。
+
+业务字段与输入输出规则见 [v1 契约](linker-contract-v1.md)，可复制样例见 `linkers/fixtures/v1.json`。当前为 **读取兼容性检查**：提交状态只在离线样例和三个假平台回归中验证；真实判题语义、所有筛选组合、全部附件、跨重启身份、动态靶机和 Agent Host 协作列在未验证项中。检查器不保证任意扩展字段没有秘密，也不是插件安全沙箱；被指定的程序以当前用户权限运行。
+
+### 离线回归
+
+```
+node --test probe/linker-check-test.cjs
 node --test probe/linker-test.cjs
 node --test probe/mcp-test.cjs
 ```
 
-前者覆盖三个假平台、分页筛选、当前页附件、游标恢复与过期、身份隔离、提交原文、并发去重和状态映射；后者通过真实 Linker 与控制台 MCP 进程验证逐页取题 → 附件导入 → 重复导入，并验证批量附件清洗、截断后重名时不丢文件。平台 HTTP 服务和控制台数据均为隔离 Fixture，不代表真实赛事或 Agent Host 已完成验收。
+检查器回归覆盖成功/失败报告、工具清单分页、契约与身份错误、坏帧/尾部残帧、超时/退出、附件检查和错误正文隐藏。`linker-test.cjs` 覆盖三个假平台、分页筛选、当前页附件、游标恢复与过期、身份隔离、提交原文、并发去重和状态映射，并运行新检查器核验实际 Linker 进程。`mcp-test.cjs` 通过真实 Linker 与控制台 MCP 进程验证逐页取题 → 附件导入 → 重复导入，以及批量附件清洗、截断后重名时不丢文件。平台 HTTP 服务和控制台数据均为隔离 Fixture，不代表真实赛事或 Agent Host 已完成验收。

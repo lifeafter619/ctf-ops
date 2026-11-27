@@ -16,14 +16,15 @@
 
 | 工作 | 已验证范围 | 尚未完成 |
 |---|---|---|
-| 平台 Linker | `linkers/ctf-linker.cjs` 提供 CTFd、GZCTF、Ret2Shell 的取题、同机附件、提交及可选查询；`probe/linker-test.cjs` 用真实 stdio 进程和假平台覆盖认证、状态、缓存与隔离 | 真实参赛者账号、真实赛事和独立 Conformance Runner |
+| 平台 Linker | `linkers/ctf-linker.cjs` 提供 CTFd、GZCTF、Ret2Shell 的取题、同机附件、提交及可选查询；`probe/linker-test.cjs` 用真实 stdio 进程和假平台覆盖认证、状态、缓存与隔离 | 真实参赛者账号和真实赛事 |
+| 契约与兼容性检查 | `docs/linker-contract-v1.md` 固化 `1.0` 业务字段；`linkers/fixtures/v1.json` 提供可复制样例；`linkers/check.cjs` 独立运行读取兼容性检查，三个参考平台均通过隔离 Fixture 验证 | 提交行为的通用 Conformance Runner、社区 Manifest/模板/发布流程；读取检查不能证明真实判题语义或插件安全 |
 | 分页导入 | 新增 `list_challenges_page`，先按分类/解题状态筛选再切页，仅下载本页附件；校验游标来源、筛选与题目顺序，可跨进程恢复；保留旧全量数组契约 | 上游原生分页尚未实现，每页仍读取摘要全集；Ret2Shell 无列表解题状态，拒绝未解题筛选 |
 | 身份与附件 | 子路径赛事和含冒号的 ID 使用完整身份摘要；附件不再因来源清洗重名而覆盖；无冒号的根路径 ID（含中文和旧长 ID 摘要）保持兼容 | 旧子路径赛事或含冒号的比赛/题目 ID 须按接入文档核对迁移 |
 | MCP 导入链 | `probe/mcp-test.cjs` 串起真实 Linker 和 CTF OPS MCP：同名题按来源逐页导入、附件字节完整、重导幂等；附件名称清洗/截断导致批内覆盖的修复已独立同步 `main`（`fb2a6b2`） | 真实 Agent Host 的完整取题、派发、候选观察、交旗和恢复循环 |
 | 提交恢复 | 原文提交；同一进程内合并并发请求并缓存未知结果，异步查询可刷新判定 | 缓存不跨 Linker 重启；Host 须持久化进度并在恢复时对账 |
 | Agent Provider | 保留本文契约草案与已有 zcode 桥接作为参考 | 独立 Provider、通用 MCP Client、CLI/桌面同会话验收均未完成 |
 
-下一步先把现有 Linker 的输入输出固化为版本化 Fixture 与可供第三方运行的 Conformance 检查，同时落实 Provider 契约和 Mock Provider。没有可丢弃赛事凭据时继续离线验证，不把假平台通过等同于真实平台可用。下方未勾选项表示整项退出条件尚未满足，不能据局部实现宣告阶段完成。
+下一步落实 Provider 契约与 Mock Provider，再为控制台派发接入通用客户端；Linker 轨道继续补齐社区 Manifest 与提交行为的离线验证入口。当前检查器的 stdio 客户端只服务读取检查，尚未接入控制台，也未完成双代协议/SDK 比较。没有可丢弃赛事凭据时继续离线验证，不把假平台通过等同于真实平台可用。下方未勾选项表示整项退出条件尚未满足，不能据局部实现宣告阶段完成。
 
 ## 方向
 
@@ -103,13 +104,13 @@ MCP Host 可以是 Codex、Claude Code、Cursor、DeepSeek Harness（DSH）或�
 每个 Linker 是 MCP Server，声明 `linkerContract` 版本和能力集。完整自动循环至少需要题目获取和 Flag 提交能力。比赛列表、题目详情展开、附件下载和提交状态查询可以按平台能力选配。
 
 - `get_capabilities` 返回平台身份、契约版本、无秘密字段的认证状态和支持能力。
-- `list_challenges` 支持分页和稳定平台 ID，并提供导入所需的标准化字段。已固定配置单场比赛的 Linker 不必支持 `list_competitions`。
+- `list_challenges` 返回带稳定平台 ID 的全量数组；分页由可选的 `list_challenges_page` 提供，不能改变旧工具的数组契约。已固定配置单场比赛的 Linker 不必支持 `list_competitions`。
 - `submit_flag` 针对完整题目身份提交一个候选，并返回结构化提交状态。完整自动循环必须支持此工具。
 - `get_challenge` 在列表有意返回摘要时补充题目详情。
-- `get_attachment` 在同机 stdio 且共享暂存目录时可以返回本地路径。跨主机部署必须有可验证的内容传输或上传能力；不能假设 MCP Host 会替调用方复制本地文件。
+- v1 通过 `get_challenge` 或 `details=true` 返回附件本地路径，不要求独立 `get_attachment` 工具。跨主机部署必须有可验证的内容传输或上传能力；不能假设 MCP Host 会替调用方复制本地文件。
 - `get_submission` 仅在平台支持查询时提供，用于确认结果不明的提交。没有查询能力的平台返回 `unknown`，需要对账，不能盲目重提。
 
-标准题目包含连接器 ID、平台实例、比赛范围（如果有）、题目 ID、题名、分类、描述、可用提示、连接目标、分值和附件标识。平台原生字段可以放在扩展字段中。没有比赛概念的平台按平台实例和题目 ID 建立身份。当前 CTF OPS 只有一个 `platformId` 字符串字段，因此 Linker 要把完整来源范围编码进去，并满足 200 字符上限。特别长的 ID 可以用确定性摘要缩短。
+当前可执行的字段契约以 [`docs/linker-contract-v1.md`](../../linker-contract-v1.md) 为准。标准题目通过 `platformId` 编码连接器、平台实例及比赛范围，另含题目 ID、题名、分类、描述、可用提示、连接目标、分值和附件标识。平台原生字段可以放在扩展字段中。没有比赛概念的平台按平台实例和题目 ID 建立身份。当前 CTF OPS 只有一个 `platformId` 字符串字段，因此 Linker 要把完整来源范围编码进去，并满足 200 字符上限。特别长的 ID 可以用确定性摘要缩短。
 
 建议的提交状态如下：
 
