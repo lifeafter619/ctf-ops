@@ -8,6 +8,38 @@ const { spawn } = require('node:child_process');
 const source = fs.readFileSync(path.join(__dirname, 'regression-test.cjs'), 'utf8');
 const harness = new Function('require', '__dirname', source.slice(0, source.indexOf("test('operator candidates")) + '\nreturn harness;')(require, __dirname);
 
+test('MCP batches retain every attachment after filename sanitization and truncation', async t => {
+  const { app, call } = await setup(t);
+  const names = ['a:b.bin', 'a?b.bin', ' a_b.bin. ', 'x'.repeat(140) + 'A.zip', 'x'.repeat(140) + 'B.zip',
+    'e'.repeat(118) + '👩‍💻A.bin', 'e'.repeat(118) + '👩‍💻B.bin', 'a.' + 'z'.repeat(140) + 'A', 'a.' + 'z'.repeat(140) + 'B',
+    '.\u00a0a', 'a', 'a'.repeat(119) + '\u00a0x', 'a'.repeat(119)];
+  const platform = require('node:http').createServer((req, res) => {
+    const i = Number(req.url.slice(1));
+    res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Disposition': "attachment; filename*=UTF-8''" + encodeURIComponent(names[i]) });
+    res.end('payload-' + i);
+  });
+  await new Promise(resolve => platform.listen(0, '127.0.0.1', resolve));
+  t.after(() => { platform.close(); platform.closeAllConnections(); });
+  const result = await call('push_challenge', { board: 'web', title: 'sanitized attachments',
+    attachments: names.map((_, i) => `http://127.0.0.1:${platform.address().port}/${i}`) });
+  assert.equal(result.error, false, result.text);
+  const c = app.store.challenges.find(c => c.id === result.data.id);
+  assert.equal(c.attachments.length, names.length, 'name normalization must not overwrite a previous file in the batch');
+  assert.deepEqual(Array.from(c.attachments, a => fs.readFileSync(path.join(app.root, 'tasks', c.dir, a.origName), 'utf8')), names.map((_, i) => 'payload-' + i));
+  for (const attachment of c.attachments) {
+    assert.ok(attachment.origName.length <= 120);
+    assert.ok(attachment.origName.isWellFormed());
+    assert.doesNotMatch(attachment.origName, /[. ]$/);
+    const { sanitizeFileName } = require('../attachment-name.cjs');
+    assert.equal(sanitizeFileName(attachment.origName), attachment.origName, 'canonical names remain stable at both entry points');
+  }
+  names[1] = names[0];
+  const updated = await call('add_attachments', { id: c.id, paths: [`http://127.0.0.1:${platform.address().port}/1`] });
+  assert.equal(updated.error, false, updated.text);
+  assert.equal(c.attachments.length, names.length, 'an explicit later upload still replaces the same filename');
+  assert.equal(fs.readFileSync(path.join(app.root, 'tasks', c.dir, c.attachments[0].origName), 'utf8'), 'payload-1');
+});
+
 // Drives the real MCP server process over stdio against an isolated console instance.
 async function setup(t, token) {
   const app = harness(t);

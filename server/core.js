@@ -13,6 +13,7 @@ const { setImmediate: yieldToIO } = require('node:timers/promises');
 const { UploadStore, CHUNK_SIZE } = require('./upload-store.cjs');
 const { exportWriteups, findWriteup } = require('./wp-export.cjs');
 const { renderPage, pageFiles } = require('./web/page.cjs');
+const { clipText, sanitizeFileName } = require('./attachment-name.cjs');
 
 const ROOT = __dirname;
 const DATA_DIR = path.join(ROOT, 'data');
@@ -32,17 +33,6 @@ const rid = n => crypto.randomBytes(Math.ceil(n / 2)).toString('hex').slice(0, n
 // --- 表情与截断 ---
 // 字符串按 UTF-16 码元计长:一个表情是两个码元(代理对),家庭、旗帜、肤色、键帽表情还是多个码点拼成的一个字形。
 // 按码元 slice 会把字符劈成两半:剩下的半个落盘变成 �,进了提示词还会让模型接口拒收整条请求。截断一律走这两个函数
-const graphemes = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
-function clipText(text, max) {
-  if (text.length <= max) return text;
-  let end = 0;
-  for (const { index, segment } of graphemes.segment(text)) {
-    if (index + segment.length > max) break;
-    end = index + segment.length;
-  }
-  // 第一个字形就超长(叠了上百个组合符的 zalgo 文字):退一步,只保证不劈开代理对
-  return end ? text.slice(0, end) : text.slice(0, max).replace(/[\uD800-\uDBFF]$/, '');
-}
 const clipTail = (text, max) => text.length <= max ? text : text.slice(-max).replace(/^[\uDC00-\uDFFF]/, '');
 // 正则字符类的内容:表情及其拼接成分(肤色、旗帜字母、键帽、变体选择符),加上不可见的格式字符(零宽、双向控制、BOM)。需配 u 标志
 const EMOJI_CHARS = '\\p{Extended_Pictographic}\\p{Emoji_Modifier}\\p{Regional_Indicator}\\p{Variation_Selector}\\p{Cf}\\u20E3';

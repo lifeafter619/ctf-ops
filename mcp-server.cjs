@@ -11,6 +11,7 @@
  */
 const fs = require('node:fs');
 const path = require('node:path');
+const { clipText, sanitizeFileName } = require('./attachment-name.cjs');
 
 function settings() {
   let config = {};
@@ -161,11 +162,15 @@ async function download(url, headers) {
 const uploadFiles = async (id, files, headers) => {
   const used = new Set();
   for (const file of files) {
-    const { name: original, body } = isUrl(file) ? await download(file, headers) : { name: path.basename(file), body: await fs.openAsBlob(file) };
-    // 同一批里重名(两个下载链接都叫 download)会互相覆盖:后来的加序号
+    const { name: sourceName, body } = isUrl(file) ? await download(file, headers) : { name: path.basename(file), body: await fs.openAsBlob(file) };
+    const original = sanitizeFileName(sourceName);
+    // Reserve room for the suffix so server-side truncation cannot erase it.
     const { name: stem, ext } = path.parse(original);
     let name = original;
-    for (let n = 2; used.has(name.toLowerCase()); n++) name = `${stem} (${n})${ext}`;
+    for (let n = 2; used.has(name.toLowerCase()); n++) {
+      const suffix = ` (${n})`, ending = clipText(ext, 119 - suffix.length);
+      name = sanitizeFileName(`${clipText(stem, 120 - suffix.length - ending.length) || '_'}${suffix}${ending}`);
+    }
     used.add(name.toLowerCase());
     await api('PUT', `/api/challenges/${id}/attachments?name=${encodeURIComponent(name)}`, undefined, body);
   }

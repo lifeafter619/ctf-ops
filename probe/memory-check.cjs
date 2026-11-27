@@ -8,9 +8,9 @@ const { PassThrough } = require('node:stream');
 
 assert.equal(typeof global.gc, 'function', 'run with node --expose-gc probe/memory-check.cjs');
 const source = require('../server/parts.cjs').source(path.join(__dirname, '..'));
-const context = vm.createContext({ Buffer, require, sseSend() {} });
+const context = vm.createContext({ Buffer, require, clipText: require('../attachment-name.cjs').clipText, sseSend() {} });
 const { RingBuf, makeFlagWindow } = vm.runInContext(
-  source.slice(source.indexOf('const graphemes ='), source.indexOf('const log =')) // shared emoji/clipping declarations used by flag detection
+  source.slice(source.indexOf('const clipTail ='), source.indexOf('const log =')) // shared emoji/clipping declarations used by flag detection
   + source.slice(source.indexOf('const FLAG_SEEN_CAP'), source.indexOf('function trackSession'))
   + source.slice(source.indexOf('class RingBuf {'), source.indexOf('const LOG_PENDING_CAP'))
   + '\n({ RingBuf, makeFlagWindow })', context);
