@@ -125,6 +125,35 @@ module.exports = async page => {
     check(paused.preserved, 'saving active settings preserves dormant hosts and mixed engine configuration');
     check(paused.switched, 'switching paused history to local immediately unlocks dispatch and refreshes its directory');
     check(paused.renamed, 'a renamed local session requires redispatch before continuation');
+    const antigravity = await current.evaluate(() => {
+      const c = ST.challenges[1]; Object.assign(c, { executor: 'antigravity', model: null, status: 'draft' });
+      refreshCardShell(c);
+      const card = els.get(c.id), mode = card.querySelector('[name=mode]');
+      MODELS = [{ providerId: 'fixture', models: ['zc-model'] }, { providerId: 'antigravity', models: ['default', 'ag-model'] }]; modelsVersion++;
+      fillModelSelect(card.querySelector('[name=cmodel]'), null, 'antigravity');
+      composer.querySelector('[name=executor]').value = 'antigravity';
+      composer.querySelector('[name=executor]').dispatchEvent(new Event('change'));
+      return { selected: card.querySelector('[name=ex]').value, mode: mode.value, disabled: mode.disabled,
+        models: card.querySelector('[name=cmodel]').textContent, entryModels: composer.querySelector('[name=qmodel]').textContent };
+    });
+    check(antigravity.selected === 'antigravity', 'Antigravity remains a selectable local desktop');
+    check(antigravity.mode === 'desktop' && antigravity.disabled, 'Antigravity permissions explicitly follow the desktop');
+    check(antigravity.models.includes('ag-model') && !antigravity.models.includes('zc-model'), 'Antigravity card models exclude ZCode providers');
+    check(antigravity.entryModels.includes('ag-model') && !antigravity.entryModels.includes('zc-model'), 'entry model selection follows its desktop');
+    const demoAg = await current.evaluate(async () => {
+      ST.config.demo = { enabled: true, models: ['Demo model'] }; modelsVersion++;
+      const c = ST.challenges[1]; c.model = { providerId: 'antigravity', modelId: 'ag-model' };
+      const card = els.get(c.id); fillModelControls(c, card);
+      fillModelSelect(card.querySelector('[name=cmodel]'), c.model, 'antigravity');
+      syncQuickConfig(composer, composerBoard());
+      return { value: card.querySelector('[name=cmodel]').value, options: card.querySelector('[name=cmodel]').textContent };
+    });
+    check(demoAg.value.includes('ag-model') && demoAg.options.includes('ag-model') && !demoAg.options.includes('Demo model'), 'demo presentation never replaces an Antigravity model');
+    await quick.locator('[name=title]').fill('ag-demo-explicit');
+    await quick.locator('[name=qmodel]').selectOption({ label: 'antigravity · ag-model' });
+    await quick.locator('[name=go]').click();
+    await current.waitForFunction(() => ST.challenges.length === 5);
+    check(created.at(-1).executor === 'antigravity' && created.at(-1).model?.modelId === 'ag-model', 'demo mode submits the selected Antigravity model unchanged');
     check(errors.length === 0, 'project flow has no page errors: ' + errors.join('; '));
   } finally { await context.close(); }
   return { checks, failures };

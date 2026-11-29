@@ -24,8 +24,8 @@ function pauseSolve(c) {
   c.solveStartedAt = null;
 }
 
-function pauseNativeSessions() {
-  for (const c of store.challenges) if (executorIdOf(c) === 'local' || c.remoteSession?.native) {
+function pauseNativeSessions(client = zc) {
+  for (const c of store.challenges) if (ownsNativeSession(client, c)) {
     pauseSolve(c);
     const s = sessions.get(c.sessionId);
     if (s) s.connectionLost = true;
@@ -48,6 +48,7 @@ function resetWorkflow(c) {
   c.flag = null; c.wpFed = false; c.pendingAction = null; c.flaggedAt = null;
   c.verdictRevision = (c.verdictRevision || 0) + 1;
   c.solveMs = 0;
+  c.nativeCursor = null;
 }
 
 function recordCandidate(c, hit) {
@@ -118,7 +119,7 @@ function applyVerdict(c, body) {
 }
 
 function trackSession(sessionId, challenge) {
-  if (zc.desktop && (executorIdOf(challenge) === 'local' || challenge.remoteSession?.native)) challenge.nativeSession = true;
+  if (desktopClientFor(challenge).desktop && (isLocalExecutor(challenge) || challenge.remoteSession?.native)) challenge.nativeSession = true;
   let s = sessions.get(sessionId);
   if (!s) {
     s = { challengeId: challenge.id, rb: new RingBuf(store.config.ringBufferKB * 1024),
@@ -150,7 +151,7 @@ function autoWriteup(c) {
   const action = c.pendingAction;
   if (c.archived || !action || action.status !== 'pending' || action.sessionId !== c.sessionId || action.revision !== c.verdictRevision
     || !c.sessionId || ['failed', 'interrupted', 'draft', 'queued'].includes(c.status)
-    || ((executorIdOf(c) === 'local' || c.remoteSession?.native) && zc.down) || turnActive(c) || dispatches.has(c.id) || hasPendingUploads(c)) return;
+    || ((isLocalExecutor(c) || c.remoteSession?.native) && desktopClientFor(c).down) || turnActive(c) || dispatches.has(c.id) || hasPendingUploads(c)) return;
   if (action.kind === 'writeup' && !store.config.autoWriteup) return;
   if (action.kind === 'writeup' && c.flag !== action.value) return;
   // A full pool leaves the action pending; pump() retries it as soon as a slot frees.
@@ -158,7 +159,7 @@ function autoWriteup(c) {
   slotWaiters.delete(c.id);
   const current = () => challengeById(c.id) === c && c.sessionId === action.sessionId
     && c.pendingAction === action && c.verdictRevision === action.revision;
-  const remote = executorIdOf(c) !== 'local';
+  const remote = !isLocalExecutor(c);
   // 远程会话的 cwd 在远端,本地题目录对 agent 不可见;收尾必须明确给远端本题目录,
   // 并要求回贴 writeup 全文,否则文件落在远端、本地核验永远失败(2026-11 实战:Pm-android/转轮机 收尾 sent 但本地无 writeup.md)
   let remoteDirText = '';
@@ -249,8 +250,8 @@ function verifyWriteupArtifact(c, action, reply) {
 async function reconcileActionDelivery(c) {
   const action = c.pendingAction;
   if (!action || action.status !== 'uncertain' || !action.prompt || action.sessionId !== c.sessionId) return false;
-  if (executorIdOf(c) !== 'local' && !c.remoteSession?.native) return false;
-  const response = await zc.req('session/messages', { sessionId: c.sessionId, limit: 200 });
+  if (!isLocalExecutor(c) && !c.remoteSession?.native) return false;
+  const response = await desktopClientFor(c).req('session/messages', { sessionId: c.sessionId, limit: 200 });
   if (response.error) throw httpError(502, response.error.message || '无法读取原生输入回执');
   if (c.pendingAction !== action || action.sessionId !== c.sessionId || action.revision !== c.verdictRevision) return false;
   const messages = response.result?.messages;
@@ -344,12 +345,23 @@ function pushLine(c, line, kind = 'system', agent) {
 }
 
 // Failed batches stay buffered for the next flush; bufferLog bounds memory during prolonged disk failures.
+function persistNativeCursor(c, s) {
+  if (!s?.pendingNativeCursor || s.logBuf || c.sessionId !== s.pendingNativeCursorSid) return;
+  c.nativeCursor = mergeNativeCursor(c, s.pendingNativeCursor);
+  delete s.pendingNativeCursor; delete s.pendingNativeCursorSid;
+  saveChallenges();
+}
+function mergeNativeCursor(c, cursor) {
+  const awaiting = c.nativeCursor?.awaiting;
+  return awaiting && cursor.awaiting !== awaiting && cursor.resolvedInputId !== awaiting
+    ? { ...cursor, awaiting, active: true } : cursor;
+}
 // atSid:重新派发等场景旧会话的 sessionId(此时 c.sessionId 已指向新会话)
 // final closes a split surrogate; force bypasses retry backoff for shutdown persistence.
 function flushLogBuf(c, atSid, final = false, force = false) {
   const sid = atSid || (c && c.sessionId);
   const s = sid && sessions.get(sid);
-  if (!s || !s.logBuf) return;
+  if (!s || !s.logBuf) { if (c) persistNativeCursor(c, s); return; }
   if (!force && s.logRetryAt > Date.now()) return;
   // Deltas may split a surrogate pair; keep the high surrogate until the next delta or final flush.
   const last = s.logBuf.charCodeAt(s.logBuf.length - 1);
@@ -365,6 +377,7 @@ function flushLogBuf(c, atSid, final = false, force = false) {
       written += count;
     }
     s.logBuf = s.logBuf.slice(end); s.logWrittenBytes = 0;
+    persistNativeCursor(c, s);
     delete s.logRetryAt; delete s.logRetryMs;
     if (sid === c.sessionId) markReleasable(c); // Periodic retries also release terminal trackers after recovery.
     if (s.logWriteError) { delete s.logWriteError; sseSend({ type: 'refresh' }); }
@@ -499,7 +512,7 @@ const touchSession = (sid, boundary = false, opening = false, child = false) => 
   s.seenEventAt = now(); if (!child) s.eventCount = (s.eventCount || 0) + 1;
   if (!boundary) s.workSeen = true;
   const c = challengeBySession(sid); if (!c) return;
-  if (s.connectionLost && zc.desktop && !zc.down) delete s.connectionLost; // An event through the live connection proves it.
+  if (s.connectionLost && desktopClientFor(c).desktop && !desktopClientFor(c).down) delete s.connectionLost; // An event through the live connection proves it.
   if (s.unpersisted) { delete s.unpersisted; indexer.updateTask(c); }
   startSolve(c, s);
   // 卡片上的「最近活动」:工具调用、推理这类不出文字的事件,每 3 秒最多推一条(文字增量本身就是活动信号)
@@ -546,7 +559,7 @@ function turnFailed(c, payload) {
   flushLogBuf(c); sseSend({ type: 'refresh' }); autoWriteup(c); pump();
 }
 
-zc.notifyHandler = j => {
+ag.notifyHandler = zc.notifyHandler = j => {
   const p = j.params || {};
   if (typeof p !== 'object' || Array.isArray(p)) return;
   if (j.method === 'session/event' && quizSessionEvent(p)) return; // 理论题经桌面作答的会话(server/quiz.js),不属于任何题目
@@ -563,6 +576,17 @@ zc.notifyHandler = j => {
     || (j.method === 'computer-use/operation-event' && p.kind))) delete s.awaitingTurnStart;
   if (j.method === 'session/event') {
     const c = challengeBySession(p.sessionId); if (!c) return;
+    if (p.type === 'checkpoint' && c.executor === 'antigravity') {
+      if (s) {
+        s.pendingNativeCursor = p.payload; s.pendingNativeCursorSid = c.sessionId;
+        flushLogBuf(c);
+      } else { c.nativeCursor = mergeNativeCursor(c, p.payload); saveChallenges(); }
+      return;
+    }
+    if (p.type === 'connection.lost' && c.executor === 'antigravity') {
+      if (s) { s.connectionLost = true; setStall(c, s, 'silent'); }
+      pauseSolve(c); return;
+    }
     if (p.type === 'settings') { if (s) delete s.nativeSettings; return; } // Changed elsewhere: the next send re-reads.
     if (!publicAgent(p.agent)) touchSession(p.sessionId, /^turn\./.test(p.type || ''), p.type === 'turn.started');
     else if (p.type === 'activity') touchSession(p.sessionId, false, false, true); // 子 Agent 在跑工具或推理:不出文字也不是静默

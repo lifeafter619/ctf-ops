@@ -51,6 +51,9 @@ function updateHealth() {
   $('#srv-dot').title = $('#connection-label').textContent;
   const problems = (ST?.persistenceErrors || []).map(error => '状态保存失败，正在重试：' + error);
   for (const executor of ST?.executors || []) {
+    const usesAntigravity = ST?.challenges?.some(c => c.executor === 'antigravity');
+    if (executor.id === 'antigravity' && !usesAntigravity) continue;
+    if (executor.id === 'local' && usesAntigravity && !ST?.challenges?.some(c => !c.executor || c.executor === 'local')) continue;
     if (executor.restartRequired) problems.push((executor.name || executor.id) + '：远程连接配置已保存，请重启控制台使其生效。');
     else if (executor.readiness?.ok === false && !executor.readiness.pending) problems.push((executor.name || executor.id) + '：' + readableError(executor.readiness.msg));
   }

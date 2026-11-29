@@ -1,5 +1,9 @@
 /* ================= 录入台:单一表单,按复制顺序 题名→描述→提示→靶机→附件 ================= */
 const composer = $('#composer');
+composer.querySelector('[name=executor]').onchange = () => {
+  composer.querySelector('[name=qmodel]').value = '';
+  const board = composerBoard(); if (board) syncQuickConfig(composer, board);
+};
 const qfiles = new WeakMap(); // 录入表单 → File[]
 const quickUploads = new Set(); // 已建题但附件未传完的录入表单;对应题目的派发按钮保持禁用
 const composerBoard = () => ST?.boards.find(b => b.id === composer.dataset.bid) || null;
@@ -67,12 +71,13 @@ composer.querySelector('.cat-chips').onkeydown = e => {
 function syncQuickConfig(f, b) {
   if (f._submitting) return;
   const variants = ST.variants[b.id] || [];
-  const demo = ST.config.demo?.enabled, displayModels = ST.config.demo?.models || [];
+  const antigravity = f.querySelector('[name=executor]').value === 'antigravity';
+  const demo = !antigravity && ST.config.demo?.enabled, displayModels = ST.config.demo?.models || [];
   const options = {
     variant: variants.length ? variants.map(v => `<option value="${esc(v.id)}">${esc(v.name)}</option>`).join('') : '<option value="">默认解题</option>',
-    qmodel: `<option value="">跟随默认${demo ? '' : ' · ' + esc(ST.config.defaultModel?.modelId || '未配置')}</option>` + (demo
+    qmodel: `<option value="">${antigravity ? 'Antigravity · 桌面默认模型' : '跟随默认' + (demo ? '' : ' · ' + esc(ST.config.defaultModel?.modelId || '未配置'))}</option>` + (demo
       ? displayModels.map((item, i) => `<option value="${esc(JSON.stringify(demoModelSelection(item, i)))}">${esc(demoModelLabel(item))}</option>`).join('')
-      : MODELS.flatMap(p => p.models.map(m =>
+      : MODELS.filter(p => (p.providerId === 'antigravity') === antigravity).flatMap(p => p.models.map(m =>
         `<option value="${esc(JSON.stringify({ providerId: p.providerId, modelId: m, reasoningLevel: ST.config.defaultModel?.reasoningLevel || 'high' }))}">${esc(p.providerName || p.providerId)} · ${esc(p.modelNames?.[m] || m)}</option>`)).join('')),
   };
   for (const [name, html] of Object.entries(options)) {
@@ -161,8 +166,9 @@ async function qSubmit(f, b, start = false) {
   try {
     const model = f.querySelector('[name=qmodel]').value;
     const variant = f.querySelector('[name=variant]').value;
+    const demo = f.querySelector('[name=executor]').value !== 'antigravity' && ST.config.demo?.enabled;
     let selectedModel = model ? JSON.parse(model) : null;
-    if (ST.config.demo?.enabled) selectedModel = cid ? f._submittedFields?.model ?? null : null;
+    if (demo) selectedModel = cid ? f._submittedFields?.model ?? null : null;
     else if (selectedModel?.providerId?.startsWith('demo:')) selectedModel = null;
     const fields = { boardId: b.id, title, desc, url, extra, executor: f.querySelector('[name=executor]').value,
       contest: f.querySelector('[name=contest]').value.trim(),
@@ -171,7 +177,7 @@ async function qSubmit(f, b, start = false) {
     if (!cid) {
       const created = await api('POST', '/api/challenges', fields);
       cid = created.challenge.id; f._createdChallenge = cid;
-      if (ST.config.demo?.enabled && model) demoModelSelections.set(cid, JSON.parse(model));
+      if (demo && model) demoModelSelections.set(cid, JSON.parse(model));
       if (created.dirWarning) toast(created.dirWarning, 'err');
       if (fields.model || fields.variantId) await api('PUT', '/api/challenges/' + cid, { model: fields.model, variantId: fields.variantId });
     }

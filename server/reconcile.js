@@ -1,7 +1,8 @@
 'use strict';
 // 启动对账、断线恢复、卡住回合校正
 // --- 启动对账与自愈 ---
-async function reconcile() {
+async function reconcile(client = zc) {
+  const zc = client;
   log('[reconcile] 开始对账', store.challenges.filter(c => c.sessionId).length, '张有会话的卡片');
   for (const c of store.challenges) {
     if (c.status === 'running' && !c.sessionId && !starting.has(c.id)) setStatus(c, 'draft', 'dispatch-failed', '启动时会话初始化未完成，请重新派发');
@@ -12,10 +13,10 @@ async function reconcile() {
   // 重启时运行中的回合标 interrupted(已验旗保留 solved);远程引擎支持 resume,续喂即可带着上下文恢复
   reconcileRemote();
   if (zc.desktop) {
-    nativeRecoveries++;
+    zc.recovering = true;
     try {
     for (const c of store.challenges) if (c.status === 'queued' && !queue.includes(c.id)) queue.push(c.id);
-    const jobs = store.challenges.filter(c => c.sessionId && (executorIdOf(c) === 'local' || c.remoteSession?.native)
+    const jobs = store.challenges.filter(c => c.sessionId && ownsNativeSession(client, c)
       && c.status !== 'draft' && !starting.has(c.id));
     // 在跑、排队和有后续指令在途的卡片先对账:历史题再多,也不让活着的回合排在它们后面等恢复跟踪
     const urgent = c => c.status === 'running' || c.status === 'queued' || ['sending', 'sent', 'uncertain'].includes(c.pendingAction?.status);
@@ -85,7 +86,7 @@ async function reconcile() {
       }
     }));
     store._reconciledAt = now();
-    } finally { nativeRecoveries--; pump(); }
+    } finally { zc.recovering = false; pump(); }
     return;
   }
   const jobs = store.challenges.filter(c => (c.status === 'running' || c.status === 'idle') && c.sessionId && executorIdOf(c) === 'local');
@@ -144,9 +145,10 @@ async function checkStaleRunning() {
   await Promise.all(Array.from({ length: Math.min(4, cards.length) }, async () => {
   while (next < cards.length) {
     const c = cards[next++];
+    const zc = desktopClientFor(c);
     const s = sessions.get(c.sessionId);
     if (c.status !== 'running' && !(['solved', 'review'].includes(c.status) && s?.turnOpen)) continue;
-    if (executorIdOf(c) !== 'local' && !c.remoteSession?.native) continue; // Headless process close is authoritative.
+    if (!isLocalExecutor(c) && !c.remoteSession?.native) continue; // Headless process close is authoritative.
     if (starting.has(c.id) || stopping.has(c.id)) continue;
     if (s && now() - s.seenEventAt <= 120000) continue;
     if (c._reconciledAt && now() - c._reconciledAt <= 120000) continue;

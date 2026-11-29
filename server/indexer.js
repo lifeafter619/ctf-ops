@@ -95,8 +95,9 @@ const indexer = {
     return undefined; // 设计§10:索引失败不影响会话本身
   },
   insertTask(c, sessionId, traceId, modelLabel, model = c.model || store.config.defaultModel) {
+    const zc = desktopClientFor(c);
     if (!zc.desktop && (c.nativeSession || c.remoteSession?.native)) return;
-    if (zc.desktop && (executorIdOf(c) === 'local' || c.remoteSession?.native)) { this.updateTask(c); return; }
+    if (zc.desktop && (isLocalExecutor(c) || c.remoteSession?.native)) { this.updateTask(c); return; }
     if (!sessionId || !sessionId.startsWith('sess_')) return;
     const wsKey = c.workspace || store.config.workspace;
     this._retry(() => {
@@ -132,9 +133,10 @@ const indexer = {
     }, 'INSERT');
   },
   updateTask(c) {
+    const zc = desktopClientFor(c);
     const sid = c.sessionId;
     if (!zc.desktop && (c.nativeSession || c.remoteSession?.native)) return;
-    if (zc.desktop && (executorIdOf(c) === 'local' || c.remoteSession?.native) && sid) {
+    if (zc.desktop && (isLocalExecutor(c) || c.remoteSession?.native) && sid) {
       c.nativeSession = true;
       // zcode writes the session row when its first turn starts; a rename sent earlier fails with
       // "Session not found after write". touchSession syncs the title on the first event instead.
@@ -181,9 +183,10 @@ const indexer = {
   },
   forgetNativeTitle(sid) { if (this._updates.get(sid)?.desktop) this._updates.delete(sid); },
   deleteTask(c) {
+    const zc = desktopClientFor(c);
     const sid = c.sessionId;
     if (c.nativeSession || c.remoteSession?.native) { this._updates.delete(sid); return; }
-    if (zc.desktop && (executorIdOf(c) === 'local' || c.remoteSession?.native)) { this._updates.delete(sid); return; }
+    if (zc.desktop && (isLocalExecutor(c) || c.remoteSession?.native)) { this._updates.delete(sid); return; }
     if (!sid || !sid.startsWith('sess_')) return;
     this._updates.delete(sid);
     this._retry(() => {

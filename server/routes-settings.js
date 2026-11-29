@@ -253,16 +253,21 @@ route('POST', /^\/api\/mcp\/install$/, async (req, res) => {
 // --- 渠道/模型清单(读 provider_config.json,不含密钥) ---
 route('GET', /^\/api\/models$/, async (req, res) => {
   try {
-    if (zc.desktop && !zc.down) {
-      const native = await zc.desktop.models({ workspacePath: store.config.workspace });
-      if (native.error) throw new Error(native.error.message);
-      const providers = (native.result?.providers || []).map(p => ({
+    const connected = [zc, ag].filter(client => client.desktop && !client.down);
+    if (connected.length) {
+      const results = await Promise.allSettled(connected.map(async client => {
+        const native = await client.desktop.models({ workspacePath: store.config.workspace });
+        if (native.error) throw new Error(native.error.message);
+        return (native.result?.providers || []).map(p => ({
         providerId: p.providerId, providerName: p.providerName || p.name || p.providerId,
         models: (p.models || []).map(m => typeof m === 'string' ? m : m.modelId),
         modelNames: Object.fromEntries((p.models || []).filter(m => typeof m === 'object').map(m => [m.modelId, m.modelName || m.name || m.modelId])),
         reasoningLevels: Object.fromEntries((p.models || []).filter(m => typeof m === 'object').map(m => [m.modelId, m.config?.optionSpecs?.reasoningLevel?.values || []])),
+        }));
       }));
-      return json(res, 200, { providers });
+      const providers = results.flatMap(r => r.status === 'fulfilled' ? r.value : []);
+      const error = results.filter(r => r.status === 'rejected').map(r => r.reason.message).join('; ');
+      return json(res, 200, { providers, ...(error ? { error } : {}) });
     }
     const raw = JSON.parse(fs.readFileSync(PROVIDER_CONFIG, 'utf8'));
     const cfgAll = raw.config || raw;

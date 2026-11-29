@@ -133,12 +133,14 @@ async function stateResponse(req, res, m, urlObj) {
       tokenMasked: cfg.token.slice(0, 4) + '…' + cfg.token.slice(-4) },
     executors: [
       { id: 'local', name: '本机 zcode', ok: !zc.down && zc.readiness?.ok === true, readiness: currentReadiness(zc), slots: cfg.maxConcurrent },
+      { id: 'antigravity', name: '本机 Antigravity', ok: !ag.down && ag.readiness?.ok === true, connected: !ag.down,
+        readiness: currentReadiness(ag), error: ag.error || '', slots: cfg.maxConcurrent },
       ...executorConfigs().map(e => { const ex = remoteExecutors.get(e.id), restartRequired = executorRestartRequired(e.id); return { id: e.id, name: `${e.user}@${e.host}:${e.port ?? 22}`, engines: e.engines,
         ok: !!ex && !ex.down && !restartRequired && (!e.engines.includes('zcode') || (!zc.down && ex.readiness?.ok === true)), restartRequired,
         sshOk: ex?.sshOk, readiness: currentReadiness(ex), engineStatus: ex?.engineStatus || {}, error: ex?.error || '', slots: Math.max(1, Number(e.maxSlots) || 1) }; }),
     ],
-    serverOk: !zc.down, linkToken: linkToken(),
-    serverError: zc.error || null,
+    serverOk: !zc.down || !ag.down, linkToken: linkToken(),
+    serverError: zc.down && ag.down ? zc.error || ag.error || null : null,
     nativeDesktop: !!zc.desktop,
     persistenceErrors: Object.values(store._errors),
     flagRegexWarnings: [...flagRegexWarnings.values()],
@@ -178,14 +180,19 @@ route('GET', /^\/api\/state$/, stateResponse);
 route('POST', /^\/api\/state$/, stateResponse);
 route('POST', /^\/api\/diagnostics$/, async (req, res) => {
   const local = await checkNativeReadiness();
+  const antigravity = await checkNativeReadiness({ executor: 'antigravity' });
   await Promise.all([...remoteExecutors.values()].map(ex => ex.probeAlive()));
-  json(res, 200, { ok: !zc.down && local.ok && executorConfigs().every(e => {
+  json(res, 200, { ok: (local.ok || antigravity.ok) && executorConfigs().every(e => {
     const ex = remoteExecutors.get(e.id);
     return ex && !ex.down && !executorRestartRequired(e.id) && (!e.engines.includes('zcode') || ex.readiness?.ok === true);
-  }), local });
+  }), local, antigravity });
 });
 
 route('POST', /^\/api\/executors\/([A-Za-z0-9_-]{1,32})\/probe$/, async (req, res, m) => {
+  if (['local', 'antigravity'].includes(m[1])) {
+    const readiness = await checkNativeReadiness({ executor: m[1] });
+    return json(res, 200, { ok: readiness.ok, readiness });
+  }
   const cfg = executorConfig(m[1]);
   if (cfg && !activeRemoteEngines(cfg).length) throw httpError(503, '自建 SSH Claude/Codex 已暂停，不执行探活');
   const ex = remoteExecutors.get(m[1]); if (!ex) throw httpError(404, '执行器未启用，请保存配置并重启后检测');
@@ -303,7 +310,7 @@ route('GET', /^\/api\/challenges\/(c_[0-9a-f]+)\/messages$/, async (req, res, m)
   if (turnActive(c)) throw httpError(409, '回合运行中，保留实时内容');
   const sid = c.sessionId, stream = sessions.get(sid);
   const log = stream ? { streamId: stream.streamId, logOffset: stream.rb.total } : diskLogTailCached(c);
-  const response = await zc.req('session/messages', { sessionId: sid, limit: 200 });
+  const response = await desktopClientFor(c).req('session/messages', { sessionId: sid, limit: 200 });
   if (response.error) throw httpError(502, response.error.message || '无法读取消息历史');
   const currentLog = stream ? { streamId: stream.streamId, logOffset: stream.rb.total } : diskLogTailCached(c);
   if (turnActive(c) || c.sessionId !== sid || challengeById(c.id) !== c || sessions.get(sid) !== stream
@@ -389,7 +396,7 @@ route('PUT', /^\/api\/challenges\/(c_[0-9a-f]+)$/, async (req, res, m) => {
       renamedFrom = challengeDir(c);
       try { if (exists) fs.renameSync(challengeDir(c), newPath); else fs.mkdirSync(newPath, { recursive: true }); }
       catch (e) { throw httpError(500, '目录改名失败: ' + e.message); }
-      if (c.sessionId && executorIdOf(c) === 'local') c.sessionDir ||= c.dir;
+      if (c.sessionId && isLocalExecutor(c)) c.sessionDir ||= c.dir;
       for (const a of c.attachments) a.diskPath = path.relative(ROOT, path.join(newPath, path.basename(a.diskPath)));
       c.dir = newDir;
     }
@@ -467,9 +474,9 @@ route('GET', /^\/api\/challenges\/(c_[0-9a-f]+)\/output$/, (req, res, m, urlObj)
 // 派发提示词预览:改完模板、变体、描述或靶机后,不派发就能核对解题 Agent 会收到的首条消息
 route('GET', /^\/api\/challenges\/(c_[0-9a-f]+)\/prompt$/, async (req, res, m) => {
   const c = challengeById(m[1]); if (!c) throw httpError(404, '题目不存在');
-  const ex = executorIdOf(c) === 'local' ? zc : remoteExecutors.get(executorIdOf(c));
+  const ex = isLocalExecutor(c) ? desktopClientFor(c) : remoteExecutors.get(executorIdOf(c));
   if (!ex) throw httpError(503, `执行器 ${executorIdOf(c)} 不可用，无法生成提示词`);
-  json(res, 200, { prompt: ex === zc ? renderPrompt(c) : renderPrompt(c, remotePromptCtx(ex, c)) + REMOTE_PROMPT_APPENDIX });
+  json(res, 200, { prompt: isLocalExecutor(c) ? renderPrompt(c) : renderPrompt(c, remotePromptCtx(ex, c)) + REMOTE_PROMPT_APPENDIX });
 });
 route('GET', /^\/api\/challenges\/(c_[0-9a-f]+)\/log$/, async (req, res, m) => {
   const c = challengeById(m[1]); if (!c) throw httpError(404, '题目不存在');
@@ -525,7 +532,7 @@ route('DELETE', /^\/api\/challenges\/(c_[0-9a-f]+)$/, async (req, res, m, urlObj
   if (!store._save('challenges.json', remaining)) throw httpError(507, '删除状态保存失败，题目与目录均已保留；请检查磁盘后重试');
   const qi = queue.indexOf(c.id); if (qi >= 0) queue.splice(qi, 1);
   indexer.deleteTask(c);
-  zc.desktop?.forget?.(c.sessionId)?.catch(error => log('[zc] 订阅清理失败:', error.message));
+  desktopClientFor(c).desktop?.forget?.(c.sessionId)?.catch(error => log('[zc] 订阅清理失败:', error.message));
   for (const [sid, s] of sessions) if (s.challengeId === c.id) sessions.delete(sid);
   deleteLogTailCache(c.id);
   store.challenges = remaining;

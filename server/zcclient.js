@@ -34,7 +34,8 @@ function appServerEnv(cli) {
   return env;
 }
 class ZcClient {
-  constructor() {
+  constructor(kind = 'zcode') {
+    this.kind = kind;
     this.proc = null; this.pending = new Map(); this.nextId = 1;
     this.notifyHandler = null; this.down = true; this.wantUp = false;
     this._backoff = 2000; this._buf = '';
@@ -51,33 +52,34 @@ class ZcClient {
     this.connecting = true;
     let desktop;
     try {
-      const { DesktopClient } = require(path.join(ROOT, 'desktop-client.cjs'));
+      const { DesktopClient } = require(path.join(ROOT, this.kind === 'antigravity' ? 'antigravity-client.cjs' : 'desktop-client.cjs'));
       desktop = new DesktopClient({
         onNotification: event => this.notifyHandler?.(event),
         onClose: () => {
           if (this.desktop !== desktop) return;
           this.desktop = null; this.down = true;
-          pauseNativeSessions();
-          this.error = 'zcode 桌面连接已断开；原生会话没有被终止';
+          pauseNativeSessions(this);
+          this.error = `${this.kind} 桌面连接已断开；原生会话没有被终止`;
           sseSend({ type: 'refresh' }); this._retryDesktop();
         },
       });
       await desktop.connect();
       if (!this.wantUp) { desktop.close(); return; }
       this.desktop = desktop; this.down = false; this.error = null; this._backoff = 2000;
-      log('[zc] 已连接 zcode 桌面原生会话服务');
-      await checkNativeReadiness();
+      log(`[${this.kind}] 已连接桌面原生会话服务`);
+      await checkNativeReadiness({ executor: this.kind === 'antigravity' ? 'antigravity' : 'local' });
       if (this.desktop !== desktop) return; // Closed meanwhile: onClose has scheduled the retry; reconciling now would mark live sessions lost.
-      for (const ex of remoteExecutors.values()) ex.probeAlive();
-      for (const c of store.challenges) if (c.sessionId && (executorIdOf(c) === 'local' || c.remoteSession?.native)) {
+      if (this.kind === 'zcode') for (const ex of remoteExecutors.values()) ex.probeAlive();
+      for (const c of store.challenges) if (c.sessionId && ownsNativeSession(this, c)) {
         try { desktop.workspaces.set(c.sessionId, nativeWorkspace(c)); }
         catch (error) { log('[zc] 原生项目待恢复:', c.id, error.message); }
       }
       sseSend({ type: 'refresh' });
-      await reconcile(); pump();
+      await reconcile(this); pump();
     } catch (error) {
       desktop?.close(); this.down = true;
-      const message = '无法连接 zcode 桌面：请完成当前工作并正常退出 zcode，再双击「启动控制台.cmd」。原始原因：' + String(error.message).split(/\r?\n/)[0].slice(0, 240);
+      const launcher = this.kind === 'antigravity' ? '启动Antigravity控制台.cmd' : '启动控制台.cmd';
+      const message = `无法连接 ${this.kind} 桌面：请完成当前工作并正常退出该桌面，再双击「${launcher}」。原始原因：` + String(error.message).split(/\r?\n/)[0].slice(0, 240);
       // A repeated identical failure changes nothing the page shows: log and broadcast only a new reason.
       if (this.error !== message) {
         logFailure('桌面接入失败（详情见 data/console-errors.log）', error);
@@ -175,7 +177,35 @@ class ZcClient {
       const c = params?.sessionId && challengeBySession(params.sessionId);
       const workspace = params?.workspace || this.desktop.workspaces.get(params?.sessionId)
         || (c ? nativeWorkspace(c) : { workspacePath: store.config.workspace });
-      return this.desktop.request(method, params, workspace, timeoutMs);
+      if (this.kind === 'antigravity' && method === 'session/stop' && c) {
+        const sid = c.sessionId, awaiting = c.nativeCursor?.awaiting;
+        const result = await this.desktop.request(method, params, workspace, timeoutMs);
+        if (!result.error && c.sessionId === sid && c.nativeCursor?.awaiting === awaiting) {
+          c.nativeCursor = { ...c.nativeCursor, awaiting: null, active: false }; saveChallenges();
+        }
+        return result;
+      }
+      if (this.kind !== 'antigravity' || method !== 'session/send' || !c)
+        return this.desktop.request(method, params, workspace, timeoutMs);
+      if (c.nativeCursor?.awaiting) throw httpError(409, '上一条输入尚未确认，请先核对桌面或停止回合', { code: -32010 });
+      flushLogBuf(c);
+      if (sessions.get(c.sessionId)?.logBuf) throw httpError(507, '无法保存已有输出，本次输入尚未发送');
+      const previous = c.nativeCursor, inputId = params.inputId || crypto.randomUUID();
+      c.nativeCursor = { ...(previous || { offset: 0, steps: {} }), awaiting: inputId, active: true };
+      if (!store._save('challenges.json', store.challenges)) {
+        c.nativeCursor = previous;
+        throw httpError(507, '无法保存待发送输入身份，本次请求尚未发送');
+      }
+      try {
+        const result = await this.desktop.request(method, { ...params, inputId }, workspace, timeoutMs);
+        if (result.error) throw Object.assign(new Error(result.error.message), result.error);
+        return result;
+      } catch (error) {
+        if (!['TIMEOUT', 'PROC_DOWN', 'CDP_ERROR', 'WRITE'].includes(error.code) && c.nativeCursor?.awaiting === inputId) {
+          c.nativeCursor = { ...c.nativeCursor, awaiting: null }; saveChallenges();
+        }
+        throw error;
+      }
     }
     return new Promise((resolve, reject) => {
       if (this.down || !this.proc) return reject({ code: 'PROC_DOWN', message: 'app-server 未运行' });
@@ -191,13 +221,18 @@ class ZcClient {
   }
   async subscribe(sessionId, refresh = false) {
     // refresh: a resumed runtime lost its event delivery, so the desktop listener must be recreated.
-    const r = await this.req('session/subscribe', { sessionId, deliveryKind: 'desktop-continuous', ...(refresh && this.desktop ? { refresh: true } : {}) }, 15000);
+    const cursor = this.kind === 'antigravity' ? challengeBySession(sessionId)?.nativeCursor : undefined;
+    const r = await this.req('session/subscribe', { sessionId, deliveryKind: 'desktop-continuous', ...(cursor ? { cursor } : {}), ...(refresh && this.desktop ? { refresh: true } : {}) }, 15000);
     if (r.error) throw Object.assign(new Error(r.error.message || '会话订阅失败'), { code: r.error.code });
     return r;
   }
 }
 
 const zc = new ZcClient();
+const ag = new ZcClient('antigravity');
+const desktopClientFor = c => c?.executor === 'antigravity' ? ag : zc;
+const isLocalExecutor = c => !c.executor || ['local', 'antigravity'].includes(c.executor);
+const ownsNativeSession = (client, c) => desktopClientFor(c) === client && (isLocalExecutor(c) || c.remoteSession?.native);
 
 // 上一个 console.js 被强杀时,app-server 子进程会沦为孤儿(Windows 不随父死):
 // 启动前按 pid 文件清理,且校验目标命令行确属 zcode.cjs 才杀,防 PID 复用误伤。

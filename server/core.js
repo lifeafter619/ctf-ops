@@ -220,7 +220,7 @@ const store = {
       restoreWorkflow(c);
     }
     // 老数据回填执行器归属:未标或指向已删除执行器配置的统一回落 local(派发时会再校验)
-    for (const c of this.challenges) if (c.executor !== 'local' && !this.config.executors.some(e => e.id === c.executor)) {
+    for (const c of this.challenges) if (!isLocalExecutor(c) && !this.config.executors.some(e => e.id === c.executor)) {
       if (c.executor) {
         c.engine = null; c.sessionId = null; c.remoteSession = null; c.nativeSession = false;
         c.status = c.flag ? 'solved' : 'draft';
@@ -263,7 +263,9 @@ const store = {
   },
 };
 
-const requestModel = c => store.config.demo?.enabled ? store.config.defaultModel : c.model || store.config.defaultModel;
+const requestModel = c => c.executor === 'antigravity' ? c.model || { providerId: 'antigravity', modelId: 'default' }
+  : store.config.demo?.enabled ? store.config.defaultModel : c.model || store.config.defaultModel;
+const requestMode = c => c.executor === 'antigravity' ? 'desktop' : c.mode || 'yolo';
 
 const boardById = id => store.boards.find(b => b.id === id);
 const challengeById = id => store.challenges.find(c => c.id === id);

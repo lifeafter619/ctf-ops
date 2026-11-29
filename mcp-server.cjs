@@ -247,7 +247,7 @@ let pushChain = Promise.resolve();
 const pushChallenge = a => pushChain = pushChain.catch(() => {}).then(() => pushChallengeNow(a));
 
 const TOOLS = [
-  { name: 'list_models', description: '可用模型渠道、模型与推理等级，供 push_challenge / dispatch_challenge 指定会话模型和思考强度。不指定则用控制台默认模型。',
+  { name: 'list_models', description: '可用模型渠道、模型与推理等级。Antigravity 任务使用 providerId=antigravity，不指定模型则用其桌面默认；其他执行器使用控制台默认模型。',
     inputSchema: { type: 'object', properties: {} },
     async run() {
       const { providers } = await api('GET', '/api/models');
@@ -429,8 +429,8 @@ const TOOLS = [
       contest: { type: 'string', description: '改归属比赛；空字符串 = 未分组' }, platformId: PUSH_PROPS.platformId,
       board: { type: 'string', description: '板块 id 或名称（转移板块会清空变体）' },
       target: PUSH_PROPS.target, extra: PUSH_PROPS.extra,
-      mode: { type: 'string', description: 'yolo 无人值守 / build 确认 / plan 只读' }, variantId: { type: 'string', description: '提示词变体 id（见 get_templates）；空字符串恢复默认' },
-      executor: { type: 'string', description: '执行器 id，见 get_status' }, ...MODEL_PROPS,
+      mode: { type: 'string', description: 'ZCode: yolo 无人值守 / build 确认 / plan 只读。Antigravity 始终跟随桌面权限，忽略此项。' }, variantId: { type: 'string', description: '提示词变体 id（见 get_templates）；空字符串恢复默认' },
+      executor: { type: 'string', description: '执行器 id：local 为 ZCode，antigravity 为 Antigravity，其他见 get_status' }, ...MODEL_PROPS,
       resetModel: { type: 'boolean', description: 'true：改回控制台默认模型' },
       clearAlert: { type: 'boolean', description: 'true：清除该题的提醒（list_challenges 里的 alert）' },
       message: { type: 'string', description: '改完后续喂给解题 Agent 的话（如新提示、新靶机地址）；发送失败不影响已保存的修改，结果见返回的 message' },

@@ -20,9 +20,9 @@
 ## Native desktop support
 
 - [x] Research official Antigravity/ZCode plugin capabilities and confirm shipped versions; document independent-session control versus UI/skill packaging.
-- [ ] Verify Antigravity discovery, native session creation, followup, stop, model selection, event transport and reconnect using an isolated smoke workspace.
-- [ ] Create a feature branch only after the repair checks pass. Implement the smallest complete adapter and expose its availability in the existing UI/API/MCP routing.
-- [ ] Add offline transport/lifecycle tests and browser selection checks; run the existing suite.
-- [ ] Document installation, limitations, evidence and plugin recommendation.
+- [x] Verify Antigravity discovery, native session creation, followup, stop, model selection, event transport and reconnect using isolated smoke workspaces on installed 2.36.0; both explicit and advertised default model paths passed.
+- [x] Create `feat/antigravity-desktop` from repair commit `647e2c6`. Implement the adapter and expose its availability in existing UI/API/MCP routing.
+- [x] Add offline transport/lifecycle tests and browser selection checks; 658 offline cases passed, including lost acknowledgements, durable receipts, checkpoint ordering, final stop output, native workspace matching and completed-during-disconnect recovery.
+- [x] Document installation, limitations, evidence and plugin recommendation in `docs/desktop-support.md`; generated both local MCP plugin bundles and verified their stdio handshake/tool discovery. Official plugin CLI validation and desktop installation were not performed because `agy` is unavailable and plugin installation is outside this implementation's acceptance scope.
 
 Existing CTF `tasks/`, runtime `data/`, unrelated worktrees and desktop credentials are outside the audit fixture scope. Real native smoke tests must use a separate workspace and disclose any unverified behavior. No claim of universal absence of bugs is possible.

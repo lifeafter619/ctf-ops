@@ -65,7 +65,7 @@ Object.assign(context, {
   },
 });
 const logs = vm.runInContext(source.slice(source.indexOf('const LOG_PENDING_CAP'), source.indexOf('function appendDelta'))
-  + source.slice(source.indexOf('function flushLogBuf'), source.indexOf('function flushAllLogs'))
+  + source.slice(source.indexOf('function persistNativeCursor'), source.indexOf('function flushAllLogs'))
   + '\n({ bufferLog, flushLogBuf, sessions })', context);
 const challenge = { id: 'c_memory', sessionId: 'sess_memory' };
 function logState() {

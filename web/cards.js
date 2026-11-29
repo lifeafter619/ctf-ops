@@ -172,9 +172,9 @@ function buildCard(c) {
   project.querySelector('[name=eng]').onchange = e => saveField(c, { engine: e.target.value });
   // 模型下拉懒加载:点开/聚焦时才填完整列表,平时只有当前项
   const cmodel = disp.querySelector('[name=cmodel]');
-  const fillOnUse = () => fillModelSelect(cmodel, ST.config.demo?.enabled
+  const fillOnUse = () => fillModelSelect(cmodel, editedValue(c, 'executor', c.executor) !== 'antigravity' && ST.config.demo?.enabled
     ? demoModelSelections.get(c.id) || (ST.config.demo.models?.length ? demoModelSelection(ST.config.demo.models[0], 0) : null)
-    : editedValue(c, 'model', c.model));
+    : editedValue(c, 'model', c.model), editedValue(c, 'executor', c.executor || 'local'));
   cmodel.addEventListener('focus', fillOnUse); cmodel.addEventListener('mousedown', fillOnUse);
   cmodel.onchange = () => saveModelOverride(c, card);
   detail.querySelector('[name=mr]').onchange = () => saveModelOverride(c, card);
@@ -292,7 +292,7 @@ async function writeField(c, patch, submitted) {
     if (keys.has('title')) { keys.add('dir'); keys.add('sessionDir'); keys.add('attachments'); keys.add('projectPath'); }
     if (keys.has('boardId')) keys.add('variantId');
     if (keys.has('executor') || keys.has('engine'))
-      for (const key of ['engine', 'status', 'sessionId', 'remoteSession', 'flag', 'wpFed', 'executionPaused', 'projectPath']) keys.add(key);
+      for (const key of ['engine', 'model', 'status', 'sessionId', 'remoteSession', 'flag', 'wpFed', 'executionPaused', 'projectPath']) keys.add(key);
     for (const key of keys) edits.set(key, { revision, value: c[key] });
     savedEdits.set(c.id, edits);
     const drafts = unsavedEdits.get(c.id);
@@ -304,7 +304,7 @@ async function writeField(c, patch, submitted) {
 }
 function saveModelOverride(c, card) {
   const value = card.querySelector('[name=cmodel]').value, reasoningLevel = card.querySelector('[name=mr]').value;
-  if (ST.config.demo?.enabled) {
+  if (c.executor !== 'antigravity' && ST.config.demo?.enabled) {
     const selection = value ? JSON.parse(value) : null;
     if (demoModelIndex(selection) >= 0) demoModelSelections.set(c.id, selection); else demoModelSelections.delete(c.id);
     syncCards(); return;
@@ -327,7 +327,7 @@ async function uploadFiles(c, files) {
         if (result?.duplicateOf) toast(`「${f.name}」与已上传的「${result.duplicateOf}」内容相同，清单已保留两份；确认无用可删除其一`, 'warn');
       } catch (e) { failed.push(f); toast(f.name + ' 上传失败: ' + e.message, 'err'); }
     }));
-    if (batch.length > failed.length) toast(`已上传 ${batch.length - failed.length} 个附件到「${c.title}」${c.executor && c.executor !== 'local' ? '，远端已校验' : ''}`, 'ok');
+    if (batch.length > failed.length) toast(`已上传 ${batch.length - failed.length} 个附件到「${c.title}」${c.executor && !['local', 'antigravity'].includes(c.executor) ? '，远端已校验' : ''}`, 'ok');
     const retained = (failedUploads.get(c.id) || []).filter(file => !batch.includes(file)).concat(failed);
     if (retained.length && ST.challenges.includes(c)) failedUploads.set(c.id, retained); else failedUploads.delete(c.id);
   } finally {
@@ -370,7 +370,7 @@ async function doDispatch(c, reveal = true) {
     if (go) { go.disabled = false; refreshCardShell(c); }
   }
 }
-const continuationBlocked = c => (c.archived ? '题目已归档，请恢复后继续' : '') || c.executionPaused || ((!c.executor || c.executor === 'local') && c.sessionDir && c.sessionDir !== c.dir ? '题目录已改名，请重新派发' : '');
+const continuationBlocked = c => (c.archived ? '题目已归档，请恢复后继续' : '') || c.executionPaused || ((!c.executor || ['local', 'antigravity'].includes(c.executor)) && c.sessionDir && c.sessionDir !== c.dir ? '题目录已改名，请重新派发' : '');
 const canFeed = c => !continuationBlocked(c) && !c.turnActive && !['draft', 'queued', 'running'].includes(c.status)
   && (c.status !== 'interrupted' || !!(c.executor && c.executor !== 'local' && c.remoteSession?.id));
 // 运行中也能输入:发送 = 先中断当前回合,再在同一会话发新指令
@@ -546,12 +546,15 @@ function refreshCardShell(c) {
   updateBeat(c, card);
   const desc = detail.querySelector('[name=desc]');
   if (document.activeElement !== desc) desc.value = editedValue(c, 'desc', c.desc || '');
-  if (document.activeElement !== card.querySelector('[name=mode]')) card.querySelector('[name=mode]').value = editedValue(c, 'mode', c.mode || 'yolo');
+  const modeSelect = card.querySelector('[name=mode]'), antigravity = editedValue(c, 'executor', c.executor) === 'antigravity';
+  if (antigravity && !modeSelect.querySelector('[value=desktop]')) modeSelect.add(new Option('跟随 Antigravity 桌面权限', 'desktop'));
+  if (document.activeElement !== modeSelect) modeSelect.value = antigravity ? 'desktop' : editedValue(c, 'mode', c.mode || 'yolo');
+  modeSelect.disabled = antigravity;
   // 执行器/引擎选择(远程执行器配置变化时重建选项;回合/排队中禁用)
   const exSel = card.querySelector('[name=ex]'), engSel = card.querySelector('[name=eng]');
   const exCfgs = ST.config.executors || [];
   const curEx = editedValue(c, 'executor', c.executor || 'local');
-  const unavailable = curEx !== 'local' && !exCfgs.some(e => e.id === curEx);
+  const unavailable = !['local', 'antigravity'].includes(curEx) && !exCfgs.some(e => e.id === curEx);
   const exOptions = JSON.stringify([curEx, ...exCfgs.map(e => [e.id, e.engines])]);
   if (exSel.dataset.options !== exOptions) {
     exSel.dataset.options = exOptions;
@@ -670,7 +673,7 @@ function refreshCardShell(c) {
     uploadState.dataset.sig = uploadSig;
     uploadState.replaceChildren(); uploadState.hidden = !pendingUploads.has(c.id) && !c.uploadProgress && !c.pendingUploads?.length && !failed.length && !c.attachmentSyncError;
     if (c.uploadProgress) uploadState.textContent = uploadProgressText(c.uploadProgress);
-    else if (pendingUploads.has(c.id)) uploadState.textContent = c.executor && c.executor !== 'local' ? '正在上传并校验远端附件，请等待完成…' : '附件上传中，请等待全部完成…';
+    else if (pendingUploads.has(c.id)) uploadState.textContent = c.executor && !['local', 'antigravity'].includes(c.executor) ? '正在上传并校验远端附件，请等待完成…' : '附件上传中，请等待全部完成…';
     else if (failed.length) {
       const retry = el('button', 'btn ghost', '重试上传'); retry.name = 'retry-upload';
       retry.onclick = () => uploadFiles(c, failedUploads.get(c.id));
@@ -883,15 +886,17 @@ function fillReasoningSelect(select, model) {
   select.value = level;
 }
 function modelName(m) {
-  if (ST.config.demo?.enabled) return demoModelName(m) || (ST.config.demo.models?.[0] ? demoModelLabel(ST.config.demo.models[0]) : '跟随默认模型');
+  if (m?.providerId !== 'antigravity' && ST.config.demo?.enabled) return demoModelName(m) || (ST.config.demo.models?.[0] ? demoModelLabel(ST.config.demo.models[0]) : '跟随默认模型');
   if (!m) return '默认 · ' + (ST.config.defaultModel?.modelId || '未配置');
   return MODELS.find(p => p.providerId === m.providerId)?.modelNames?.[m.modelId] || m.modelId;
 }
 // 卡片平时只放当前模型一项:题数 × 模型数的 option 节点常驻 DOM 很浪费,点开时由 fillModelSelect 补全
 function fillModelControls(c, card) {
   const select = card.querySelector('[name=cmodel]'), mr = card.querySelector('[name=mr]');
-  const displayModels = ST.config.demo?.models || [];
-  const model = ST.config.demo?.enabled
+  const executor = editedValue(c, 'executor', c.executor || 'local');
+  const demo = executor !== 'antigravity' && ST.config.demo?.enabled, displayModels = ST.config.demo?.models || [];
+  if (select.dataset.executor !== executor) { delete select.dataset.full; select.dataset.executor = executor; }
+  const model = demo
     ? demoModelSelections.get(c.id) || (displayModels.length ? demoModelSelection(displayModels[0], 0) : null)
     : editedValue(c, 'model', c.model), value = modelKey(model);
   if (document.activeElement !== select) {
@@ -902,19 +907,24 @@ function fillModelControls(c, card) {
     } else if (![...select.options].some(option => option.value === value)) select.add(new Option(modelName(model), value));
     if (select.dataset.full === String(modelsVersion) && select.options[0].textContent !== modelName(null)) select.options[0].textContent = modelName(null);
     select.dataset.value = value; select.value = value;
-    select.title = ST.config.demo?.enabled ? '展示模型：' + modelName(model) + '（实际请求使用默认模型）'
+    select.title = demo ? '展示模型：' + modelName(model) + '（实际请求使用默认模型）'
       : '派发和续喂使用的模型：' + modelName(model);
   }
-  if (document.activeElement !== mr) fillReasoningSelect(mr, ST.config.demo?.enabled ? ST.config.defaultModel
+  if (document.activeElement !== mr) fillReasoningSelect(mr, demo ? ST.config.defaultModel
     : { ...(model || ST.config.defaultModel), reasoningLevel: model?.reasoningLevel || ST.config.defaultModel?.reasoningLevel || 'high' });
-  mr.disabled = ST.config.demo?.enabled || !model;
+  if (executor === 'antigravity' && !model) {
+    select.options[0].textContent = 'Antigravity · 桌面默认模型';
+    select.title = '使用 Antigravity 桌面的默认模型';
+  }
+  mr.disabled = executor === 'antigravity' || demo || !model;
 }
-function fillModelSelect(select, model) {
-  if (select.dataset.full === String(modelsVersion)) return;
-  const value = modelKey(model), options = [new Option(modelName(null), '')];
-  if (ST.config.demo?.enabled) for (const [index, item] of (ST.config.demo.models || []).entries())
+function fillModelSelect(select, model, executor = 'local') {
+  if (select.dataset.full === String(modelsVersion) && select.dataset.executor === executor) return;
+  select.dataset.executor = executor;
+  const value = modelKey(model), options = [new Option(executor === 'antigravity' ? 'Antigravity · 桌面默认模型' : modelName(null), '')];
+  if (executor !== 'antigravity' && ST.config.demo?.enabled) for (const [index, item] of (ST.config.demo.models || []).entries())
     options.push(new Option(demoModelLabel(item), modelKey(demoModelSelection(item, index))));
-  else for (const p of MODELS) for (const m of p.models)
+  else for (const p of MODELS.filter(p => (p.providerId === 'antigravity') === (executor === 'antigravity'))) for (const m of p.models)
     options.push(new Option(`${p.providerName || p.providerId} · ${p.modelNames?.[m] || m}`, modelKey({ providerId: p.providerId, modelId: m })));
   if (value && !options.some(option => option.value === value)) options.push(new Option(modelName(model), value));
   select.replaceChildren(...options); select.value = value; select.dataset.full = String(modelsVersion);

@@ -1,6 +1,6 @@
-# CTF OPS —— zcode 调度台
+# CTF OPS —— 桌面 Agent 调度台
 
-拿到 CTF 题目后，用最快的路径把题目信息分发给 zcode Agent 开跑，并在同一个页面里实时指挥。
+拿到 CTF 题目后，把题目信息分发给 ZCode 或 Antigravity 桌面 Agent 开跑，并在同一个页面里实时指挥。
 
 ```
 浏览器（console.html + web/ · 原生 JS 单页）
@@ -8,6 +8,7 @@
    ▼
 console.js → server/（Node ≥ 24，零 npm 依赖，监听 0.0.0.0:7891）
    ├─ desktop-client：经本机调试端口连接 zcode 原生会话服务
+   ├─ antigravity-client：连接 Antigravity 桌面原生会话，独立模型与并发池
    ├─ 原生会话与任务服务：保存对话、工具历史并同步标题
    ├─ upload：附件流式落盘 tasks/<题名>/
    └─ zcode 远程项目：通过桌面已打开的远程项目服务派发，SSH 同步题目文件
@@ -23,7 +24,9 @@ powershell -NoProfile -File start-console.ps1  # 或双击「启动控制台.cmd
 2. **前置**：zcode 桌面版已登录；启动器会启用仅本机的 `9231` 调试端口。若桌面版已经在运行但未启用该端口，完成当前工作并退出后重新运行启动器。
 3. **用起来**：在 CTF 平台逐条复制题名、描述、提示、靶机，回到左侧录入台逐条 `Ctrl+V`（粘贴后光标自动跳下一栏），附件拖到页面任意空白处 → `Enter` 创建并开跑 → 右侧题目列表实时显示输出，人工确认候选 flag（可一键复制去平台提交）。
 
-当前以本机 zcode 为默认，保留 zcode 原生 remote 项目。自建 SSH Claude/Codex 的选择入口、派发、续喂、后台调度和探活已暂停；代码、旧配置和历史记录保留，保存设置不会删除它们。更新代码后重启控制台生效。
+当前以本机 zcode 为默认，保留 zcode 原生 remote 项目。Antigravity 用户可双击「启动Antigravity控制台.cmd」，在项目选择中切换到「本机 Antigravity」；同时启用两端可使用 `start-console.ps1 -Desktop both`。接入方式、插件包、实测范围与版本限制见 [桌面支持](docs/desktop-support.md)。
+
+自建 SSH Claude/Codex 的选择入口、派发、续喂、后台调度和探活已暂停；代码、旧配置和历史记录保留，保存设置不会删除它们。更新代码后重启控制台生效。
 
 完整操作说明（配置项、批量录入、靶机受限工作流、故障排查）见 **[操作手册](docs/usage.md)**。
 
@@ -107,9 +110,10 @@ probe/            已验证探针（事件捕获/SQLite 写库/API 冒烟/E2E/�
 | [docs/remote-executors.md](docs/remote-executors.md) | **远程执行器**：SSH + Claude Code/Codex 接入、部署清单、协议形状、故障排查 |
 | [docs/console-design.md](docs/console-design.md) | 最初设计蓝图（含实现时确认的协议细节） |
 | [docs/zcode-integration.md](docs/zcode-integration.md) | app-server 协议、远程身份、桌面恢复条件与验证范围 |
+| [docs/desktop-support.md](docs/desktop-support.md) | Antigravity 启动、双桌面路由、插件方案与原生验证范围 |
 | [docs/agent-brain.md](docs/agent-brain.md) | brain/ 从旧框架移植的映射与接入机制 |
 
-> 开发过程中的历轮审计记录、实施计划与环境盘点已从发布树中移除，仍可在 git 历史（`docs/audit-*.md`、`docs/superpowers/` 等路径）中查阅。
+> 本轮审计见 [2026-11-29 审计记录](docs/audit-2026-11-29.md)；更早的审计和计划可在 git 历史中查阅。
 
 ## 回归验证（probe）
 
@@ -145,6 +149,7 @@ node probe/stream-load-check.cjs
 | 脚本 | 用途 |
 |---|---|
 | `native-session-check.cjs` | 独立目录中调用一次真实 Start Plan 回合，核验工具结果、输入回执、新连接恢复及准备/确认/首字耗时；使用独立订阅，可与控制台并存 |
+| `antigravity-native-check.cjs` | 独立目录中验证 Antigravity 模型、工作目录、同会话续喂、重连、输出去重和停止；调用真实模型 |
 | `capture-sub2.cjs` | 带 deliveryKind 的事件订阅与文本增量捕获 |
 | `brain-load-test.cjs` | 验证会话自动加载根规则，调用一次真实模型回合 |
 | `model-probe.cjs` | 捕获运行时模型及推理等级清单 |

@@ -104,6 +104,7 @@ function harness(t, options = {}) {
     return c;
   };
   app.root = root;
+  app.context = context;
   app.intervals = intervals;
   t.after(async () => {
     for (const timer of timers) clearTimeout(timer);
@@ -837,8 +838,9 @@ test('diagnostics distinguish SSH access from native remote project readiness wi
   let response = await api(app, 'POST', '/api/diagnostics', {});
   assert.equal(response.body.ok, false);
   let state = (await api(app, 'GET', '/api/state')).body;
-  assert.equal(state.executors[1].sshOk, true); assert.equal(state.executors[1].ok, false);
-  assert.match(state.executors[1].readiness.msg, /Native project/);
+  const remote = state.executors.find(ex => ex.id === cfg.id);
+  assert.equal(remote.sshOk, true); assert.equal(remote.ok, false);
+  assert.match(remote.readiness.msg, /Native project/);
   available = true;
   response = await api(app, 'POST', '/api/diagnostics', {});
   assert.equal(response.body.ok, true);
@@ -875,7 +877,7 @@ test('saved remote changes cannot pass diagnostics against the old running confi
   assert.equal((await api(app, 'POST', '/api/diagnostics', {})).body.ok, true);
   assert.equal((await api(app, 'PUT', '/api/config', { executors: [{ ...cfg, host: 'new.example.test' }] })).status, 200);
   assert.equal((await api(app, 'POST', '/api/diagnostics', {})).body.ok, false);
-  const remote = (await api(app, 'GET', '/api/state')).body.executors[1];
+  const remote = (await api(app, 'GET', '/api/state')).body.executors.find(ex => ex.id === cfg.id);
   assert.equal(remote.restartRequired, true); assert.equal(remote.ok, false);
   const c = app.add('pending-remote-config'); c.executor = cfg.id;
   await assert.rejects(app.dispatchChallenge(c, true), /重启/);
@@ -7361,4 +7363,135 @@ test('native recovery persists completion of an already-finished writeup turn', 
 test('an unparseable request target is a client error, not a logged failure', async t => {
   const app = harness(t);
   assert.equal((await api(app, 'GET', '//')).status, 400);
+});
+
+test('Antigravity dispatch, feed and stop remain on their owning desktop', async t => {
+  const app = harness(t), c = app.add('Antigravity fixture');
+  const ag = vm.runInContext('ag', app.context);
+  c.executor = 'antigravity'; c.model = { providerId: 'antigravity', modelId: 'test-model' };
+  const calls = [];
+  ag.down = false; ag.desktop = { workspaces: new Map(), subscribed: new Set(), forget: async () => {} };
+  ag.req = async (method, params) => {
+    calls.push([method, params]);
+    return { result: method === 'workspace/check' ? { ok: true } : method === 'session/create'
+      ? { session: { sessionId: 'ag:fixture' } } : { session: { status: 'idle' } } };
+  };
+  app.zc.req = async () => { throw new Error('Wrong desktop'); };
+  app.zc.down = true;
+  await app.dispatchChallenge(c, true);
+  assert.equal(c.sessionId, 'ag:fixture'); assert.equal(c.nativeSession, true);
+  assert.equal(c.remoteSession, undefined);
+  app.turnCompleted(c);
+  await app.feedChallenge(c, 'follow up');
+  await app.stopChallenge(c);
+  assert.deepEqual(calls.filter(([method]) => method === 'session/send').map(([,p]) => p.sessionId), ['ag:fixture', 'ag:fixture']);
+  assert.ok(calls.some(([method]) => method === 'session/stop'));
+  const local = app.add('ZCode fixture'); local.sessionId = 'sess_local'; local.status = 'running';
+  app.sessions.set(local.sessionId, { turnOpen: true });
+  app.pauseNativeSessions(ag);
+  assert.equal(app.sessions.get(local.sessionId).connectionLost, undefined);
+  assert.equal(app.sessions.get(c.sessionId).connectionLost, true);
+});
+
+test('Antigravity ownership survives reload and is reserved from SSH configuration', async t => {
+  const app = harness(t), c = app.add('Persistent desktop');
+  c.executor = 'antigravity'; c.sessionId = 'ag:persisted'; c.nativeSession = true; c.status = 'idle';
+  app.store._save('challenges.json', app.store.challenges);
+  app.store.load();
+  const restored = app.store.challenges.find(x => x.id === c.id);
+  assert.equal(restored.executor, 'antigravity'); assert.equal(restored.sessionId, 'ag:persisted');
+  assert.throws(() => vm.runInContext("validateExecutors([{id:'antigravity',type:'ssh',host:'localhost',user:'test',maxSlots:1}])", app.context), /id/);
+});
+
+test('Antigravity output cursors, uncertain sends and native stop failure preserve identity', async t => {
+  const app = harness(t), ag = vm.runInContext('ag', app.context), c = app.add('Delivery fixture');
+  c.executor = 'antigravity'; c.nativeSession = true; c.sessionId = 'ag:delivery'; c.status = 'idle';
+  ag.down = false; ag.desktop = { subscribed: new Set([c.sessionId]), workspaces: new Map() };
+  let sends = 0;
+  ag.req = async method => {
+    if (method === 'session/send') { sends++; throw Object.assign(new Error('Lost acknowledgement'), { code: 'TIMEOUT' }); }
+    if (method === 'session/stop') throw Object.assign(new Error('Disconnected'), { code: 'PROC_DOWN' });
+    return { result: { session: { status: 'idle' } } };
+  };
+  await assert.rejects(app.feedChallenge(c, 'only once'), /确认|送达/);
+  assert.equal(sends, 1); assert.equal(c.sessionId, 'ag:delivery');
+  await assert.rejects(app.stopChallenge(c), /无法确认停止/);
+  assert.equal(c.status, 'running');
+  ag.notifyHandler({ method: 'session/event', params: { sessionId: c.sessionId, type: 'checkpoint', payload: { offset: 2, steps: {} } } });
+  assert.equal(c.nativeCursor.offset, 2);
+  app.store._save('challenges.json', app.store.challenges); app.store.load();
+  assert.equal(app.store.challenges.find(item => item.id === c.id).nativeCursor.offset, 2);
+});
+
+test('Antigravity reconciliation leaves ZCode history alone and presents its model list independently', async t => {
+  const app = harness(t), ag = vm.runInContext('ag', app.context);
+  const c = app.add('AG restore'); c.executor = 'antigravity'; c.sessionId = 'ag:restore'; c.status = 'idle';
+  const local = app.add('ZC restore'); local.sessionId = 'sess_restore'; local.status = 'running';
+  app.zc.down = true; app.zc.req = async () => { throw new Error('Wrong desktop'); };
+  ag.down = false; ag.desktop = { models: async () => ({ result: { providers: [{ providerId: 'antigravity', models: [{ modelId: 'default' }] }] } }) };
+  ag.req = async (method, params) => {
+    assert.equal(params.sessionId, c.sessionId);
+    return { result: { session: { status: 'idle' } } };
+  };
+  await app.reconcile(ag);
+  assert.equal(local.status, 'running'); assert.equal(local.sessionId, 'sess_restore');
+  const models = (await api(app, 'GET', '/api/models')).body;
+  assert.deepEqual(models.providers.map(p => p.providerId), ['antigravity']);
+  const preview = await api(app, 'GET', `/api/challenges/${c.id}/prompt`);
+  assert.equal(preview.status, 200); assert.ok(preview.body.prompt.includes(c.title));
+});
+
+test('Antigravity checkpoints cannot advance past unwritten output', t => {
+  const app = harness(t), ag = vm.runInContext('ag', app.context), c = app.add('AG durable output');
+  Object.assign(c, { executor: 'antigravity', sessionId: 'ag:durable', status: 'running' });
+  app.turnStarted(c);
+  app.appendDelta(c, 'durable reply');
+  const tracker = app.sessions.get(c.sessionId);
+  tracker.logRetryAt = Date.now() + 10000;
+  ag.notifyHandler({ method: 'session/event', params: { sessionId: c.sessionId, type: 'checkpoint', payload: { offset: 3, steps: {} } } });
+  assert.equal(c.nativeCursor, undefined, 'cursor must wait when log write is in backoff');
+  tracker.logRetryAt = 0;
+  vm.runInContext('flushAllLogs()', app.context);
+  assert.equal(c.nativeCursor.offset, 3);
+  assert.match(fs.readFileSync(path.join(app.root, 'tasks', c.dir, 'session.log'), 'utf8'), /durable reply/);
+});
+
+test('Antigravity sends persist the input receipt before invoking the desktop', async t => {
+  const app = harness(t), ag = vm.runInContext('ag', app.context), c = app.add('AG durable input');
+  Object.assign(c, { executor: 'antigravity', sessionId: 'ag:durable-input', nativeSession: true, status: 'idle' });
+  ag.down = false;
+  let sends = 0;
+  ag.desktop = { workspaces: new Map(), request: async (method, params) => {
+    sends++;
+    const saved = JSON.parse(fs.readFileSync(path.join(app.root, 'data', 'challenges.json'), 'utf8')).find(x => x.id === c.id);
+    assert.equal(saved.nativeCursor.awaiting, params.inputId);
+    assert.ok(params.inputId);
+    return { result: {} };
+  } };
+  await ag.req('session/send', { sessionId: c.sessionId, content: 'one' });
+  c.nativeCursor.awaiting = null;
+  const original = app.store._save; app.store._save = () => false;
+  await assert.rejects(ag.req('session/send', { sessionId: c.sessionId, content: 'two' }), /保存/);
+  app.store._save = original;
+  assert.equal(sends, 1, 'a failed durable receipt never sends the prompt');
+});
+
+test('an old Antigravity poll cannot erase a newer uncertain input receipt', async t => {
+  const app = harness(t), ag = vm.runInContext('ag', app.context), c = app.add('AG receipt race');
+  Object.assign(c, { executor: 'antigravity', sessionId: 'ag:receipt-race', nativeSession: true, status: 'idle' });
+  ag.down = false;
+  let inputId;
+  ag.desktop = { workspaces: new Map(), request: async (method, params) => {
+    inputId = params.inputId;
+    ag.notifyHandler({ method: 'session/event', params: { sessionId: c.sessionId, type: 'checkpoint', payload: { offset: 0, steps: {}, awaiting: null } } });
+    throw Object.assign(new Error('Context lost'), { code: 'CDP_ERROR' });
+  } };
+  await assert.rejects(ag.req('session/send', { sessionId: c.sessionId, content: 'one' }), /Context lost/);
+  assert.equal(c.nativeCursor.awaiting, inputId);
+  ag.notifyHandler({ method: 'session/event', params: { sessionId: c.sessionId, type: 'checkpoint', payload: { offset: 1, steps: {}, awaiting: null, resolvedInputId: inputId } } });
+  assert.equal(c.nativeCursor.awaiting, null, 'only the matching receipt resolves the input');
+  c.nativeCursor.awaiting = 'not-received-by-renderer';
+  ag.desktop.request = async () => ({ result: {} });
+  await ag.req('session/stop', { sessionId: c.sessionId });
+  assert.equal(c.nativeCursor.awaiting, null, 'verified stop resolves even a send that never reached the renderer');
 });

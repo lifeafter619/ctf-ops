@@ -52,7 +52,7 @@ function challengeLocation(c) {
     ? path.posix.join(c.remoteSession?.root || remote.remoteRoot, selectedRemoteEngine(c, remote) === 'zcode' ? 'tasks' : '', c.dir)
     : challengeDir(c) };
 }
-const executorExists = id => id === 'local' || !!executorConfig(id);
+const executorExists = id => ['local', 'antigravity'].includes(id) || !!executorConfig(id);
 function assertExecutor(id) {
   if (!executorExists(id)) throw httpError(400, `执行器 ${id} 未配置`);
 }
@@ -79,6 +79,11 @@ function applyExecutorSelection(c, selection) {
     addTimeline(c, 'executor-changed', '执行器或引擎已改变，请重新派发');
   }
   c.executor = selection.executor; c.engine = selection.engine;
+  if (selection.changed) {
+    if (c.model && (c.model.providerId === 'antigravity') !== (selection.executor === 'antigravity')) c.model = null;
+    c.nativeCursor = null;
+    delete c.pendingNativeCreate;
+  }
   return sid;
 }
 function releaseExecutorSession(c, sid) {
@@ -86,12 +91,13 @@ function releaseExecutorSession(c, sid) {
   flushLogBuf(c, sid, true);
   if (!sessions.get(sid)?.logBuf) sessions.delete(sid);
   sidIndex.delete(sid); indexer.forgetNativeTitle(sid);
-  zc.desktop?.forget?.(sid)?.catch(error => log('[zc] 订阅清理失败:', error.message));
+  const owner = sid.startsWith('ag:') ? ag : zc;
+  owner.desktop?.forget?.(sid)?.catch(error => log('[desktop] 订阅清理失败:', error.message));
 }
 const remoteExecutors = new Map(); // id → RemoteCliExecutor(M2 起)
 function resolveExecutor(c) {
   const id = executorIdOf(c);
-  if (id === 'local') return zc;
+  if (isLocalExecutor(c)) return desktopClientFor(c);
   const paused = executionPauseReason(c);
   if (paused) throw httpError(503, paused);
   const ex = remoteExecutors.get(id);
@@ -143,7 +149,7 @@ function assertRemoteSessionRoute(c, remote) {
 }
 const slotsOf = c => {
   const id = executorIdOf(c);
-  return id === 'local' ? store.config.maxConcurrent : Math.max(1, Number(executorConfig(id)?.maxSlots) || 1);
+  return isLocalExecutor(c) ? store.config.maxConcurrent : Math.max(1, Number(executorConfig(id)?.maxSlots) || 1);
 };
 // 执行器配置白名单校验:host/user 字符集限制即 ssh 参数注入防线;keyPath 只存路径不读内容
 function validateExecutors(list) {
@@ -152,7 +158,7 @@ function validateExecutors(list) {
   for (const e of list) {
     if (!e || typeof e !== 'object' || Array.isArray(e)) throw httpError(400, 'executors 项必须为对象');
     const id = String(e.id || '').trim();
-    if (!/^[A-Za-z0-9_-]{1,32}$/.test(id) || id === 'local') throw httpError(400, '执行器 id 非法(1-32 位字母数字_-，且不可为 local)');
+    if (!/^[A-Za-z0-9_-]{1,32}$/.test(id) || ['local', 'antigravity'].includes(id)) throw httpError(400, '执行器 id 非法(1-32 位字母数字_-，且不可为 local/antigravity)');
     if (ids.has(id)) throw httpError(400, `执行器 id 重复: ${id}`);
     ids.add(id);
     if (e.type !== 'ssh') throw httpError(400, `执行器 ${id}: type 仅支持 ssh`);
@@ -189,10 +195,10 @@ function enqueue(c) {
   mirrorMeta(c);
   saveChallenges();
 }
-let pumping = false, desktopBusyUntil = 0, nativeRecoveries = 0;
+let pumping = false;
 const slotWaiters = new Set(); // challenge ids whose approved continuation found the pool full
 function pump() {
-  if (pumping || nativeRecoveries || zc.connecting) return;
+  if (pumping) return;
   pumping = true;
   try {
   // Operator-approved continuations that found the pool full take freed slots before new dispatches.
@@ -203,7 +209,6 @@ function pump() {
     byId.set(c.id, c);
     if (turnActive(c)) { const id = executorIdOf(c); active.set(id, (active.get(id) || 0) + 1); }
   }
-  const desktopBusy = zc.desktop && now() < desktopBusyUntil;
   // 队列可能混多个执行器:local 引擎不在时只跳过 local 项,远程项照常出队
   for (const id of [...queue]) {
     const c = byId.get(id);
@@ -214,9 +219,10 @@ function pump() {
       setStatus(c, queuedReturnStatus(c), 'unqueued', '自建 SSH Claude/Codex 已暂停');
       continue;
     }
-    if (desktopBusy) continue;
-    if (exId === 'local' ? zc.down : (remoteExecutors.get(exId)?.down ?? true)) continue;
-    if (exId !== 'local' && ['unauthenticated', 'missing'].includes(remoteExecutors.get(exId).engineStatus[remoteExecutors.get(exId).engineOf(c)])) continue;
+    const desktop = desktopClientFor(c);
+    if (desktop.connecting || desktop.recovering || now() < (desktop.busyUntil || 0)) continue;
+    if (isLocalExecutor(c) ? desktopClientFor(c).down : (remoteExecutors.get(exId)?.down ?? true)) continue;
+    if (!isLocalExecutor(c) && ['unauthenticated', 'missing'].includes(remoteExecutors.get(exId).engineStatus[remoteExecutors.get(exId).engineOf(c)])) continue;
     if (starting.has(id)) continue; // Keep initialization entries in FIFO order until creation succeeds.
     if ((active.get(exId) || 0) >= slotsOf(c)) continue;
     startSession(c).catch(e => {

@@ -5,7 +5,7 @@ function uploadDestination(c, rawName) {
   name = c.attachments.find(a => a.origName.toLowerCase() === name.toLowerCase())?.origName || name;
   if (/^(meta\.json|session\.log|agents\.md|\.?ctf-ops-owner)$/i.test(name) || /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(name))
     throw httpError(400, '文件名为系统保留名称，请改名后上传');
-  if (executorIdOf(c) !== 'local') remoteSafeName(name);
+  if (!isLocalExecutor(c)) remoteSafeName(name);
   checkedTaskDir(c, true);
   const disk = checkedTaskWrite(c, name);
   const onDisk = fs.existsSync(disk) && path.basename(fs.realpathSync.native(disk));
@@ -76,7 +76,7 @@ route('POST', /^\/api\/challenges\/(c_[0-9a-f]+)\/uploads$/, async (req, res, m)
   const c = challengeById(m[1]); if (!c) throw httpError(404, '题目不存在');
   uploadAllowed(c);
   // 执行器用不了(新存的配置尚未启用、引擎已暂停)就在建立任何上传状态之前拒绝:否则文件落了盘却完成不了,题卡被未完成上传一直锁住
-  if (executorIdOf(c) !== 'local') resolveExecutor(c);
+  if (!isLocalExecutor(c)) resolveExecutor(c);
   const { name } = uploadDestination(c, input.name);
   const s = uploadStore.init(c.id, { ...input, name }, checkedTaskDir(c), maxUploadBytes());
   sseSend({ type: 'refresh' }); json(res, 200, { upload: uploadReply(s) });
@@ -101,10 +101,10 @@ route('POST', /^\/api\/challenges\/(c_[0-9a-f]+)\/uploads\/([0-9a-f]{64})\/compl
   const c = challengeById(m[1]); if (!c) throw httpError(404, '题目不存在');
   const s = uploadStore.get(c.id, m[2]);
   await withResumableUpload(c, s, async () => {
-    if (executorIdOf(c) !== 'local') resolveExecutor(c);
+    if (!isLocalExecutor(c)) resolveExecutor(c);
     const { disk } = uploadDestination(c, s.name);
     updateUpload(c, 'hashing', 0, s.size, s.name);
-    await uploadStore.install(s, disk, executorIdOf(c) !== 'local');
+    await uploadStore.install(s, disk, !isLocalExecutor(c));
     const entry = { origName: s.name, diskPath: path.relative(ROOT, disk), size: s.size };
     const prior = c.attachments.find(a => a.origName.toLowerCase() === s.name.toLowerCase());
     if (prior) Object.assign(prior, entry); else c.attachments.push(entry);
@@ -129,7 +129,7 @@ route('POST', /^\/api\/challenges\/(c_[0-9a-f]+)\/uploads\/([0-9a-f]{64})\/compl
     }
     mirrorMeta(c);
     if (!store._save('challenges.json', store.challenges)) throw httpError(507, '附件已保存，清单保存失败，请重试');
-    const ex = executorIdOf(c) === 'local' ? null : resolveExecutor(c);
+    const ex = isLocalExecutor(c) ? null : resolveExecutor(c);
     if (ex?.engineOf(c) === 'zcode') {
       try {
         updateUpload(c, 'waiting', 0, 0, s.name);
@@ -171,7 +171,7 @@ route('PUT', /^\/api\/challenges\/(c_[0-9a-f]+)\/attachments$/, async (req, res,
   if (dispatches.has(c.id) || starting.has(c.id) || c.status === 'queued') throw httpError(409, '派发、附件同步或排队中，请初始化完成后上传');
   if (hasPendingUploads(c)) throw httpError(409, '本题附件仍在上传，请等待完成');
   if (resumableActive.size + uploads.size - resumableGroups.size >= 16) { res.setHeader('Connection', 'close'); throw httpError(503, '附件上传繁忙，请稍后重试'); }
-  const ex = executorIdOf(c) === 'local' ? null : resolveExecutor(c);
+  const ex = isLocalExecutor(c) ? null : resolveExecutor(c);
   if (ex) assertRemoteSessionRoute(c, ex.cfg);
   const queryName = urlObj.searchParams.get('name');
   let rawName = queryName;

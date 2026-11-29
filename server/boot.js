@@ -52,6 +52,7 @@ server.listen(store.config.port, '0.0.0.0', () => {
   log(`CTF 控制台已启动: http://localhost:${store.config.port}/?token=${store.config.token}`);
   log('在页面「设置 → 连接」检查连接；错误详情保存在 data/console-errors.log。关闭此窗口将停止控制台。');
   zc.start();
+  ag.start();
 });
 function flushState() {
   for (const c of store.challenges) pauseSolve(c);
@@ -63,6 +64,7 @@ function flushState() {
 function stopExecutors() {
   for (const ex of remoteExecutors.values()) ex.stop();
   zc.stop();
+  ag.stop();
 }
 // SIGTERM:systemd/容器/进程管理器;SIGHUP:Windows 上直接关闭「启动控制台」窗口。都要先落盘再退出
 for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, () => {

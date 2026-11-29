@@ -1,4 +1,5 @@
-﻿$ErrorActionPreference = 'Stop'
+﻿param([ValidateSet('zcode', 'antigravity', 'both')][string]$Desktop = 'zcode')
+$ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 Set-Location -LiteralPath $PSScriptRoot
 $consoleLogDir = Join-Path $PSScriptRoot 'data'
@@ -12,12 +13,21 @@ try {
         catch { throw '无法读取 data/config.json，请检查文件权限和 JSON 格式。' }
         if ($consoleConfig.zcodeCli) { $consoleCli = $consoleConfig.zcodeCli }
     }
-    $desktopRoot = Split-Path (Split-Path (Split-Path $consoleCli))
-    $desktopExe = Join-Path $desktopRoot 'ZCode.exe'
-    if (-not (Test-Path -LiteralPath $desktopExe)) { throw "未找到 zcode：$desktopExe。请检查 data/config.json 中的 zcodeCli 路径。" }
-    $desktopRunning = Get-Process -Name 'ZCode' -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $desktopExe }
-    if (-not $desktopRunning) {
-        Start-Process -FilePath $desktopExe -ArgumentList '--remote-debugging-address=127.0.0.1', '--remote-debugging-port=9231' -WindowStyle Hidden -RedirectStandardOutput (Join-Path $consoleLogDir 'zcode-startup.log') -RedirectStandardError (Join-Path $consoleLogDir 'zcode-startup-error.log')
+    $desktopTargets = @()
+    if ($Desktop -in @('zcode', 'both')) {
+        $desktopRoot = Split-Path (Split-Path (Split-Path $consoleCli))
+        $desktopTargets += @{ Name = 'ZCode'; Exe = (Join-Path $desktopRoot 'ZCode.exe'); Port = 9231 }
+    }
+    if ($Desktop -in @('antigravity', 'both')) {
+        $desktopTargets += @{ Name = 'Antigravity'; Exe = (Join-Path $env:LOCALAPPDATA 'Programs/antigravity/Antigravity.exe'); Port = 9232 }
+    }
+    foreach ($desktopTarget in $desktopTargets) {
+        $desktopExe = $desktopTarget.Exe
+        if (-not (Test-Path -LiteralPath $desktopExe)) { throw "未找到 $($desktopTarget.Name)：$desktopExe。zcode 路径由 data/config.json 的 zcodeCli 决定；Antigravity 使用当前用户安装目录。" }
+        $desktopRunning = Get-Process -Name $desktopTarget.Name -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $desktopExe }
+        if (-not $desktopRunning) {
+            Start-Process -FilePath $desktopExe -ArgumentList '--remote-debugging-address=127.0.0.1', "--remote-debugging-port=$($desktopTarget.Port)" -WindowStyle Hidden -RedirectStandardOutput (Join-Path $consoleLogDir "$($desktopTarget.Name)-startup.log") -RedirectStandardError (Join-Path $consoleLogDir "$($desktopTarget.Name)-startup-error.log")
+        }
     }
     # 运行中异常退出(未捕获异常、内存耗尽)时自动重启:原生会话留在 zcode 里继续跑,控制台重启后重新订阅,原因记在 data/console-errors.log。
     # 启动 5 秒内就退出属于启动失败(端口被占、data/ 文件损坏),不重启;5 分钟内最多自动重启 5 次,避免反复崩溃刷屏。
