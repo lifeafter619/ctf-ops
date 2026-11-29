@@ -23,6 +23,7 @@ route('GET', /^\/upload-hash\.js$/, (req, res) => {
 
 route('GET', /^\/api\/stream$/, async (req, res, m, urlObj) => {
   res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store', Connection: 'keep-alive', 'X-Accel-Buffering': 'no' });
+  if (req.method === 'HEAD') { res.end(); return; }
   res.write(': hello\n\n');
   sseClients.add(res);
   req.on('close', () => sseClients.delete(res));
@@ -434,12 +435,21 @@ route('GET', /^\/api\/challenges\/(c_[0-9a-f]+)\/output$/, (req, res, m, urlObj)
   const offsetParam = urlObj.searchParams.get('offset');
   const rawOffset = offsetParam === null ? -limit : Math.trunc(Number(offsetParam)) || 0;
   const stat = fs.statSync(sessionLogPath(c), { throwIfNoEntry: false });
-  const size = stat ? stat.size : 0;
-  const from = Math.max(0, Math.min(size, rawOffset < 0 ? size - Math.min(-rawOffset, limit) : rawOffset));
+  let size = stat ? stat.size : 0;
+  let from = Math.max(0, Math.min(size, rawOffset < 0 ? size - Math.min(-rawOffset, limit) : rawOffset));
   if (!stat || from >= size) return json(res, 200, { size, offset: from, next: size, text: '', eof: true });
-  const buf = Buffer.alloc(Math.min(limit, size - from));
+  let buf = Buffer.alloc(Math.min(limit, size - from));
   const fd = fs.openSync(checkedTaskFile(c, sessionLogPath(c)), 'r');
-  try { fs.readSync(fd, buf, 0, buf.length, from); } finally { fs.closeSync(fd); }
+  let read = 0;
+  try {
+    while (read < buf.length) {
+      const count = fs.readSync(fd, buf, read, buf.length - read, from + read);
+      if (!count) { size = Math.min(size, fs.fstatSync(fd).size); break; }
+      read += count;
+    }
+  } finally { fs.closeSync(fd); }
+  from = Math.min(from, size);
+  buf = buf.subarray(0, Math.min(read, size - from));
   let start = 0; while (start < buf.length && (buf[start] & 0xc0) === 0x80) start++; // 偏移落在字符中间时跳过续字节
   let end = buf.length;
   if (from + end < size) { // 只有未到文件末尾才可能切在字符中间
