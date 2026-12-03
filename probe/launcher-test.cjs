@@ -16,16 +16,17 @@ test('fresh Windows launcher discovers a custom desktop and checks requirements 
   fs.copyFileSync(path.join(__dirname, '../start-console.ps1'), path.join(root, 'start-console.ps1'));
   fs.writeFileSync(path.join(root, 'console.js'), "require('fs').writeFileSync(require('path').join(__dirname, 'unexpected-start'), 'bad');");
   const args = ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', path.join(root, 'start-console.ps1'), '-ZcodePath', path.join(installation, 'ZCode.exe'), '-CheckOnly'];
-  const result = spawnSync('powershell.exe', args, { encoding: 'utf8', windowsHide: true, timeout: 10000 });
-  assert.equal(result.status, 0, result.stdout + result.stderr);
+  // Hosted Windows runners may spend over ten seconds on the first PowerShell launch.
+  const result = spawnSync('powershell.exe', args, { encoding: 'utf8', windowsHide: true, timeout: 30000 });
+  assert.equal(result.status, 0, String(result.error || '') + result.stdout + result.stderr);
   assert.ok(result.stdout.includes('Node.js: ' + process.versions.node));
   const reported = /^zcode: (.+)$/m.exec(result.stdout)?.[1].trim();
   assert.ok(reported, result.stdout);
   assert.equal(fs.realpathSync.native(reported), fs.realpathSync.native(path.join(installation, 'ZCode.exe')));
   assert.ok(!fs.existsSync(path.join(root, 'unexpected-start')));
   assert.ok(!fs.existsSync(path.join(root, 'data/config.json')), 'check mode must not write user config');
-  const run = spawnSync('powershell.exe', args.slice(0, -1), { encoding: 'utf8', windowsHide: true, timeout: 10000 });
-  assert.equal(run.status, 0, run.stdout + run.stderr);
+  const run = spawnSync('powershell.exe', args.slice(0, -1), { encoding: 'utf8', windowsHide: true, timeout: 30000 });
+  assert.equal(run.status, 0, String(run.error || '') + run.stdout + run.stderr);
   assert.ok(fs.existsSync(path.join(root, 'unexpected-start')));
 });
 
