@@ -124,7 +124,7 @@ const CONTINUE_TEXT = '继续解题：从上次停下的地方接着做。先简
 const INTERRUPT = { type: 'boolean', description: 'true：回合进行中时先停止当前回合再发送；默认 false，回合进行中会被拒绝' };
 const attachmentList = c => (c.attachments || []).map(x => ({ name: x.origName, size: x.size }));
 const detail = (c, boards) => ({ ...brief(c, boards), desc: c.desc || '', extra: c.extra || {}, executor: c.executor || 'local', directory: c.projectPath,
-  mode: c.mode, model: c.model || null, variantId: c.variantId || null, runtime: runtime(c),
+  mode: c.mode, model: c.model || null, variantId: c.variantId || null, linuxHostIds: c.linuxHostIds ?? null, runtime: runtime(c),
   ...(c.pendingAction ? { pendingAction: { kind: c.pendingAction.kind, status: c.pendingAction.status, error: c.pendingAction.error || undefined } } : {}),
   attachments: attachmentList(c) });
 const contestStats = list => ({ total: list.length, archived: list.filter(c => c.archived).length,
@@ -214,6 +214,7 @@ const PUSH_PROPS = {
   attachmentHeaders: { type: 'object', description: '下载附件链接时附带的请求头，如 {"Cookie": "session=..."}；平台附件需要登录时使用', additionalProperties: { type: 'string' } },
   extra: { type: 'object', description: '板块自定义字段（key 见 get_status 的 boards[].fields）', additionalProperties: { type: 'string' } },
   executor: { type: 'string', description: '执行器 id，默认 local；可用值见 get_status' },
+  linuxHostIds: { type: ['array', 'null'], items: { type: 'string' }, description: '本题 Linux 主机 ID；null/不传继承题型及全局默认，[] 不使用 Linux。可用 ID 见 get_config 的 linux.hosts' },
   ...MODEL_PROPS,
   start: { type: 'boolean', description: 'true 建题后立即开跑；默认 false 只存为草稿' },
 };
@@ -233,7 +234,7 @@ async function pushChallengeNow(a) {
   }
   const extra = { ...(a.extra || {}), ...(a.target ? { target: a.target } : {}) };
   const { challenge } = await api('POST', '/api/challenges', { boardId: board.id, title, desc: a.desc || '', extra, contest, platformId,
-    ...(a.executor ? { executor: a.executor } : {}) });
+    ...(a.executor ? { executor: a.executor } : {}), ...(a.linuxHostIds !== undefined ? { linuxHostIds: a.linuxHostIds } : {}) });
   const done = { id: challenge.id, title: challenge.title, contest: challenge.contest, ...(platformId ? { platformId } : {}), directory: challenge.dir, ...(model ? { model } : {}) };
   try {
     if (model) await api('PUT', `/api/challenges/${challenge.id}`, { model });
@@ -428,7 +429,7 @@ const TOOLS = [
     inputSchema: { type: 'object', required: ['id'], properties: { ...ID, title: { type: 'string' }, desc: { type: 'string' },
       contest: { type: 'string', description: '改归属比赛；空字符串 = 未分组' }, platformId: PUSH_PROPS.platformId,
       board: { type: 'string', description: '板块 id 或名称（转移板块会清空变体）' },
-      target: PUSH_PROPS.target, extra: PUSH_PROPS.extra,
+      target: PUSH_PROPS.target, extra: PUSH_PROPS.extra, linuxHostIds: PUSH_PROPS.linuxHostIds,
       mode: { type: 'string', description: 'yolo 无人值守 / build 确认 / plan 只读' }, variantId: { type: 'string', description: '提示词变体 id（见 get_templates）；空字符串恢复默认' },
       executor: { type: 'string', description: '执行器 id，见 get_status' }, ...MODEL_PROPS,
       resetModel: { type: 'boolean', description: 'true：改回控制台默认模型' },
@@ -442,6 +443,7 @@ const TOOLS = [
       for (const key of ['title', 'desc', 'contest', 'platformId', 'mode', 'executor', 'variantId']) if (a[key] !== undefined) body[key] = text(a[key], key, false);
       if (a.extra !== undefined || a.target !== undefined) body.extra = { ...(a.extra || {}), ...(a.target !== undefined ? { target: text(a.target, 'target', false) } : {}) };
       if (a.board !== undefined) body.boardId = (await findBoard(a.board)).id;
+      if (a.linuxHostIds !== undefined) body.linuxHostIds = a.linuxHostIds;
       if (bool(a.resetModel, 'resetModel')) body.model = null;
       else { const model = await resolveModel(a); if (model) body.model = model; }
       if (!Object.keys(body).length && message === undefined) throw new Error('没有要修改的字段');
@@ -587,10 +589,11 @@ const TOOLS = [
       flagRegex: { type: 'string', description: '旧版自定义正则，一般留空' },
       autoWriteup: { type: 'boolean', description: 'flag 判定正确后是否自动让解题 Agent 写 writeup' },
       ringBufferKB: { type: 'integer' }, maxUploadMB: { type: 'integer' }, zcodeCli: { type: 'string' }, workspace: { type: 'string' }, port: { type: 'integer' },
-      executors: { type: 'array', items: { type: 'object' }, description: '全量替换远程执行器列表' }, shortcuts: { type: 'object' } } } } },
+      executors: { type: 'array', items: { type: 'object' }, description: '全量替换远程执行器列表' }, shortcuts: { type: 'object' },
+      linux: { type: 'object', description: '全量替换 Linux 环境：hosts 主机池、defaults 默认 ID 数组、byBoard 按题型分配；先 get_config 读取现值' } } } } },
     async run(a) {
       if (!a.settings || typeof a.settings !== 'object' || Array.isArray(a.settings)) throw new Error('settings 需为对象');
-      const allowed = ['defaultModel', 'defaultMode', 'maxConcurrent', 'flagAuto', 'flagFormats', 'flagRegex', 'autoWriteup', 'ringBufferKB', 'maxUploadMB', 'zcodeCli', 'workspace', 'port', 'executors', 'shortcuts'];
+      const allowed = ['defaultModel', 'defaultMode', 'maxConcurrent', 'flagAuto', 'flagFormats', 'flagRegex', 'autoWriteup', 'ringBufferKB', 'maxUploadMB', 'zcodeCli', 'workspace', 'port', 'executors', 'shortcuts', 'linux'];
       const unknown = Object.keys(a.settings).filter(key => !allowed.includes(key));
       if (unknown.length) throw new Error(`不支持的配置项：${unknown.join('、')}（可用：${allowed.join(' / ')}）`);
       const body = { ...a.settings };

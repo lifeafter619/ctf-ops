@@ -527,6 +527,7 @@ function renderConnTab(body) {
   };
   rows.addEventListener('change', saveExecutors);
   body.append(tabIntro('题目派不出去时先来这里：<b>派发检查</b>会说明卡在哪。只在本机解题的话，下面的远程机器不用填；填了会<b>自动保存</b>。'), diagnostics, s3);
+  renderLinuxSettings(body);
   body._refreshDiagnostics = () => { showChecks(); for (const row of rows.children) row._refreshHealth?.(); };
   body._saveExecutors = saveExecutors;
 }

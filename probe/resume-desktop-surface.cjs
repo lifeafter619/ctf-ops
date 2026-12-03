@@ -2,7 +2,7 @@
 const { spawn } = require('child_process');
 const sid = process.argv[2] || 'sess_299b3f1c-45aa-4bf4-a6fe-786a317ed18b';
 const WS = require('node:path').join(__dirname, '..');
-const p = spawn('node', ['D:/Zcode/resources/glm/zcode.cjs', 'app-server', '--surface', 'desktop'], { stdio: ['pipe', 'pipe', 'pipe'] });
+const p = spawn('node', [(process.env.CTF_OPS_ZCODE_CLI || require('../data/config.json').zcodeCli), 'app-server', '--surface', 'desktop'], { stdio: ['pipe', 'pipe', 'pipe'] });
 let buf = '';
 const send = o => p.stdin.write(JSON.stringify(o) + '\n');
 p.stdout.on('data', d => {

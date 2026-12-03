@@ -67,6 +67,22 @@ async function setup(t, token) {
   return { app, child, rpc, call, lines };
 }
 
+test('MCP config, creation, updates and prompt previews preserve Linux assignment semantics', async t => {
+  const { call } = await setup(t);
+  const linux = { hosts: [{ id: 'lab', name: 'Lab', enabled: true, source: 'ssh', alias: 'test-lab', os: 'Ubuntu 24.04' }], defaults: ['lab'], byBoard: {} };
+  assert.equal((await call('update_config', { settings: { linux } })).error, false);
+  assert.equal((await call('get_config', {})).data.linux.hosts.length, 1);
+  const created = await call('push_challenge', { board: 'web', title: 'linux fixture', linuxHostIds: [] });
+  assert.equal(created.error, false, created.text);
+  const id = created.data.id;
+  assert.deepEqual((await call('get_challenge', { id })).data.linuxHostIds, []);
+  assert.ok(!(await call('preview_prompt', { id })).text.includes('ssh -- test-lab'));
+  assert.equal((await call('update_challenge', { id, linuxHostIds: null })).error, false);
+  assert.equal((await call('get_challenge', { id })).data.linuxHostIds, null);
+  assert.ok((await call('preview_prompt', { id })).text.includes('ssh -- test-lab'));
+  assert.equal((await call('update_challenge', { id, linuxHostIds: ['missing'] })).error, true);
+});
+
 test('the server completes the handshake and lists tools with schemas', async t => {
   const { rpc, child, lines } = await setup(t);
   const init = await rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test', version: '0' } });

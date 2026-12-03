@@ -4,7 +4,7 @@
 const { spawn } = require('child_process');
 
 const WS = require('node:path').join(__dirname, '..');
-const p = spawn('node', ['D:/Zcode/resources/glm/zcode.cjs', 'app-server'], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+const p = spawn('node', [(process.env.CTF_OPS_ZCODE_CLI || require('../data/config.json').zcodeCli), 'app-server'], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
 let buf = '', sid = null, t0 = Date.now(), phase = 'create', text = '';
 const ts = () => ((Date.now() - t0) / 1000).toFixed(1).padStart(5);
 const send = o => p.stdin.write(JSON.stringify(o) + '\n');

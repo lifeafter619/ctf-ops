@@ -164,11 +164,11 @@ module.exports = async page => {
         const form = document.querySelector('#composer');
         form.querySelector('[name=title]').value = '演示中重试的草稿';
         form._createdChallenge = 'retry-draft';
-        form._submittedFields = { boardId: 'web', title: '演示中重试的草稿', desc: '', url: '', extra: {}, executor: 'local',
+        form._submittedFields = { boardId: 'web', title: '演示中重试的草稿', desc: '', url: '', extra: {}, linuxHostIds: null, executor: 'local',
           contest: '', variantId: null, model: { providerId: 'zai', modelId: 'personal', reasoningLevel: 'high' } };
         await qSubmit(form, ST.boards[0]);
       });
-      check(challengePuts.length === 0, 'retrying in demo mode preserves an existing per-challenge model override');
+      check(challengePuts.length === 0, 'retrying in demo mode preserves an existing per-challenge model override: ' + JSON.stringify(challengePuts));
       const ctfAliases = await current.locator('#composer [name=qmodel] option').allInnerTexts();
       check(ctfAliases.includes('Ollama · qwen · 127.0.0.1') && ctfAliases.includes('本地 · llama · localhost'), 'the CTF composer shows the same configured aliases');
       await current.evaluate(() => {

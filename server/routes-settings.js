@@ -70,11 +70,37 @@ route('DELETE', /^\/api\/boards\/([a-z0-9_]+)$/, async (req, res, m) => {
   if (store.challenges.some(c => c.boardId === b.id)) throw httpError(409, '板块内仍有题目，先删除或转移题目');
   store.boards = store.boards.filter(x => x.id !== b.id).map((x, i) => (x.order = i + 1, x));
   delete store.templates.byBoard[b.id];
+  if (store.config.linux.byBoard[b.id] !== undefined) { delete store.config.linux.byBoard[b.id]; saveConfig(); }
   saveBoards(); saveTemplates(); sseSend({ type: 'refresh' });
   json(res, 200, { ok: true });
 });
 
 // --- 配置 ---
+const linuxProbes = new Set();
+const linuxVersions = new Map();
+route('GET', /^\/api\/linux\/ssh-hosts$/, async (req, res) => {
+  json(res, 200, linuxHosts.discoverSshHosts(os.homedir()));
+});
+route('POST', /^\/api\/linux\/hosts\/([A-Za-z0-9_-]{1,40})\/probe$/, async (req, res, m) => {
+  const host = store.config.linux.hosts.find(host => host.id === m[1]);
+  if (!host) throw httpError(404, 'Linux 主机不存在，请先保存');
+  if (!host.enabled) throw httpError(400, '请先启用此主机再检测');
+  if (linuxProbes.has(host.id)) throw httpError(409, '此主机正在检测');
+  if (linuxProbes.size >= 4) throw httpError(429, '同时最多检测 4 台主机，请稍后再试');
+  const version = linuxVersions.get(host.id) || 0;
+  linuxProbes.add(host.id);
+  try {
+    const health = await linuxHosts.probeLinuxHost(host);
+    const current = store.config.linux.hosts.find(item => item.id === host.id);
+    if (!current || (linuxVersions.get(host.id) || 0) !== version || linuxHosts.connectionKey(current) !== linuxHosts.connectionKey(host))
+      throw httpError(409, '主机配置已改变，旧检测结果已丢弃，请重新检测');
+    const previous = current.health;
+    current.health = health;
+    if (!store._save('config.json', store.config)) { current.health = previous; throw httpError(507, '检测结果保存失败，请检查磁盘'); }
+    sseSend({ type: 'refresh' });
+    json(res, 200, { health });
+  } finally { linuxProbes.delete(host.id); }
+});
 route('GET', /^\/api\/config$/, async (req, res) => {
   const cfg = store.config;
   json(res, 200, { ...cfg, token: undefined, tokenMasked: cfg.token.slice(0, 4) + '…' + cfg.token.slice(-4) });
@@ -120,6 +146,14 @@ route('PUT', /^\/api\/config$/, async (req, res) => {
   if (body.defaultMode !== undefined) { if (!['yolo', 'build', 'plan'].includes(body.defaultMode)) throw httpError(400, 'defaultMode 非法'); cfg.defaultMode = body.defaultMode; }
   if (body.autoWriteup !== undefined) { if (typeof body.autoWriteup !== 'boolean') throw httpError(400, 'autoWriteup 必须为布尔值'); cfg.autoWriteup = body.autoWriteup; }
   if (body.executors !== undefined) cfg.executors = validateExecutors(body.executors);
+  if (body.linux !== undefined) {
+    cfg.linux = linuxHosts.validateLinux(body.linux, cfg.linux);
+    if (Object.keys(cfg.linux.byBoard).some(id => !boardById(id))) throw httpError(400, 'Linux 分配包含不存在的题型');
+    for (const c of store.challenges) {
+      if (c.linuxHostIds?.some(id => !cfg.linux.hosts.some(host => host.id === id)))
+        throw httpError(409, `主机仍被题目「${c.title}」选择，请先修改该题的 Linux 分配或停用主机`);
+    }
+  }
   if (body.shortcuts !== undefined) {
     const keys = defaultConfig().shortcuts;
     if (!body.shortcuts || typeof body.shortcuts !== 'object' || Array.isArray(body.shortcuts)) throw httpError(400, '快捷键格式无效');
@@ -138,6 +172,13 @@ route('PUT', /^\/api\/config$/, async (req, res) => {
     for (const ex of remoteExecutors.values()) ex.readiness = null;
   }
   const flagRegexChanged = cfg.flagRegex !== store.config.flagRegex || cfg.flagAuto !== store.config.flagAuto || JSON.stringify(cfg.flagFormats) !== JSON.stringify(store.config.flagFormats);
+  if (body.linux !== undefined) {
+    if (!store._save('config.json', cfg)) throw httpError(507, 'Linux 配置保存失败，请检查磁盘');
+    for (const id of new Set([...store.config.linux.hosts, ...cfg.linux.hosts].map(host => host.id))) {
+      const before = store.config.linux.hosts.find(host => host.id === id), after = cfg.linux.hosts.find(host => host.id === id);
+      if (!before || !after || linuxHosts.connectionKey(before) !== linuxHosts.connectionKey(after)) linuxVersions.set(id, (linuxVersions.get(id) || 0) + 1);
+    }
+  }
   store.config = cfg;
   if (flagRegexChanged) {
     flagRegexWarnings.clear();

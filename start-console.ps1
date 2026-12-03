@@ -1,20 +1,72 @@
-﻿$ErrorActionPreference = 'Stop'
+﻿[CmdletBinding()]
+param(
+    [string]$ZcodePath,
+    [switch]$CheckOnly,
+    [switch]$NoPrompt
+)
+
+$ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 Set-Location -LiteralPath $PSScriptRoot
 $consoleLogDir = Join-Path $PSScriptRoot 'data'
 try {
-    New-Item -ItemType Directory -Path $consoleLogDir -Force | Out-Null
     if (-not (Get-Command node -CommandType Application -ErrorAction SilentlyContinue)) { throw '未找到 Node.js，请安装 Node.js 24 或更高版本后重新启动。' }
+    $nodeVersion = & node -p 'process.versions.node'
+    if ($LASTEXITCODE -ne 0 -or $nodeVersion -notmatch '^(\d+)\.' -or [int]$Matches[1] -lt 24) {
+        throw "需要 Node.js 24 或更高版本，当前为 $nodeVersion。安装后请重新打开终端。"
+    }
     $consoleConfigPath = Join-Path $consoleLogDir 'config.json'
-    $consoleCli = 'D:\Zcode\resources\glm\zcode.cjs'
+    $consoleCli = $env:CTF_OPS_ZCODE_CLI
     if (Test-Path -LiteralPath $consoleConfigPath) {
         try { $consoleConfig = Get-Content -LiteralPath $consoleConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json }
         catch { throw '无法读取 data/config.json，请检查文件权限和 JSON 格式。' }
         if ($consoleConfig.zcodeCli) { $consoleCli = $consoleConfig.zcodeCli }
     }
+    if ($ZcodePath) {
+        $chosen = [IO.Path]::GetFullPath($ZcodePath)
+        $consoleCli = if ([IO.Path]::GetExtension($chosen) -eq '.exe') {
+            Join-Path (Split-Path $chosen) 'resources\glm\zcode.cjs'
+        } else { $chosen }
+    }
+    if (-not $consoleCli) {
+        $candidates = @(Get-Process -Name 'ZCode' -ErrorAction SilentlyContinue | ForEach-Object {
+            if ($_.Path) { Join-Path (Split-Path $_.Path) 'resources\glm\zcode.cjs' }
+        })
+        foreach ($base in @($env:LOCALAPPDATA, $env:ProgramFiles, ${env:ProgramFiles(x86)})) {
+            if ($base) {
+                foreach ($relative in @('Programs\ZCode', 'ZCode')) {
+                    $candidates += Join-Path $base "$relative\resources\glm\zcode.cjs"
+                }
+            }
+        }
+        foreach ($key in @('HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*', 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*')) {
+            $apps = Get-ItemProperty -Path $key -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -match '^ZCode(?:\s|$)' }
+            foreach ($app in $apps) {
+                if ($app.InstallLocation) { $candidates += Join-Path $app.InstallLocation 'resources\glm\zcode.cjs' }
+            }
+        }
+        $consoleCli = $candidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+        if (-not $consoleCli -and -not $CheckOnly -and -not $NoPrompt -and [Environment]::UserInteractive -and -not [Console]::IsInputRedirected) {
+            $chosen = (Read-Host '未自动找到 zcode，请粘贴 ZCode.exe 的完整路径（不要带引号）').Trim().Trim('"')
+            if ($chosen) { $consoleCli = Join-Path (Split-Path ([IO.Path]::GetFullPath($chosen))) 'resources\glm\zcode.cjs' }
+        }
+    }
+    if (-not $consoleCli) { throw '未找到 zcode。请安装并登录桌面版，或使用 -ZcodePath 指定 ZCode.exe 的完整路径。' }
+    $consoleCli = [IO.Path]::GetFullPath($consoleCli)
     $desktopRoot = Split-Path (Split-Path (Split-Path $consoleCli))
     $desktopExe = Join-Path $desktopRoot 'ZCode.exe'
-    if (-not (Test-Path -LiteralPath $desktopExe)) { throw "未找到 zcode：$desktopExe。请检查 data/config.json 中的 zcodeCli 路径。" }
+    if (-not (Test-Path -LiteralPath $desktopExe -PathType Leaf)) { throw "未找到 zcode：$desktopExe。请用 -ZcodePath 指定安装路径，或检查 data/config.json 中的 zcodeCli。" }
+    if (-not (Test-Path -LiteralPath $consoleCli -PathType Leaf)) { throw "zcode 安装中缺少运行时：$consoleCli。此安装版本可能不兼容，详见 README。" }
+    if ($CheckOnly) {
+        Write-Host "Node.js: $nodeVersion"
+        Write-Host "zcode: $desktopExe"
+        Write-Host ('SSH: ' + $(if (Get-Command ssh -CommandType Application -ErrorAction SilentlyContinue) { 'available' } else { 'not installed (optional)' }))
+        Write-Host '安装路径检查通过；未启动桌面或控制台，未验证登录、模型与桌面协议。'
+        exit 0
+    }
+    New-Item -ItemType Directory -Path $consoleLogDir -Force | Out-Null
+    # Pass the discovered installation to the server's normal config writer.
+    $env:CTF_OPS_ZCODE_CLI = $consoleCli
     $desktopRunning = Get-Process -Name 'ZCode' -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $desktopExe }
     if (-not $desktopRunning) {
         Start-Process -FilePath $desktopExe -ArgumentList '--remote-debugging-address=127.0.0.1', '--remote-debugging-port=9231' -WindowStyle Hidden -RedirectStandardOutput (Join-Path $consoleLogDir 'zcode-startup.log') -RedirectStandardError (Join-Path $consoleLogDir 'zcode-startup-error.log')
@@ -36,6 +88,7 @@ try {
 } catch {
     Write-Host ('启动失败：' + $_.Exception.Message)
     try {
+        New-Item -ItemType Directory -Path $consoleLogDir -Force | Out-Null
         Add-Content -LiteralPath (Join-Path $consoleLogDir 'console-errors.log') -Value ("$(Get-Date -Format o) 启动失败`n$($_.Exception)`n") -Encoding UTF8
         Write-Host '详情已保存到 data/console-errors.log。'
     } catch { Write-Host '无法保存错误日志，请检查 data 目录权限。' }

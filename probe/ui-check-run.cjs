@@ -14,7 +14,7 @@ const path = require('path');
 const ROOT = path.resolve(__dirname, '..');
 const HOST = '127.0.0.1';
 const PORT = 0;
-const KNOWN_PLAYWRIGHT = 'C:/Users/lenovo/Tools/playwright-mcp/node_modules/playwright';
+const KNOWN_PLAYWRIGHT = require('node:path').join(require('node:os').homedir(), 'Tools/playwright-mcp/node_modules/playwright');
 
 function resolvePlaywright() {
   for (const target of [process.env.PLAYWRIGHT_MODULE, 'playwright', KNOWN_PLAYWRIGHT].filter(Boolean)) {
@@ -26,8 +26,8 @@ function resolvePlaywright() {
 const playwright = resolvePlaywright();
 if (!playwright) {
   console.error('未找到 Playwright。请通过环境变量指向其安装路径后重试：');
-  console.error('  PLAYWRIGHT_MODULE=<playwright 模块路径> node probe/ui-check-run.cjs');
-  console.error(`例如：PLAYWRIGHT_MODULE=${KNOWN_PLAYWRIGHT} node probe/ui-check-run.cjs`);
+  console.error("  $env:PLAYWRIGHT_MODULE = 'C:\\Tools\\playwright\\node_modules\\playwright'");
+  console.error('  node probe/ui-check-run.cjs');
   process.exit(2);
 }
 
@@ -48,7 +48,7 @@ server.listen(PORT, HOST, run);
 
 // 各专项互不依赖(各自的夹具页面与上下文),默认一起并行跑;`--<名字>-only` 只跑一项。
 // 单项超过 2 分钟按失败处理:页面里等不到的条件(如无头浏览器自动取消的 confirm)否则会让整轮无限挂起。
-const CHECKS = ['main', 'audit', 'project', 'maintenance', 'dispatch', 'mcp', 'quiz', 'settings', 'regex', 'workspace', 'alert', 'output', 'layout', 'archive', 'contest'];
+const CHECKS = ['main', 'audit', 'project', 'maintenance', 'dispatch', 'mcp', 'quiz', 'settings', 'regex', 'workspace', 'alert', 'output', 'layout', 'archive', 'contest', 'linux'];
 const CHECK_TIMEOUT_MS = 120000;
 
 async function run() {

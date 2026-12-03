@@ -73,6 +73,8 @@ function renderPrompt(c, rctx) {
   if (rctx) out = `远程 Linux 项目根目录：${rctx.root}\n本题规则绝对路径：${rctx.ruleFile}\n本题工件绝对路径：${rctx.dir}/artifacts/\n项目根目录与本题目录不同，所有文件操作明确指定本题绝对路径。\n\n` + out;
   if (!out.includes(SEARCH_POLICY)) out = SEARCH_POLICY + '\n\n' + out;
   if (v && v.body && String(v.body).trim()) out += '\n\n---\n\n' + render(rctx ? v.body.replace('切对应分类模块', '按对应题型方法分析') : v.body);
+  const environment = linuxHosts.linuxPrompt(store.config.linux, c);
+  if (environment) out += '\n\n---\n\n' + environment;
   return out.toWellFormed(); // 半个表情(孤立代理项,旧数据里可能残留)一旦发出去,模型接口会拒收整条请求
 }
 
