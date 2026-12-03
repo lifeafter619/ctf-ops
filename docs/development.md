@@ -25,7 +25,7 @@ node probe/load-check.cjs
 node probe/stream-load-check.cjs
 ```
 
-- `run-tests.cjs`：并行跑全部离线测试（约 11 秒）。主回归 `regression-test.cjs` 按 `CTF_TEST_SHARD` 拆成多份各占一个进程，其余测试文件各一个进程；单个进程超过 3 分钟按失败处理。仍可用 `node --test probe/<文件>` 单独跑某个文件。
+- `run-tests.cjs`：并行跑全部离线测试。主回归 `regression-test.cjs` 按 `CTF_TEST_SHARD` 拆成多份各占一个进程，其余测试文件各一个进程；总并发最多为可用核数减一（至少一个），避免小型 Windows 运行器过载；单个进程超过 3 分钟按失败处理。仍可用 `node --test probe/<文件>` 单独跑某个文件。
 - `regression-test.cjs`：REST、调度并发、RPC 断开、状态与日志重试、流式候选/确认协议、模板升级、附件身份与路径边界、自定义字段合并、SQLite 写入范围。
 - `regex-check.cjs`：由主回归调用，也可单独执行；在有父进程超时的隔离进程中验证恶意正则中断、跨会话停用、告警与配置恢复。浏览器驱动另运行 `ui-regex-check.cjs` 检查后台高亮、页面响应和过期结果。
 - `brain-check.cjs`：模块引用、验旗工具契约、native 环境巡检。

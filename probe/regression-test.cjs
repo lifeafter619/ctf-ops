@@ -6652,7 +6652,8 @@ test('a flag window trimmed inside a token never reports the tail of that token 
   for (const size of [1, 2, 3, 5, 7, 4096]) {
     const window = app.makeFlagWindow('flag\\{[^}\\s]{1,64}\\}', ['[a-z]+\\{[a-z_]+\\}'], true), values = [];
     for (let i = 0; i < text.length; i += size) values.push(...window.feed(text.slice(i, i + size)).map(hit => hit.value));
-    assert.deepEqual([...new Set(values)].sort(), ['DASCTF{second_real_one}', 'custom{third_value_ok}', 'flag{abcd_1234_real}'], 'delta size ' + size);
+    const warnings = (await api(app, 'GET', '/api/state')).body.flagRegexWarnings;
+    assert.deepEqual([...new Set(values)].sort(), ['DASCTF{second_real_one}', 'custom{third_value_ok}', 'flag{abcd_1234_real}'], 'delta size ' + size + '; regex warnings: ' + JSON.stringify(warnings));
   }
   // A token that only completes after the window was trimmed is still found, and reset() forgets the trim.
   const window = app.makeFlagWindow('', [], true);
