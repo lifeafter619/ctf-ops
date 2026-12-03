@@ -4932,7 +4932,8 @@ for (const ending of ['solved', 'stopped', 'process-death']) test(`periodic log 
 
 test('suspect channel catches flags split across streaming deltas', t => {
   const app = harness(t);
-  const win = app.makeFlagWindow('flag\\{[^}]+\\}');
+  // Test stream boundaries with the built-in rule; regex-check covers timed custom rules.
+  const win = app.makeFlagWindow(app.store.config.flagRegex);
   const flat = hits => [...hits].map(hit => hit.kind + ':' + hit.value);
   // 完整匹配恰好结束于增量末尾,再跨界拼接出新的 flag:两个都必须检出且只报一次
   // (vm 沙箱返回的对象原型与主 realm 不同,只能比较标量,不能对返回数组 deepEqual)
