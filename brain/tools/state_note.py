@@ -64,9 +64,10 @@ def main() -> int:
     # 落在仓库内时只允许 <repo>/tasks/ 下的题目录，禁止污染仓库根、data/、brain/ 等。
     if not state_dir.is_dir():
         parser.error(f"--state-dir must name an existing directory: {state_dir}")
-    resolved = state_dir.resolve()
-    if resolved != state_dir:
+    # Short 8.3 names also resolve differently; inspect links before normalizing.
+    if any(p.is_symlink() or getattr(p.lstat(), 'st_reparse_tag', 0) for p in (state_dir, *state_dir.parents)):
         parser.error(f"--state-dir must not traverse a symlink or junction: {state_dir}")
+    resolved = state_dir = state_dir.resolve()
     repo_root = Path(__file__).resolve().parents[2]
     if resolved.is_relative_to(repo_root) and resolved.parent != repo_root / "tasks":
         parser.error(f"--state-dir inside the repo must name one task under {repo_root / 'tasks'}: {state_dir}")

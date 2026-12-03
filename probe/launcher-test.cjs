@@ -18,7 +18,10 @@ test('fresh Windows launcher discovers a custom desktop and checks requirements 
   const args = ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', path.join(root, 'start-console.ps1'), '-ZcodePath', path.join(installation, 'ZCode.exe'), '-CheckOnly'];
   const result = spawnSync('powershell.exe', args, { encoding: 'utf8', windowsHide: true, timeout: 10000 });
   assert.equal(result.status, 0, result.stdout + result.stderr);
-  assert.ok(result.stdout.includes('Node.js: ' + process.versions.node)); assert.ok(result.stdout.includes(installation));
+  assert.ok(result.stdout.includes('Node.js: ' + process.versions.node));
+  const reported = /^zcode: (.+)$/m.exec(result.stdout)?.[1].trim();
+  assert.ok(reported, result.stdout);
+  assert.equal(fs.realpathSync.native(reported), fs.realpathSync.native(path.join(installation, 'ZCode.exe')));
   assert.ok(!fs.existsSync(path.join(root, 'unexpected-start')));
   assert.ok(!fs.existsSync(path.join(root, 'data/config.json')), 'check mode must not write user config');
   const run = spawnSync('powershell.exe', args.slice(0, -1), { encoding: 'utf8', windowsHide: true, timeout: 10000 });
