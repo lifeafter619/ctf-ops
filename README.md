@@ -6,6 +6,17 @@
 
 本开发分支新增 [协议 / 浏览器采集、材料审批与自动派发](docs/linker-preparation.md)：支持预填或普通附件自动下载，网盘人工补齐，动态靶机分阶段解题，以及 Misc 本机、其他题型远端的派发规则。
 
+**本分支的两个启动入口：**
+
+| 双击脚本 | 实际运行 | 数据位置 |
+| --- | --- | --- |
+| `启动控制台.cmd` | 本地 `main` 的基础版 | `.launch/main/data`、`.launch/main/tasks`、`.launch/main/exports` |
+| `启动测试版.cmd` | 当前 `feat/agent-plugins-and-ctf-linkers` 测试版 | 当前目录的 `data`、`tasks`、`exports` |
+
+两个入口需要 Git 和完整仓库。基础版首次启动会创建独立的 `.launch/main` 工作目录，以后跟随本地 `main` 更新，不自动联网拉取；不会切换当前开发目录的分支。两版的数据、配置和控制台令牌分别保存，已有数据仍留在测试版，不自动复制；基础版首次使用需重新配置。请先关闭一个控制台窗口再启动另一个，启动器会阻止两个入口同时运行。关闭控制台不等于停止 zcode 中的解题会话，需停止的题目请先在对应版本操作。
+
+以下通用安装说明适用于 `main` 发布版；本测试分支的 ZIP 副本没有 Git 历史，需用 `powershell -NoProfile -ExecutionPolicy Bypass -File .\start-console.ps1` 直接运行当前代码，不能切换基础版。自定义路径和检查参数也可配合 `-Edition Main` / `-Edition Test` 使用；未指定时运行当前目录。
+
 ## 1. 安装软件
 
 | 软件 | 如何准备 |

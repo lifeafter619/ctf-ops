@@ -1,4 +1,5 @@
 data/
+.launch/
 tasks/
 probe/capture-*.jsonl
 *.log

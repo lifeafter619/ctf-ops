@@ -2,14 +2,55 @@
 param(
     [string]$ZcodePath,
     [switch]$CheckOnly,
-    [switch]$NoPrompt
+    [switch]$NoPrompt,
+    [ValidateSet('Current', 'Main', 'Test')][string]$Edition = 'Current'
 )
 
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 Set-Location -LiteralPath $PSScriptRoot
 $consoleLogDir = Join-Path $PSScriptRoot 'data'
+$launcherLock = $null
 try {
+    if ($Edition -ne 'Current') {
+        if (-not (Get-Command git -CommandType Application -ErrorAction SilentlyContinue)) { throw '版本启动需要 Git，请安装 Git for Windows。' }
+        function Invoke-LauncherGit {
+            $result = & git -C $PSScriptRoot @args
+            if ($LASTEXITCODE -ne 0) { throw 'Git 操作失败；请检查上面的错误信息。' }
+            return $result
+        }
+        $launchCache = Join-Path $PSScriptRoot '.launch'
+        New-Item -ItemType Directory -Path $launchCache -Force | Out-Null
+        try { $launcherLock = [IO.File]::Open((Join-Path $launchCache 'console.lock'), 'OpenOrCreate', 'ReadWrite', 'None') }
+        catch { throw '另一个版本启动器正在运行，或无法访问启动锁。请先关闭已有控制台窗口。' }
+        $editionRoot = $PSScriptRoot
+        if ($Edition -eq 'Main') {
+            $mainCommit = Invoke-LauncherGit rev-parse --verify 'refs/heads/main^{commit}'
+            $editionRoot = Join-Path $launchCache 'main'
+            if (Test-Path -LiteralPath $editionRoot) {
+                $registered = Invoke-LauncherGit -c core.quotePath=false worktree list --porcelain
+                if ($registered -notcontains ('worktree ' + $editionRoot.Replace('\', '/'))) { throw '基础版目录不是本仓库管理的工作目录，请人工检查 .launch/main。' }
+                $actualRoot = Invoke-LauncherGit -C $editionRoot rev-parse --show-toplevel
+                if ($actualRoot.Replace('/', '\') -ne $editionRoot -or (Invoke-LauncherGit -C $editionRoot branch --show-current)) { throw '基础版工作目录身份已变化，请人工检查 .launch/main。' }
+                if (Invoke-LauncherGit -C $editionRoot status --porcelain --untracked-files=normal) { throw '基础版工作目录有未提交修改，已停止更新，避免覆盖。请检查 .launch/main。' }
+                if ((Invoke-LauncherGit -C $editionRoot rev-parse HEAD) -ne $mainCommit) {
+                    Invoke-LauncherGit -C $editionRoot checkout --detach $mainCommit | Out-Host
+                }
+            } else {
+                Invoke-LauncherGit worktree add --detach $editionRoot $mainCommit | Out-Host
+            }
+            Write-Host ('基础版：本地 main，工作目录 ' + $editionRoot)
+        } else {
+            if ((Invoke-LauncherGit branch --show-current) -ne 'feat/agent-plugins-and-ctf-linkers') { throw '测试版必须从 feat/agent-plugins-and-ctf-linkers 分支目录启动。' }
+            Write-Host ('测试版：当前功能分支，工作目录 ' + $editionRoot)
+        }
+        $launchArgs = @{}
+        if ($ZcodePath) { $launchArgs.ZcodePath = $ZcodePath }
+        if ($CheckOnly) { $launchArgs.CheckOnly = $true }
+        if ($NoPrompt) { $launchArgs.NoPrompt = $true }
+        & (Join-Path $editionRoot 'start-console.ps1') @launchArgs
+        exit $LASTEXITCODE
+    }
     if (-not (Get-Command node -CommandType Application -ErrorAction SilentlyContinue)) { throw '未找到 Node.js，请安装 Node.js 24 或更高版本后重新启动。' }
     $nodeVersion = & node -p 'process.versions.node'
     if ($LASTEXITCODE -ne 0 -or $nodeVersion -notmatch '^(\d+)\.' -or [int]$Matches[1] -lt 24) {
@@ -93,4 +134,6 @@ try {
         Write-Host '详情已保存到 data/console-errors.log。'
     } catch { Write-Host '无法保存错误日志，请检查 data 目录权限。' }
     exit 1
+} finally {
+    if ($launcherLock) { $launcherLock.Dispose() }
 }

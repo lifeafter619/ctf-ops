@@ -6,6 +6,74 @@ const path = require('node:path');
 const os = require('node:os');
 const { spawn, spawnSync } = require('node:child_process');
 
+test('edition launchers run local main separately and retain the feature checkout and data', { skip: process.platform !== 'win32' }, async t => {
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'ctf-editions-'));
+  t.after(() => { assert.equal(path.dirname(temp), os.tmpdir()); fs.rmSync(temp, { recursive: true, force: true }); });
+  const root = path.join(temp, 'console 中文 with spaces'); fs.mkdirSync(root);
+  const git = (...args) => {
+    const result = spawnSync('git', ['-C', root, ...args], { encoding: 'utf8', windowsHide: true });
+    assert.equal(result.status, 0, result.stderr); return result.stdout.trim();
+  };
+  git('init', '-b', 'main'); git('config', 'user.name', 'Launcher Test'); git('config', 'user.email', 'launcher@example.invalid');
+  fs.writeFileSync(path.join(root, '.gitignore'), '.launch/\ndata/\n');
+  const mainScript = "param([string]$ZcodePath,[switch]$CheckOnly,[switch]$NoPrompt)\nWrite-Output ('MAIN_ONLY|' + $PSScriptRoot + '|' + $CheckOnly + '|' + $NoPrompt + '|' + $ZcodePath)\n"
+    + "$hold = Join-Path $PSScriptRoot 'data/hold-launch'\nif (Test-Path -LiteralPath $hold) { Write-Output 'LOCK_HELD'; while (Test-Path -LiteralPath $hold) { Start-Sleep -Milliseconds 50 } }\nexit 0\n";
+  fs.writeFileSync(path.join(root, 'start-console.ps1'), mainScript);
+  git('add', '.'); git('commit', '-qm', 'base launcher'); const mainHead = git('rev-parse', 'HEAD');
+  git('switch', '-c', 'feat/agent-plugins-and-ctf-linkers');
+  fs.copyFileSync(path.join(__dirname, '../start-console.ps1'), path.join(root, 'start-console.ps1'));
+  fs.copyFileSync(path.join(__dirname, '../启动控制台.cmd'), path.join(root, 'base.cmd'));
+  assert.ok(fs.existsSync(path.join(__dirname, '../启动测试版.cmd')), 'a separate double-click test launcher exists');
+  fs.copyFileSync(path.join(__dirname, '../启动测试版.cmd'), path.join(root, 'test.cmd'));
+  fs.writeFileSync(path.join(root, 'console.js'), "console.log('FEATURE_ONLY|' + __dirname);");
+  git('add', '.'); git('commit', '-qm', 'feature launcher');
+  const installation = path.join(temp, 'desktop app'); fs.mkdirSync(path.join(installation, 'resources/glm'), { recursive: true });
+  fs.copyFileSync(path.join(process.env.SystemRoot, 'System32/where.exe'), path.join(installation, 'ZCode.exe'));
+  fs.writeFileSync(path.join(installation, 'resources/glm/zcode.cjs'), '');
+  fs.mkdirSync(path.join(root, 'data'));
+  const config = JSON.stringify({ zcodeCli: path.join(installation, 'resources/glm/zcode.cjs') });
+  fs.writeFileSync(path.join(root, 'data/config.json'), config);
+  const run = file => spawnSync(process.env.ComSpec || 'cmd.exe', ['/d', '/c', '.\\' + file],
+    { cwd: root, input: '\r\n', encoding: 'utf8', windowsHide: true, timeout: 30000 });
+  const base = run('base.cmd'); assert.equal(base.status, 0, base.stdout + base.stderr);
+  const mainRoot = path.join(root, '.launch/main');
+  assert.ok(base.stdout.includes('MAIN_ONLY|' + mainRoot)); assert.ok(!base.stdout.includes('FEATURE_ONLY'));
+  assert.equal(git('-C', mainRoot, 'rev-parse', 'HEAD'), mainHead);
+  assert.equal(git('branch', '--show-current'), 'feat/agent-plugins-and-ctf-linkers');
+  assert.ok(!fs.existsSync(path.join(mainRoot, 'data/config.json')), 'base does not copy feature settings or sessions');
+  const feature = run('test.cmd'); assert.equal(feature.status, 0, feature.stdout + feature.stderr);
+  assert.ok(feature.stdout.includes('FEATURE_ONLY|' + root)); assert.ok(!feature.stdout.includes('MAIN_ONLY'));
+  assert.equal(fs.readFileSync(path.join(root, 'data/config.json'), 'utf8'), config);
+  const checked = spawnSync('powershell.exe', ['-NoProfile', '-File', path.join(root, 'start-console.ps1'), '-Edition', 'Main', '-CheckOnly', '-NoPrompt', '-ZcodePath', path.join(installation, 'ZCode.exe')],
+    { encoding: 'utf8', windowsHide: true, timeout: 30000 });
+  assert.equal(checked.status, 0, checked.stdout + checked.stderr); assert.match(checked.stdout, /\|True\|True\|/);
+  fs.mkdirSync(path.join(mainRoot, 'data')); fs.writeFileSync(path.join(mainRoot, 'data/keep.txt'), 'keep');
+  const hold = path.join(mainRoot, 'data/hold-launch'); fs.writeFileSync(hold, '');
+  const running = spawn('powershell.exe', ['-NoProfile', '-File', path.join(root, 'start-console.ps1'), '-Edition', 'Main'], { windowsHide: true });
+  let output = ''; const closed = new Promise(resolve => running.on('close', resolve));
+  try {
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('launcher did not acquire its lock: ' + output)), 15000);
+      running.stdout.on('data', data => { output += data; if (output.includes('LOCK_HELD')) { clearTimeout(timer); resolve(); } });
+      running.stderr.on('data', data => { output += data; });
+      running.on('error', error => { clearTimeout(timer); reject(error); });
+      running.on('close', code => { clearTimeout(timer); reject(new Error('launcher exited before lock check: ' + code + output)); });
+    });
+    const blocked = run('test.cmd'); assert.notEqual(blocked.status, 0); assert.ok(!blocked.stdout.includes('FEATURE_ONLY'));
+  } finally { fs.unlinkSync(hold); await closed; }
+  fs.writeFileSync(path.join(mainRoot, 'start-console.ps1'), mainScript.replace('MAIN_ONLY', 'MAIN_UPDATED'));
+  git('-C', mainRoot, 'add', 'start-console.ps1'); git('-C', mainRoot, 'commit', '-qm', 'base update');
+  git('update-ref', 'refs/heads/main', git('-C', mainRoot, 'rev-parse', 'HEAD'));
+  git('-C', mainRoot, 'checkout', '--detach', mainHead);
+  const refreshed = run('base.cmd'); assert.equal(refreshed.status, 0, refreshed.stdout + refreshed.stderr); assert.match(refreshed.stdout, /MAIN_UPDATED/);
+  assert.equal(fs.readFileSync(path.join(mainRoot, 'data/keep.txt'), 'utf8'), 'keep');
+  fs.appendFileSync(path.join(mainRoot, 'start-console.ps1'), '# local edit\n');
+  const dirty = run('base.cmd'); assert.notEqual(dirty.status, 0); assert.ok(!dirty.stdout.includes('MAIN_UPDATED'));
+  assert.ok(fs.readFileSync(path.join(mainRoot, 'start-console.ps1'), 'utf8').includes('# local edit'));
+  git('switch', '--detach'); const wrong = run('test.cmd'); assert.notEqual(wrong.status, 0); assert.ok(!wrong.stdout.includes('FEATURE_ONLY'));
+  for (const file of ['base.cmd', 'test.cmd']) assert.ok(!/(?<!\r)\n/.test(fs.readFileSync(path.join(root, file), 'utf8')));
+});
+
 test('fresh Windows launcher discovers a custom desktop and checks requirements without launching', { skip: process.platform !== 'win32' }, t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ctf-fresh-launch-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
