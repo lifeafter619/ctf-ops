@@ -40,6 +40,20 @@ async function setup(t, platform, routes, env = {}) {
   return { rpc, call, hits, staging, verify, port: server.address().port };
 }
 
+test('metadata-only collection never downloads and staging rejects declared or streamed oversized files', async t => {
+  const { call, hits, staging } = await setup(t, 'ctfd', {
+    'GET /api/v1/challenges/1': ({ send }) => send(200, { data: { id: 1, name: 'bounds', category: 'web', description: 'fixture', files: ['/big.bin', '/stream.bin'] } }),
+    'GET /big.bin': ({ res }) => { res.writeHead(200, { 'Content-Length': 2 * 1048576 }); res.end(Buffer.alloc(2 * 1048576)); },
+    'GET /stream.bin': ({ res }) => { res.writeHead(200); res.write(Buffer.alloc(700000)); res.end(Buffer.alloc(700000)); },
+  }, { LINKER_TOKEN: 'fixture', LINKER_MAX_ATTACHMENT_MB: '1' });
+  const metadata = await call('get_challenge', { id: '1', downloadAttachments: false });
+  assert.deepEqual(metadata.attachments, []); assert.equal(metadata.attachmentLinks.length, 2); assert.equal(hits.length, 1);
+  assert.equal(metadata.preparation.target.kind, 'unknown'); assert.equal(metadata.preparation.materials, 'required');
+  const downloaded = await call('get_challenge', { id: '1' });
+  assert.equal(downloaded.attachments.length, 0); assert.equal(downloaded.attachmentErrors.length, 2);
+  assert.equal(fs.readdirSync(staging, { recursive: true }).some(p => /\.part$/.test(p)), false);
+});
+
 test('capabilities never return URL credentials or query tokens', async t => {
   const base = await setup(t, 'ctfd', {}, { LINKER_TOKEN: 'token', LINKER_URL: 'http://user:password@127.0.0.1:1/path?token=query-secret' });
   const caps = await base.call('get_capabilities');

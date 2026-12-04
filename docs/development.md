@@ -23,6 +23,8 @@ node probe/performance-check.cjs
 node probe/ui-performance-check.cjs
 node probe/load-check.cjs
 node probe/stream-load-check.cjs
+node --expose-gc probe/preparation-performance.cjs
+node probe/browser-linker-ui.cjs
 ```
 
 - `run-tests.cjs`：并行跑全部离线测试。主回归 `regression-test.cjs` 按 `CTF_TEST_SHARD` 拆成多份各占一个进程，其余测试文件各一个进程；总并发最多为可用核数减一（至少一个），避免小型 Windows 运行器过载；单个进程超过 3 分钟按失败处理。仍可用 `node --test probe/<文件>` 单独跑某个文件。
@@ -34,6 +36,9 @@ node probe/stream-load-check.cjs
 - `fresh-install-test.cjs`：在临时中文/空格路径和独立用户目录启动真实服务，验证首次配置、页面和提示词；桌面用替身隔离，不调用真实模型。
 - `mcp-test.cjs`：经 stdio 驱动真实 MCP 服务进程，对接隔离控制台：握手、工具清单、推题与附件、模型/推理等级校验、派发、打断、输出分块轮询、判定 flag、比赛全貌、改题/归档/删除/附件、板块/模板/配置与 flag 自检、平台题目幂等同步（platformId、链接附件）与事件等待，以及错误回传。主回归另覆盖「设置 → 接入」的导入接口：用 PATH 替身和假的协议处理器调用，不改动本机真实配置。
 - `memory-check.cjs`：隔离进程 + 显式 GC，检查环形缓冲、flag 窗口、日志截断/重试及 RPC 剩余行的保留内存。
+- `preparation-test.cjs` / `browser-linker-test.cjs`：已纳入离线总回归，覆盖阶段审批、来源同步保护、同源配对、附件变更与撤销、排队续解及磁盘故障回滚。
+- `preparation-performance.cjs`：64 MiB 文件首次/重复校验、峰值文件缓冲、2,000 次就绪与审批摘要计算；临时目录隔离，不读用户附件。
+- `browser-linker-ui.cjs`：实际加载 MV3 扩展，使用本地平台夹具验证采集、批量预填、下载上传、阶段续解、页面操作及人工点击确认；无真实平台登录或模型调用。测试扩展副本预授予夹具站点权限，不覆盖浏览器原生授权对话框。
 - `performance-check.cjs`：真实控制台/桥接代码配合合成原生服务，对比 `da99a78` 与工作区的 1/4/16 并发续喂；不调用真实模型。
 - `ui-performance-check.cjs`：隔离浏览器对比 80/500/1,000 卡片的状态事件、文本增量和状态刷新；不读取题目现场。
 - `load-check.cjs`：5,000 卡片调度、512 静默会话、64 路共 64,000 次日志增量、磁盘故障恢复及 16 个并发 HTTP 读者。可传入旧版本源码目录或 Git 版本比较。

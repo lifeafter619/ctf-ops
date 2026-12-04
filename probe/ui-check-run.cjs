@@ -48,7 +48,7 @@ server.listen(PORT, HOST, run);
 
 // 各专项互不依赖(各自的夹具页面与上下文),默认一起并行跑;`--<名字>-only` 只跑一项。
 // 单项超过 2 分钟按失败处理:页面里等不到的条件(如无头浏览器自动取消的 confirm)否则会让整轮无限挂起。
-const CHECKS = ['main', 'audit', 'project', 'maintenance', 'dispatch', 'mcp', 'quiz', 'settings', 'regex', 'workspace', 'alert', 'output', 'layout', 'archive', 'contest', 'linux'];
+const CHECKS = ['main', 'audit', 'project', 'maintenance', 'dispatch', 'mcp', 'quiz', 'settings', 'regex', 'workspace', 'alert', 'output', 'layout', 'archive', 'contest', 'linux', 'preparation'];
 const CHECK_TIMEOUT_MS = 120000;
 
 async function run() {

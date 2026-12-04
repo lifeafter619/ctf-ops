@@ -15,6 +15,7 @@ const { exportWriteups, findWriteup } = require('./wp-export.cjs');
 const { renderPage, pageFiles } = require('./web/page.cjs');
 const { clipText, sanitizeFileName } = require('./attachment-name.cjs');
 const linuxHosts = require('./linux-hosts.cjs');
+const preparation = require('./challenge-preparation.cjs');
 
 const ROOT = __dirname;
 const DATA_DIR = path.join(ROOT, 'data');
@@ -168,6 +169,7 @@ function defaultConfig() {
     // local 不在表内:由 zcodeCli/workspace/defaultModel 驱动。变更需重启生效。
     executors: [],
     linux: { hosts: [], defaults: [], byBoard: {} },
+    dispatchRouting: { default: 'local', byBoard: {}, contests: {} },
   };
 }
 
@@ -226,14 +228,8 @@ const store = {
       if (c.sessionId && c.nativeSession == null && ((!c.executor || c.executor === 'local') || c.remoteSession?.native)) c.nativeSession = true;
       restoreWorkflow(c);
     }
-    // 老数据回填执行器归属:未标或指向已删除执行器配置的统一回落 local(派发时会再校验)
-    for (const c of this.challenges) if (c.executor !== 'local' && !this.config.executors.some(e => e.id === c.executor)) {
-      if (c.executor) {
-        c.engine = null; c.sessionId = null; c.remoteSession = null; c.nativeSession = false;
-        c.status = c.flag ? 'solved' : 'draft';
-      }
-      c.executor = 'local';
-    }
+    // Preserve an unavailable remote route and its session; dispatch must fail closed.
+    for (const c of this.challenges) c.executor ||= 'local';
     // 重启后游标接着上次的最大时间戳走:否则 timelineAt 在第一条新事件之前是 0,wait_for_events 会把全部历史当成新动态
     for (const c of this.challenges) lastTimelineAt = Math.max(lastTimelineAt, c.timeline?.at(-1)?.t || 0);
     this.templates = readJson('templates.json', null) || DEFAULT_TEMPLATES();

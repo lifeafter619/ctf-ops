@@ -8,6 +8,27 @@ const { spawn } = require('node:child_process');
 const source = fs.readFileSync(path.join(__dirname, 'regression-test.cjs'), 'utf8');
 const harness = new Function('require', '__dirname', source.slice(0, source.indexOf("test('operator candidates")) + '\nreturn harness;')(require, __dirname);
 
+test('MCP attachment redirects remove all custom credentials on a different origin', async t => {
+  const { call } = await setup(t); let leaked, hits = 0;
+  const http = require('node:http');
+  const destination = http.createServer((req, res) => { hits++; leaked = req.headers['x-api-key']; res.end('fixture'); });
+  await new Promise(r => destination.listen(0, '127.0.0.1', r));
+  const origin = http.createServer((req, res) => { assert.equal(req.headers['x-api-key'], 'fixture-secret'); res.writeHead(307, { Location: 'http://127.0.0.1:' + destination.address().port + '/file.bin' }); res.end(); });
+  await new Promise(r => origin.listen(0, '127.0.0.1', r));
+  t.after(() => { for (const s of [origin, destination]) { s.close(); s.closeAllConnections(); } });
+  const result = await call('push_challenge', { title: 'redirect fixture', board: 'web', attachments: ['http://127.0.0.1:' + origin.address().port + '/file'], attachmentHeaders: { 'X-Api-Key': 'fixture-secret' } });
+  assert.equal(result.error, false, result.text); assert.equal(hits, 1); assert.equal(leaked, undefined);
+});
+
+test('MCP refuses redirects into a cloud drive before following the link', async t => {
+  const { call } = await setup(t);
+  const origin = require('node:http').createServer((req, res) => { res.writeHead(302, { Location: 'https://pan.baidu.com/s/fixture-no-network' }); res.end(); });
+  await new Promise(r => origin.listen(0, '127.0.0.1', r));
+  t.after(() => { origin.close(); origin.closeAllConnections(); });
+  const result = await call('push_challenge', { title: 'drive redirect', board: 'web', attachments: ['http://127.0.0.1:' + origin.address().port + '/file'] });
+  assert.match(result.text, /Cloud drive download requires a human/);
+});
+
 test('MCP batches retain every attachment after filename sanitization and truncation', async t => {
   const { app, call } = await setup(t);
   const names = ['a:b.bin', 'a?b.bin', ' a_b.bin. ', 'x'.repeat(140) + 'A.zip', 'x'.repeat(140) + 'B.zip',
@@ -100,7 +121,7 @@ test('the server completes the handshake and lists tools with schemas', async t 
   assert.deepEqual(tools.map(tool => tool.name).sort(), ['add_attachments', 'archive_challenges', 'ask_quiz', 'continue_challenge', 'create_board', 'create_contest', 'delete_board',
     'delete_challenge', 'dispatch_challenge', 'export_writeups', 'get_challenge', 'get_config', 'get_contest', 'get_messages', 'get_output', 'get_status', 'get_templates',
     'import_challenges', 'judge_flag', 'list_challenges', 'list_contests', 'list_models', 'list_quiz', 'preview_prompt', 'push_challenge', 'remove_attachment', 'reorder_challenges', 'retry_followup',
-    'run_diagnostics', 'send_message', 'stop_challenge', 'test_flag_format', 'update_board', 'update_challenge', 'update_config', 'update_templates', 'wait_for_events']);
+    'run_diagnostics', 'send_message', 'stop_challenge', 'test_flag_format', 'update_board', 'update_challenge', 'update_config', 'update_templates', 'wait_for_events', 'list_browser_links', 'browser_command', 'get_browser_result', 'sync_challenge_source'].sort());
   for (const tool of tools) { assert.equal(tool.inputSchema.type, 'object'); assert.ok(tool.description); assert.equal(tool.run, undefined); }
   const hints = name => tools.find(tool => tool.name === name).annotations;
   assert.deepEqual(hints('get_contest'), { readOnlyHint: true, destructiveHint: false }, 'read-only tools are marked so clients can skip confirmation');
@@ -462,7 +483,9 @@ test('an upper-layer agent syncs a platform challenge list idempotently and foll
   assert.deepEqual([alpha.contest, alpha.platformId, alpha.status, alpha.extra.target], ['Sync Cup', '101', 'draft', 'http://10.0.0.9/']);
   assert.deepEqual(alpha.attachments.map(a => a.origName).join(), 'chall src.zip,task.bin,task (2).bin', 'download names come from the response header, then from the link; a repeated name is numbered, not overwritten');
   assert.deepEqual([...fs.readFileSync(path.join(app.root, 'tasks', alpha.dir, 'chall src.zip'))], [80, 75, 3, 4], 'downloaded bytes arrive intact');
-  assert.ok(!fs.readFileSync(path.join(app.root, 'tasks', alpha.dir, 'meta.json'), 'utf8').includes('101'), 'the platform id stays out of the directory the solver reads');
+  const meta = JSON.parse(fs.readFileSync(path.join(app.root, 'tasks', alpha.dir, 'meta.json'), 'utf8'));
+  assert.equal(meta.platformId, undefined, 'the platform identity is not a solver fact');
+  assert.equal(meta.source, undefined, 'source synchronization records stay outside the solver directory');
 
   // 平台改了题名、分类映射也修好了:重推整份列表只补上缺的那一道
   list[0].title = 'alpha v2'; list[2].board = 'reverse';

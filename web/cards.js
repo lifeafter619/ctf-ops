@@ -717,7 +717,8 @@ function refreshCardShell(c) {
   const feedInp = card.querySelector('.feedrow input');
   const running = c.turnActive || c.status === 'running', queued = c.status === 'queued';
   go.textContent = card._dispatching ? '派发中…' : c.status === 'draft' ? '派发' : '重新派发';
-  go.style.display = (running || queued) ? 'none' : '';
+  refreshPreparation(c, card);
+  go.style.display = (running || queued || c.preparation) ? 'none' : '';
   go.disabled = !!c.archived || !!c.executionPaused || !!card._dispatching || attachmentsPending(c);
   const stopBtn = ensureStopBtn(card);
   stopBtn.style.display = (running || queued) ? '' : 'none';

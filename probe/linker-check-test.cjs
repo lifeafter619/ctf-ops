@@ -32,7 +32,7 @@ test('checker completes the read profile, follows tool and challenge pages, and 
   assert.doesNotMatch(result.stdout + result.stderr, /secret |fixture\.bin/);
 });
 
-for (const mode of ['structured', 'unicode', 'split-utf8', 'empty', 'no-optionals', 'attachment', 'stuck']) test(`checker accepts ${mode} with explicit coverage limits`, async t => {
+for (const mode of ['structured', 'unicode', 'split-utf8', 'empty', 'no-optionals', 'read-only', 'attachment', 'stuck']) test(`checker accepts ${mode} with explicit coverage limits`, async t => {
   const result = await run(t, mode, ['--details']);
   assert.equal(result.code, 0, result.stderr + result.stdout);
   const report = JSON.parse(result.stdout);

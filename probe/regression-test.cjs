@@ -73,7 +73,7 @@ function harness(t, options = {}) {
     clearTimeout, setInterval: (fn, ms) => { intervals.set(ms, fn); return 0; }, clearInterval,
   });
   // Baseline comparisons (performance-check, load-check) evaluate older sources that predate some of these names.
-  const exported = 'store zc ZcClient RingBuf sessions queue pump indexer server INDEX_REQUIRED_COLS T_GLOBAL SEARCH_POLICY DEFAULT_TEMPLATES renderPrompt precheckModel makeFlagWindow newChallenge mirrorMeta dispatchChallenge stopChallenge feedChallenge turnStarted turnCompleted appendDelta flushAllLogs setStatus reconcile correctStaleRunning sseClients sseSend autoWriteup nativeWorkspace pauseNativeSessions killOrphanAppServer sidIndex challengeBySession RemoteCliExecutor remoteExecutors executorIdOf startupRemoteExecutors cleanupCancelledUploads parseQuizAnswers quizChannels quizLevelParams armStartupWatch verifyWriteupArtifact extractWriteupBlock sanitizeTitle remoteSafeNameOk restoreWorkflow upgradeFactoryTemplates setStall logTailCache'.split(' ');
+  const exported = 'store zc ZcClient RingBuf sessions queue pump indexer server INDEX_REQUIRED_COLS T_GLOBAL SEARCH_POLICY DEFAULT_TEMPLATES renderPrompt precheckModel makeFlagWindow newChallenge mirrorMeta dispatchChallenge stopChallenge feedChallenge turnStarted turnCompleted appendDelta flushAllLogs setStatus reconcile correctStaleRunning sseClients sseSend autoWriteup nativeWorkspace pauseNativeSessions killOrphanAppServer sidIndex challengeBySession RemoteCliExecutor remoteExecutors executorIdOf startupRemoteExecutors cleanupCancelledUploads quizAsk quizRemove quizSave quizBegin quizRun stopExpiredTargets verifyPreparationFiles parseQuizAnswers quizChannels quizLevelParams armStartupWatch verifyWriteupArtifact extractWriteupBlock sanitizeTitle remoteSafeNameOk restoreWorkflow upgradeFactoryTemplates setStall logTailCache'.split(' ');
   if (!monolith) for (const name of PARTS.slice(0, -1)) vm.runInContext(readPart(name), context, { filename: partFile(repo, name) });
   const app = vm.runInContext(source.slice(0, boundary)
     + `\n({${exported.map(name => `${name}: typeof ${name} === 'undefined' ? undefined : ${name}`).join(', ')}})`, context);
@@ -5370,24 +5370,26 @@ test('challenges default to the local executor', t => {
   assert.equal(c.executor, 'local');
 });
 
-test('restart folds stale executor ids back to local', t => {
+test('restart preserves missing executor identity', t => {
   const app = harness(t);
   const c = app.add('executor-fallback');
   c.executor = 'ghost';
   app.store._save('challenges.json', app.store.challenges);
   app.store.load();
-  assert.equal(app.store.challenges.find(x => x.id === c.id)?.executor, 'local');
+  assert.equal(app.store.challenges.find(x => x.id === c.id)?.executor, 'ghost');
 });
 
-test('removing an executor leaves its saved cards editable and locally dispatchable', async t => {
+test('missing executor preserves history until explicit operator migration', async t => {
   const app = harness(t), c = app.add('removed-executor');
   c.executor = 'removed'; c.engine = 'claude'; c.sessionId = 'r_previous'; c.status = 'solved';
   c.flag = 'result{previous}'; c.remoteSession = { id: 'eng-previous', executor: 'removed', engine: 'claude', dir: c.dir };
   app.store._save('challenges.json', app.store.challenges); app.store.load();
   const restored = app.store.challenges.find(x => x.id === c.id);
   assert.equal((await api(app, 'PUT', `/api/challenges/${c.id}`, { desc: 'updated' })).status, 200);
-  assert.equal(restored.sessionId, null); assert.equal(restored.remoteSession, null);
-  assert.equal(restored.flag, 'result{previous}', 'migration must preserve recorded results');
+  assert.equal(restored.sessionId, 'r_previous'); assert.equal(restored.remoteSession.id, 'eng-previous');
+  assert.equal((await api(app, 'POST', `/api/challenges/${c.id}/dispatch`, { force: true })).status, 503);
+  assert.equal(restored.flag, 'result{previous}', 'missing executor must preserve recorded results');
+  assert.equal((await api(app, 'PUT', `/api/challenges/${c.id}`, { executor: 'local' })).status, 200);
   assert.equal((await api(app, 'POST', `/api/challenges/${c.id}/dispatch`, { force: true })).status, 200);
   assert.ok(restored.sessionId.startsWith('sess_'));
 });
@@ -7371,4 +7373,121 @@ test('Linux probes survive unchanged pool saves but reject connection changes ev
   await api(app, 'PUT', '/api/config', { linux: config });
   pending.resolve({ checkedAt: Date.now(), sshOk: true, systemOk: false });
   assert.equal((await again).status, 409);
+});
+
+test('managed challenges wait for inputs, need phase approval, and resume analysis sessions', async t => {
+  const app = harness(t), c = app.add('prepared');
+  const endpoint = `/api/challenges/${c.id}`;
+  assert.equal((await api(app, 'PUT', endpoint, { preparation: { materials: 'none', target: { kind: 'dynamic', state: 'stopped' } } })).status, 200);
+  await assert.rejects(app.dispatchChallenge(c, true), /审批|靶机|条件/);
+  const disk = path.join(app.root, 'tasks', c.dir, 'a.txt'); fs.writeFileSync(disk, 'source');
+  c.attachments.push({ origName: 'a.txt', diskPath: path.relative(app.root, disk), size: 6, sha256: 'a' });
+  await api(app, 'PUT', endpoint, { preparation: { materials: 'ready', target: { kind: 'dynamic', state: 'stopped' } } });
+  assert.equal((await api(app, 'POST', endpoint + '/approve', { phase: 'analysis', start: true })).status, 200);
+  const sid = c.sessionId; assert.ok(sid);
+  assert.match(app.renderPrompt(c), /附件分析/);
+  app.turnCompleted(c); await tick();
+  await api(app, 'PUT', endpoint, { extra: { target: 'http://target.test' }, preparation: { materials: 'ready', target: { kind: 'dynamic', state: 'running' } } });
+  await assert.rejects(app.feedChallenge(c, 'continue'), /审批/);
+  const started = await api(app, 'POST', endpoint + '/approve', { phase: 'full', start: true });
+  assert.equal(started.status, 200, JSON.stringify(started.body));
+  assert.equal(c.sessionId, sid, 'full solve continues the analyzed session');
+  assert.equal((await api(app, 'POST', endpoint + '/approve', { phase: 'full', start: true })).status, 409);
+});
+
+test('platform identity is unique at the HTTP boundary', async t => {
+  const app = harness(t), data = { boardId: 'web', title: 'same-source', contest: 'cup', platformId: 'site:cup:1' };
+  const results = await Promise.all([api(app, 'POST', '/api/challenges', data), api(app, 'POST', '/api/challenges', data)]);
+  assert.deepEqual(results.map(r => r.status).sort(), [200, 200]);
+  assert.equal(results[0].body.challenge.id, results[1].body.challenge.id);
+  assert.equal(app.store.challenges.length, 1);
+});
+
+test('queued managed work rechecks revoked approval and expired targets', async t => {
+  const app = harness(t), c = app.add('expired-queue');
+  app.store.config.maxConcurrent = 1;
+  const busy = app.add('busy'); await app.dispatchChallenge(busy, true);
+  const endpoint = `/api/challenges/${c.id}`;
+  await api(app, 'PUT', endpoint, { preparation: { materials: 'none', target: { kind: 'dynamic', state: 'running', expiresAt: Date.now() + 60000 } }, extra: { target: 'http://target.test' } });
+  assert.equal((await api(app, 'POST', endpoint + '/approve', { phase: 'full', start: true })).status, 200);
+  assert.equal(c.status, 'queued');
+  c.preparation.target.expiresAt = 1;
+  app.turnCompleted(busy); await tick(); app.pump(); await tick();
+  assert.equal(c.sessionId, null);
+  assert.notEqual(c.status, 'queued');
+});
+
+
+
+test('revoked slow stop requests cannot mutate a running session', async t => {
+  const app = harness(t), c = app.add('revoked-stop');
+  await app.dispatchChallenge(c, true);
+  await api(app, 'GET', '/api/state');
+  const entered = new Promise(resolve => app.server.once('request', resolve));
+  const pending = delayedBody(app, 'POST', `/api/challenges/${c.id}/stop`, '{"note":');
+  await entered; await api(app, 'POST', '/api/config/reset-token');
+  pending.request.end('"fixture"}');
+  assert.equal(await pending.response, 401); assert.equal(c.status, 'running');
+});
+
+test('failed durable attachment deletion preserves bytes and manifest', async t => {
+  const app = harness(t), c = app.add('delete-failure');
+  await api(app, 'PUT', `/api/challenges/${c.id}/attachments?name=proof.bin`, 'evidence');
+  const save = app.store._save; app.store._save = (file, value) => file !== 'challenges.json' && save.call(app.store, file, value);
+  assert.equal((await api(app, 'DELETE', `/api/challenges/${c.id}/attachments/0`)).status, 507);
+  assert.equal(c.attachments.length, 1); assert.equal(fs.readFileSync(path.join(app.root, 'tasks', c.dir, 'proof.bin'), 'utf8'), 'evidence');
+  app.store._save = save;
+});
+
+
+test('quiz provider redirects cannot leak API credentials or question bodies', async t => {
+  const app = harness(t); let hits = 0;
+  const destination = http.createServer((req, res) => { hits++; res.end('{}'); });
+  await new Promise(resolve => destination.listen(0, '127.0.0.1', resolve));
+  const provider = http.createServer((req, res) => { req.resume(); res.writeHead(307, { Location: 'http://127.0.0.1:' + destination.address().port }); res.end(); });
+  await new Promise(resolve => provider.listen(0, '127.0.0.1', resolve));
+  t.after(() => { for (const server of [provider, destination]) { server.close(); server.closeAllConnections(); } });
+  await assert.rejects(app.quizAsk({ type: 'anthropic-messages', baseUrl: 'http://127.0.0.1:' + provider.address().port, apiKey: 'fixture-secret' }, 'fixture', {}, 'private fixture', []));
+  assert.equal(hits, 0);
+});
+
+test('quiz save failures retry, clean shutdown retains answers, and failed delete preserves images', async t => {
+  const app = harness(t), dir = path.join(app.root, 'data', 'quiz'); fs.mkdirSync(dir, { recursive: true });
+  const item = { id: 'q_abcd', status: 'done', reply: 'fixture answer', images: [{ file: 'q_abcd-0.png' }] };
+  fs.writeFileSync(path.join(dir, 'q_abcd-0.png'), 'fixture image'); app.store.quiz = { items: [item] };
+  const save = app.store._save; let failed = true;
+  app.store._save = function(file, data) { if (file === 'quiz.json' && failed) { failed = false; return false; } return save.call(this, file, data); };
+  assert.equal(app.quizSave(), false); assert.ok(app.store._timers.quiz);
+  await new Promise(resolve => setTimeout(resolve, 650));
+  assert.equal(JSON.parse(fs.readFileSync(path.join(app.root, 'data', 'quiz.json'))).items[0].reply, 'fixture answer');
+  item.reply = 'shutdown answer'; app.flushState();
+  assert.equal(JSON.parse(fs.readFileSync(path.join(app.root, 'data', 'quiz.json'))).items[0].reply, 'shutdown answer');
+  app.store._save = function(file, data) { return file === 'quiz.json' ? false : save.call(this, file, data); };
+  assert.throws(() => app.quizRemove(item), /保存失败/);
+  assert.equal(app.store.quiz.items.length, 1); assert.ok(fs.existsSync(path.join(dir, 'q_abcd-0.png')));
+  app.store._save = save;
+});
+
+test('archived inactive native history does not reserve global recovery admission', async t => {
+  const app = harness(t), archived = app.add('archived-history'), fresh = app.add('fresh');
+  Object.assign(archived, { archived: true, sessionId: 'sess_archived', status: 'solved', flag: 'result{archived}', verdictRevision: 1, pendingAction: { sessionId: 'sess_archived', revision: 1, status: 'sent', completedAt: Date.now() } });
+  app.zc.desktop = {}; let subscribed = false;
+  app.zc.subscribe = async sid => { if (sid === archived.sessionId) { subscribed = true; throw new Error('history unavailable'); } };
+  await app.reconcile(); assert.equal(subscribed, false);
+  app.zc.desktop = null;
+  assert.equal((await app.dispatchChallenge(fresh, true)).ok, true);
+});
+
+test('failed quiz retry persistence keeps the previous answer and does not call a model', async t => {
+  const app = harness(t);
+  const item = { id: 'q_abcd', status: 'done', reply: 'previous answer', answers: [{ answer: 'B' }], images: [], error: '', rev: 3, ms: 123, model: { providerId: 'fixture', modelId: 'm' } };
+  app.store.quiz = { items: [item] };
+  app.zc.desktop = { models: async () => ({ result: { providers: [{ providerId: 'fixture', providerName: 'Fixture', models: [{ modelId: 'm', config: {} }] }] } }), request: async () => assert.fail('model must not run') };
+  app.store.config.quizModel = item.model;
+  const before = JSON.parse(JSON.stringify(item)), save = app.store._save;
+  app.store._save = function(file, data) { return file === 'quiz.json' ? false : save.call(this, file, data); };
+  assert.equal((await api(app, 'POST', '/api/quiz/q_abcd/retry', {})).status, 507);
+  assert.deepEqual(JSON.parse(JSON.stringify(item)), before);
+  app.store._save = save; app.flushState();
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(app.root, 'data/quiz.json'))).items[0], before);
 });

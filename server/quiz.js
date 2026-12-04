@@ -19,7 +19,7 @@ function quizStore() {
   for (const item of data.items) if (item.status === 'running') { item.status = 'failed'; item.error = '控制台重启时请求被中断，请重试'; }
   return store.quiz = data;
 }
-const quizSave = () => store._save('quiz.json', quizStore());
+const quizSave = () => { const ok = store._save('quiz.json', quizStore()); if (!ok) store.saveSoon('quiz'); return ok; };
 const quizItem = id => quizStore().items.find(item => item.id === id);
 
 // --- 渠道与模型能力:zcode 个人渠道配置 + 安装目录里的内置规则,这里不另存一份 ---
@@ -164,7 +164,7 @@ async function quizAsk(channel, modelId, params, text, images) {
   const send = async levelParams => {
     const request = quizRequest(channel, modelId, levelParams, text, images);
     // ponytail: 非流式,整段答案一次返回;思考很久被中间网关掐断时改成流式读取
-    const response = await fetch(request.url, { method: 'POST', signal: AbortSignal.timeout(300000),
+    const response = await fetch(request.url, { method: 'POST', redirect: 'error', signal: AbortSignal.timeout(300000),
       headers: { 'Content-Type': 'application/json', ...request.headers }, body: JSON.stringify(request.body) });
     const raw = await response.text();
     let data = null; try { data = JSON.parse(raw); } catch {}
@@ -261,7 +261,8 @@ async function quizBegin(item) {
     : '没有可用的模型渠道：请连接 zcode 桌面（Start Plan 等账号渠道经它作答），或在 zcode 里添加带 API Key 的渠道');
   // rev:页面据此丢弃晚到的旧快照(发题的 HTTP 应答可能比「已失败」的 SSE 事件晚到)
   Object.assign(item, { model, status: 'running', reply: '', answers: [], error: '', ms: 0, rev: (item.rev || 0) + 1 });
-  quizSave(); sseSend({ type: 'quiz', item });
+  if (!quizSave()) throw httpError(507, '题目保存失败，未启动模型请求');
+  sseSend({ type: 'quiz', item });
 }
 
 // --- 路由 ---
@@ -307,17 +308,18 @@ route('POST', /^\/api\/quiz$/, async (req, res, m, urlObj) => {
 });
 function quizRemove(item) {
   const data = quizStore();
+  const prior = data.items;
   data.items = data.items.filter(value => value !== item);
+  if (!quizSave()) { data.items = prior; throw httpError(507, '删除状态保存失败，原题目和截图已保留'); }
   for (const image of item.images) try { fs.unlinkSync(path.join(QUIZ_DIR, image.file)); } catch {}
-  quizSave();
 }
 route('POST', /^\/api\/quiz\/(q_[0-9a-f]+)\/retry$/, async (req, res, m) => {
   await readJsonBody(req);
   const item = quizItem(m[1]); if (!item) throw httpError(404, '题目不存在');
   if (item.status === 'running') throw httpError(409, '正在作答，请稍候');
   // 先占位再等桌面:否则两个并发的重试都能通过上面的检查,同一题跑两次模型
-  const prior = item.status; item.status = 'running';
-  try { await quizBegin(item); } catch (error) { item.status = prior; throw error; }
+  const prior = { ...item }; item.status = 'running';
+  try { await quizBegin(item); } catch (error) { Object.assign(item, prior); throw error; }
   quizRun(item);
   json(res, 200, { ok: true, item });
 });

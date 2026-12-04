@@ -15,7 +15,7 @@ Protocol references (checked 2026-11-27): [MCP lifecycle, 2025-11-25](https://mo
 `get_capabilities({})` returns:
 
 - `linkerContract: "1.0"`, `configured: true`, nonempty `platform`, HTTP(S) `instance` without credentials/query/fragment; `game` is a string or `null`.
-- `capabilities.listChallenges: true`, `submitFlag: true`.
+- `capabilities.listChallenges: true`, boolean `submitFlag`. Read-only collectors declare `submitFlag:false` and `submissionQuery:false`; a submit tool is required only when `submitFlag:true`.
 - Booleans: `challengeDetail`, `submissionQuery`, `dynamicTargets`. Optional booleans `paginatedChallenges` and `unsolvedFilter` default to unsupported when omitted.
 - `attachments` is `"local-path"` or `false`; local paths require `challengeDetail:true` and an absolute `staging` path on this host.
 
@@ -27,7 +27,7 @@ An unconfigured server may return `configured:false` and `problem`; the checker 
 |---|---|---|
 | `get_capabilities` | object, no required arguments | capability object above |
 | `list_challenges` | optional boolean `details`, `unsolvedOnly` | array of summaries; old callers retain this contract |
-| `submit_flag` | required string `id`, `flag` | submission result below |
+| `submit_flag` | required string `id`, `flag`; tool required only when `submitFlag` | submission result below |
 | `get_challenge` | required string `id`; required when `challengeDetail` | full challenge |
 | `list_challenges_page` | optional integer `limit`, string `cursor`, string `category`, boolean `details`, `unsolvedOnly`; required when `paginatedChallenges` | `{challenges,total,nextCursor}` |
 | `get_submission` | required string `id`, `submissionId`; required when `submissionQuery` | submission result |
@@ -39,6 +39,8 @@ A full detail additionally requires `desc`, `target` and `attachments`. With `at
 Pagination uses a limit of 1–100, default 20. Filtering occurs before pagination and details. `category` matches the complete name after trimming and case folding. Unsupported `unsolvedOnly:true` must fail, rather than treating unknown state as unsolved. `total` is the filtered count; each page has at most `limit` entries. `nextCursor` is a nonempty string until the final page, where it is `null`; an empty page cannot claim a successor. Source/filter/selected-ID changes invalidate a cursor. For an unchanged list, concatenated pages equal the original ordered IDs. Content may change while identity stays stable. See `docs/linkers.md` for restart and error recovery.
 
 ## Submission results
+
+Optional collection extensions in the reference implementation: `metadataOnly:true` permits `downloadAttachments:false` on list/detail tools; `preparation:true` describes readiness metadata, not permission to run. Detail records may include `attachmentLinks:[{name,url}]`, `cloudDrives:[url]` and `preparation:{materials,target,allowPartial,sourceUrl?}`. Materials are `unknown/none/required/ready`; target has independent `kind:unknown/none/static/dynamic`, `state:unknown/stopped/starting/running/expired`, and optional epoch-millisecond `expiresAt`. `dynamicTargets:false` means the collector cannot create instances; it can still report a dynamic target. These extension fields are optional for v1 compatibility; the console validates them on import. See [the collection workflow](linker-preparation.md).
 
 `status` is one of `correct`, `incorrect`, `already_solved`, `rate_limited`, `pending`, `unknown`, `error`. Optional `message` is a string, `cached` is boolean, `retryAfter` is a positive finite number of seconds, and `submissionId` is a nonempty string. With submission queries, `pending` requires `submissionId` so the Host can reconcile it.
 

@@ -59,6 +59,7 @@ function flushState() {
   store._save('boards.json', store.boards);
   store._save('templates.json', store.templates);
   store._save('config.json', store.config);
+  if (store.quiz) store._save('quiz.json', store.quiz);
 }
 function stopExecutors() {
   for (const ex of remoteExecutors.values()) ex.stop();

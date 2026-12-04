@@ -1,0 +1,18 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>CTF OPS 浏览器采集</title><link rel="stylesheet" href="panel.css">
+<main><h1>浏览器采集</h1><p>在原平台登录并打开题目。在控制台「设置 → 常用」生成本站配对码。此页面需保持打开，关闭即停止采集及 Agent 操作。</p>
+<label>配对码<textarea id="pairing" rows="2" autocomplete="off" spellcheck="false"></textarea></label><button id="connect">连接此平台</button>
+<p id="status" role="status" aria-live="polite">未连接</p>
+<section id="controls" hidden><h2>页面提取</h2><p>选择器为 CSS；留空使用当前页面正文。针对模态框题目请填写独立的来源 ID 或题目 ID 选择器，避免把不同题目合并。</p>
+<div class="grid"><label>题名选择器<input id="titleSelector" value="h1"></label><label>正文选择器<input id="descSelector" value="main"></label>
+<label>靶机地址选择器<input id="targetSelector"></label><label>附件链接选择器<input id="fileSelector" value="a[download]"></label>
+<label>题目链接选择器<input id="listSelector" value="a[href]"></label><label>题目 ID 选择器<input id="idSelector"></label></div>
+<button id="collect">读取当前题目</button><button id="list">读取题目链接列表</button><button id="batch">按题目链接批量导入草稿</button><div id="links"></div>
+<label>预览及修正（JSON）<textarea id="preview" rows="14" spellcheck="false"></textarea></label>
+<div class="grid"><label>分类<select id="board"></select></label><label>附件要求<select id="materials"><option value="unknown">待确认</option><option value="none">无需附件</option><option value="required">需要附件</option><option value="ready">已齐全</option></select></label>
+<label>靶机类型<select id="targetKind"><option value="unknown">待确认</option><option value="none">无需靶机</option><option value="static">固定靶机</option><option value="dynamic">动态靶机</option></select></label>
+<label>实例状态<select id="targetState"><option value="unknown">待确认</option><option value="stopped">未创建</option><option value="starting">启动中</option><option value="running">运行中</option><option value="expired">已过期</option></select></label></div>
+<label><input id="downloads" type="checkbox">自动下载当前题目的普通附件（网盘始终人工下载）</label>
+<button id="import">导入 / 同步草稿</button><p>自动下载仅使用本站登录状态；无法下载时保留草稿与错误原因。附件齐全确认、靶机创建和派发审批在控制台完成。</p>
+<h2>Agent 页面操作</h2><label><input id="agent" type="checkbox">允许 Agent 读取和打开本站页面（点击操作逐次人工确认）</label><p id="command" role="status"></p>
+</section></main><script src="content.js"></script><script src="panel.js"></script></html>

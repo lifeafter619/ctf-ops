@@ -1,0 +1,11 @@
+{
+  "manifest_version": 3,
+  "name": "CTF OPS Browser Linker",
+  "version": "1.0.0",
+  "description": "Collect challenges from an operator-selected tab into CTF OPS drafts.",
+  "permissions": ["activeTab", "scripting", "storage"],
+  "optional_host_permissions": ["http://*/*", "https://*/*"],
+  "action": { "default_title": "Collect this CTF platform" },
+  "background": { "service_worker": "background.js" },
+  "content_security_policy": { "extension_pages": "script-src 'self'; object-src 'none'" }
+}

@@ -14,6 +14,7 @@ const tools = [
   { name: 'get_submission', inputSchema: schema({ id: string, submissionId: string }, ['id', 'submissionId']) },
 ].map(tool => ({ ...tool, description: 'Fixture tool' }));
 if (mode === 'missing-tool') tools.splice(4, 1);
+if (mode === 'read-only') tools.splice(4, 2);
 if (mode === 'wrong-schema') tools[4].inputSchema.properties.flag = boolean;
 if (mode === 'required-extra') tools[1].inputSchema.required = ['tenant'];
 if (mode === 'required-null') tools[0].inputSchema.required = null;
@@ -71,6 +72,7 @@ function handle(m) {
     if (mode === 'not-configured') { value.configured = false; value.problem = 'secret auth config'; }
     if (mode === 'wrong-contract') value.linkerContract = '2.0';
     if (mode === 'bad-capability') value.capabilities.paginatedChallenges = 'true';
+    if (mode === 'read-only') Object.assign(value.capabilities, { submitFlag: false, submissionQuery: false });
     if (mode === 'instance-array') value.instance = [value.instance];
     if (mode === 'no-optionals') Object.assign(value.capabilities, { challengeDetail: false, submissionQuery: false, paginatedChallenges: false, unsolvedFilter: false });
     if (mode.startsWith('attachment')) { value.capabilities.attachments = 'local-path'; value.staging = process.env.FIXTURE_STAGING; }

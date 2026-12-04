@@ -81,6 +81,7 @@ const linkToken = () => linkTokenValue ||= crypto.createHmac('sha256', store.con
 const sha256 = value => crypto.createHash('sha256').update(value, 'utf8').digest();
 function checkToken(req, urlObj) {
   if (!store.config.token) return false;
+  if (browserScope(req, urlObj)) return true;
   const h = req.headers.authorization || '';
   if (h.startsWith('Bearer ')) {
     tokenHash ||= sha256(store.config.token);

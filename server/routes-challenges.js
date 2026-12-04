@@ -78,7 +78,7 @@ async function stateResponse(req, res, m, urlObj) {
   const wantLogs = urlObj.searchParams.get('logs') !== '0';
   const snapshot = c => {
     // timeline 只发 UI 实际消费的尾 8 条(console.html 的变更签名也按尾 8 条算),整场大题能省上千条 JSON 序列化
-    const o = { ...c, ...challengeLocation(c),
+    const o = { ...c, ...challengeLocation(c), preparationState: preparationView(c),
       uploadProgress: uploadProgress.get(c.id)?.data || null,
       pendingUploads: uploadStore.pending(c.id),
       _reconciledAt: undefined, turnActive: turnActive(c),
@@ -127,7 +127,7 @@ async function stateResponse(req, res, m, urlObj) {
     boards: store.boards, variants, contests: store.contests,
     config: { port: cfg.port, zcodeCli: cfg.zcodeCli, workspace: cfg.workspace, defaultModel: cfg.defaultModel,
       demo: cfg.demo, defaultMode: cfg.defaultMode, maxConcurrent: cfg.maxConcurrent, flagRegex: cfg.flagRegex, flagFormats: cfg.flagFormats, flagAuto: cfg.flagAuto !== false, ringBufferKB: cfg.ringBufferKB,
-      autoWriteup: cfg.autoWriteup, maxUploadMB: cfg.maxUploadMB, resumableUploads: true, shortcuts: cfg.shortcuts, executors: executorConfigs(), savedExecutors: cfg.executors || [],
+      autoWriteup: cfg.autoWriteup, maxUploadMB: cfg.maxUploadMB, resumableUploads: true, shortcuts: cfg.shortcuts, executors: executorConfigs(), savedExecutors: cfg.executors || [], dispatchRouting: cfg.dispatchRouting,
       linux: cfg.linux, mcp: { node: process.execPath, server: MCP_SERVER },
       tokenMasked: cfg.token.slice(0, 4) + '…' + cfg.token.slice(-4) },
     executors: [
@@ -194,13 +194,17 @@ route('POST', /^\/api\/executors\/([A-Za-z0-9_-]{1,32})\/probe$/, async (req, re
     sshOk: ex.sshOk, readiness: currentReadiness(ex), engineStatus: ex.engineStatus, error: ex.error });
 });
 
-route('POST', /^\/api\/challenges$/, async (req, res) => {
-  const body = await readJsonBody(req);
+function createChallenge(body, browserOrigin) {
   const board = boardById(body.boardId);
   if (!board) throw httpError(400, '板块不存在');
   let title = String(body.title || '').trim();
   if (!title) throw httpError(400, '题名必填');
   const contest = body.contest === undefined ? '' : validateContest(body.contest);
+  const identity = body.platformId === undefined ? '' : validatePlatformId(body.platformId);
+  const existing = identity && store.challenges.find(c => c.contest === contest && c.platformId === identity);
+  if (existing) return { ok: true, existed: true, challenge: existing };
+  if (body.preparation !== undefined) preparation.validate(body.preparation);
+  for (const key of ['confirmMaterials', 'routeManual']) if (body[key] !== undefined && typeof body[key] !== 'boolean') throw httpError(400, key + ' must be a boolean');
   // 不同比赛可以有同名题;同一场比赛里重名则题名也加 (2),列表里分得清
   const taken = new Set(store.challenges.filter(x => (x.contest || '') === contest).map(x => x.title.toLowerCase()));
   const entered = title;
@@ -216,6 +220,11 @@ route('POST', /^\/api\/challenges$/, async (req, res) => {
   c.desc = String(body.desc || '');
   c.url = String(body.url || '');
   c.extra = validateExtra(board, body.extra);
+  c.routeManual = body.executor !== undefined;
+  if (body.attachmentLinks !== undefined) c.sourceAttachments = preparation.attachmentLinks(body.attachmentLinks);
+  if (browserOrigin) c.browserOrigin = browserOrigin;
+  applyPreparation(c, body);
+  if (c.platformId) rememberSource(c);
   fs.mkdirSync(dirPath, { recursive: true });
   store.challenges.push(c);
   if (!store._save('challenges.json', store.challenges)) {
@@ -227,8 +236,9 @@ route('POST', /^\/api\/challenges$/, async (req, res) => {
   sseSend({ type: 'refresh' });
   // 建题时即时提示题名是否会被远程执行器拒绝:赛时在附件同步 complete 阶段才发现(502)太晚
   const dirWarning = remoteSafeNameOk(c.dir) ? null : `题目录「${c.dir}」含远程执行器不支持的字符（允许中英文、数字、括号、_-. 和空格），若用远程执行器派发会同步失败；建议现在改名`;
-  json(res, 200, { ok: true, challenge: c, ...(dirWarning ? { dirWarning } : {}) });
-});
+  return { ok: true, challenge: c, ...(dirWarning ? { dirWarning } : {}) };
+}
+route('POST', /^\/api\/challenges$/, async (req, res) => json(res, 200, createChallenge(await readJsonBody(req))));
 
 // 单独创建比赛:名称先入目录,之后新建题目即可归入;重复创建是幂等的
 route('POST', /^\/api\/contests$/, async (req, res) => {
@@ -262,7 +272,7 @@ route('POST', /^\/api\/challenges\/archive$/, async (req, res) => {
   if (!selected.length) throw httpError(404, '题目或比赛不存在');
   const changed = selected.filter(c => !!c.archived !== body.archived);
   if (body.archived) for (const c of changed) {
-    if (turnActive(c) || c.status === 'queued' || dispatches.has(c.id) || hasPendingUploads(c) || artifactPulls.has(c.id))
+    if (preparationChecks.has(c.id) || turnActive(c) || c.status === 'queued' || dispatches.has(c.id) || hasPendingUploads(c) || artifactPulls.has(c.id))
       throw httpError(409, `「${c.title}」有派发、回合、排队、上传或产物回收进行中，本次归档未执行`);
   }
   const previous = changed.map(c => ({ archived: c.archived, timeline: c.timeline.slice() }));
@@ -344,7 +354,7 @@ route('POST', /^\/api\/challenges\/(c_[0-9a-f]+)\/action$/, async (req, res, m) 
     if (challengeById(c.id) !== c) throw httpError(404, '题目不存在'); // 核对送达期间题目被删:不能再为它起会话
     if (c.pendingAction !== action || action.revision !== c.verdictRevision) throw httpError(409, '判定已改变，请刷新');
     if (!['failed', 'uncertain'].includes(action.status)) throw httpError(409, '该指令已处理或正在发送');
-    if (turnActive(c) || dispatches.has(c.id) || hasPendingUploads(c)) throw httpError(409, '当前回合或附件操作尚未结束');
+    if (preparationChecks.has(c.id) || turnActive(c) || dispatches.has(c.id) || hasPendingUploads(c)) throw httpError(409, '当前回合或附件操作尚未结束');
     const prior = { ...action };
     action.status = 'pending'; delete action.error;
     if (!store._save('challenges.json', store.challenges)) { Object.assign(action, prior); throw httpError(500, '重试状态保存失败，未发送'); }
@@ -362,7 +372,9 @@ route('PUT', /^\/api\/challenges\/(c_[0-9a-f]+)$/, async (req, res, m) => {
   if (!board) throw httpError(400, '板块不存在');
   const moving = board.id !== c.boardId;
   if (moving && (turnActive(c) || c.status === 'queued' || hasPendingUploads(c))) throw httpError(409, '回合、排队或上传进行中，请结束后转移');
-  if (dispatches.has(c.id)) throw httpError(409, '派发初始化中，请稍后修改题目');
+  if (preparationChecks.has(c.id) || dispatches.has(c.id)) throw httpError(409, '派发初始化中，请稍后修改题目');
+  if (c.preparation && turnActive(c) && ['title', 'desc', 'url', 'contest', 'platformId', 'boardId', 'extra', 'preparation', 'confirmMaterials', 'routeManual', 'executor', 'engine', 'linuxHostIds', 'mode', 'model', 'variantId'].some(key => body[key] !== undefined))
+    throw httpError(409, '材料审批回合运行中，请停止后修改解题条件');
   const extra = moving ? { ...c.extra, ...validateExtra(board, { ...c.extra, ...(body.extra || {}) }) }
     : body.extra !== undefined ? { ...c.extra, ...validateExtra(board, body.extra, true) } : c.extra;
   if (body.mode !== undefined && !['yolo', 'build', 'plan'].includes(body.mode)) throw httpError(400, 'mode 非法');
@@ -375,6 +387,8 @@ route('PUT', /^\/api\/challenges\/(c_[0-9a-f]+)$/, async (req, res, m) => {
   const contest = body.contest !== undefined ? validateContest(body.contest) : undefined;
   const platformId = body.platformId !== undefined ? validatePlatformId(body.platformId) : undefined;
   const linuxHostIds = body.linuxHostIds !== undefined ? linuxHosts.validateHostIds(body.linuxHostIds, store.config.linux.hosts) : undefined;
+  if (body.preparation !== undefined) preparation.validate(body.preparation);
+  for (const key of ['confirmMaterials', 'routeManual']) if (body[key] !== undefined && typeof body[key] !== 'boolean') throw httpError(400, key + ' must be a boolean');
   let renamedFrom, previous;
   if (body.title !== undefined) {
     const title = String(body.title).trim();
@@ -402,6 +416,10 @@ route('PUT', /^\/api\/challenges\/(c_[0-9a-f]+)$/, async (req, res, m) => {
   if (platformId !== undefined) c.platformId = platformId;
   if (linuxHostIds !== undefined) c.linuxHostIds = linuxHostIds;
   c.extra = extra;
+  if (body.executor !== undefined) c.routeManual = true;
+  if (body.routeManual !== undefined) c.routeManual = body.routeManual;
+  if (body.confirmMaterials !== undefined) c.preparationConfirmed = body.confirmMaterials;
+  if (body.preparation !== undefined || desc !== undefined || body.extra !== undefined || body.executor !== undefined || body.model !== undefined || body.confirmMaterials !== undefined || moving) applyPreparation(c, body);
   if (moving) { c.boardId = board.id; c.variantId = null; addTimeline(c, 'moved', board.name); }
   if (body.mode !== undefined) c.mode = body.mode;
   if (body.model !== undefined) c.model = body.model || null;
@@ -509,7 +527,7 @@ function purgeTaskDir(c) {
 }
 route('DELETE', /^\/api\/challenges\/(c_[0-9a-f]+)$/, async (req, res, m, urlObj) => {
   const c = challengeById(m[1]); if (!c) throw httpError(404, '题目不存在');
-  if (turnActive(c) || dispatches.has(c.id) || hasPendingUploads(c) || artifactPulls.has(c.id)) throw httpError(409, '派发、回合、上传或产物回收进行中，请结束后删除');
+  if (preparationChecks.has(c.id) || turnActive(c) || dispatches.has(c.id) || hasPendingUploads(c) || artifactPulls.has(c.id)) throw httpError(409, '派发、回合、上传或产物回收进行中，请结束后删除');
   for (const [sid, s] of sessions) if (s.challengeId === c.id) {
     flushLogBuf(c, sid);
     if (s.logBuf) throw httpError(503, '日志尚未保存，请修复磁盘写入后再删除');

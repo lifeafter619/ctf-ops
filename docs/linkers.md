@@ -7,9 +7,10 @@
 上层 Agent Host（Claude Code、Codex、Cursor 等）同时连接两个 MCP Server：CTF OPS（`mcp-server.cjs`）和本 Linker。循环由 Host 跑：
 
 1. `get_capabilities` 检查配置；`list_challenges_page(details=true)` 按页取题，附件落到本机暂存目录。
-2. 把每页 `challenges` 交给 CTF OPS 的 `import_challenges`：`platformId`、`title`、`desc`、`target`、`attachments` 原样传，`category` 映射成 `board`。处理完当前页再读取下一页。
-3. `wait_for_events` 出候选后调 `submit_flag`。
-4. 只有 `correct` / `incorrect` 才回填 `judge_flag`。其余状态都不是判定。
+2. 把每页 `challenges` 交给 CTF OPS 的 `import_challenges`：`platformId`、`title`、`desc`、`target`、`attachments`、`preparation`、`attachmentLinks` 原样传，`category` 映射成 `board`。处理完当前页再读取下一页。
+3. 在控制台确认材料、靶机与执行位置，审批附件分析或完整解题。网盘附件人工补齐；动态靶机由操作员创建后同步。见 [采集与审批流程](linker-preparation.md)。
+4. `wait_for_events` 出候选后，按操作员授权且 `submitFlag:true` 时调 `submit_flag`。
+5. 只有 `correct` / `incorrect` 才回填 `judge_flag`。其余状态都不是判定。
 
 Host 的 MCP 配置示例：
 
@@ -34,6 +35,8 @@ Host 的 MCP 配置示例：
 | Ret2Shell | `ret2shell` | `LINKER_URL`、`LINKER_GAME` | `LINKER_USER` + `LINKER_PASSWORD`（Basic），或 `LINKER_TOKEN`（Bearer） |
 
 `LINKER_STAGING` 改附件暂存目录，默认 `<系统临时目录>/ctf-linker`。
+
+`list_challenges`、`list_challenges_page` 和 `get_challenge` 可传 `downloadAttachments:false` 只收集信息和链接；省略时保持原来的自动下载行为。普通附件默认最大 4 GiB，`LINKER_MAX_ATTACHMENT_MB` 可设为 1–4096 MiB；超限会报告附件错误并删除未完成文件。网盘不自动下载。已下载并上传的附件仍需操作员确认齐全，采集结果不等于派发授权。
 
 ## 分页导入
 

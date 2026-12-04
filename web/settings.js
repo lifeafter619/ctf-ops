@@ -413,7 +413,7 @@ async function renderDispTab(body) {
   mc.onchange = () => { if (mc.reportValidity()) saveSetting({ maxConcurrent: Number(mc.value) }, '同时解题数已保存'); };
   md.onchange = () => saveSetting({ defaultMode: md.value }, '默认权限已保存');
   aw.onchange = () => saveSetting({ autoWriteup: aw.checked }, aw.checked ? '已开启自动 writeup' : '已关闭自动 writeup');
-  body.append(tabIntro('最常调整的几项。<b>改动立刻保存并生效</b>，不用点保存。'), renderFlagSection(), s, renderDemoSection(), s2);
+  body.append(tabIntro('最常调整的几项。<b>改动立刻保存并生效</b>，不用点保存。'), renderFlagSection(), s, renderDemoSection(), s2, renderRoutingSettings(), renderBrowserPairing());
 }
 
 /* ---- 连接 tab ---- */

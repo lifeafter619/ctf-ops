@@ -123,8 +123,8 @@ class UploadStore {
       return s;
     });
   }
-  // fullHash: only remote synchronization consumes the whole-file digest; chunk verification always runs.
-  async install(s, final, fullHash = true) {
+  // Hash once for synchronization and preparation; recheck authorization before committing bytes.
+  async install(s, final, fullHash = true, beforeInstall = () => {}) {
     return this.run(s, async () => {
       if (s.offset !== s.size) throw error(409, 'Upload is incomplete');
       if (path.dirname(final) !== s.dir || path.basename(final).toLowerCase() !== s.name.toLowerCase()) throw error(403, 'Invalid upload destination');
@@ -144,6 +144,7 @@ class UploadStore {
       }
       if (bytes !== s.size || index !== s.hashes.length) throw error(422, 'Stored upload incomplete during checksum verification');
       if (before !== signature(source)) throw error(409, 'Upload file changed during verification');
+      beforeInstall();
       // Persist the identity before rename so a lost response or crash can recover from final bytes.
       if (hash) { s.sha256 = hash.digest('hex'); this.persist(s); }
       regular(final);

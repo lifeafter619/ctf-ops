@@ -123,10 +123,11 @@ function buildCol(b) {
     e.stopPropagation();
     const drafts = ST.challenges.filter(c => c.boardId === b.id && c.status === 'draft' && !c.archived && matchesContest(c) && !els.get(c.id)?.hidden);
     if (!drafts.length) { toast('本板块没有草稿题目'); return; }
+    if (drafts.some(c => c.preparation) && !confirm('审批本板块就绪的题目并按规则派发？优先完整解题，缺少靶机但附件就绪时仅分析附件。未就绪的题目保持等待。')) return;
     all.disabled = true;
     let ok = 0; const errs = [];
     for (const c of drafts) { // 串行派发:并发闸排队即可,并行会绕过槽位检查产生竞态
-      try { await waitForEdits(c); requireAttachmentsReady(c); await api('POST', `/api/challenges/${c.id}/dispatch`, {}); ok++; }
+      try { await waitForEdits(c); requireAttachmentsReady(c); if (c.preparation) { const phases = c.preparationState?.phases || []; const phase = phases.includes('full') ? 'full' : phases.includes('analysis') ? 'analysis' : null; if (!phase) throw new Error((c.preparationState?.reasons || []).join('；')); await api('POST', `/api/challenges/${c.id}/approve`, { phase, start: true }); } else await api('POST', `/api/challenges/${c.id}/dispatch`, {}); ok++; }
       catch (err) { errs.push(c.title + ': ' + err.message); }
     }
     toast(`已派发 ${ok}/${drafts.length} 题` + (errs.length ? '；失败：' + errs.join('；') : ''), errs.length ? '' : 'ok');

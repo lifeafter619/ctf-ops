@@ -484,6 +484,7 @@ function turnCompleted(c, payload) {
       .then(() => verifyWriteupArtifact(c, action, reply));
     else verifyWriteupArtifact(c, action, reply);
   }
+  if (c.preparation && c.approval && s.turnPurpose !== 'writeup') { c.completedPhase = c.approval.phase; saveChallenges(); }
   s.turnPurpose = null;
   if (['running', 'solved', 'review'].includes(c.status)) setStatus(c, idleStatus(c), 'turn-completed');
   if (c.remoteSession?.native) pullRemoteArtifacts(c, remoteExecutors.get(executorIdOf(c)));

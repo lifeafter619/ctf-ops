@@ -145,7 +145,21 @@ route('PUT', /^\/api\/config$/, async (req, res) => {
   }
   if (body.defaultMode !== undefined) { if (!['yolo', 'build', 'plan'].includes(body.defaultMode)) throw httpError(400, 'defaultMode 非法'); cfg.defaultMode = body.defaultMode; }
   if (body.autoWriteup !== undefined) { if (typeof body.autoWriteup !== 'boolean') throw httpError(400, 'autoWriteup 必须为布尔值'); cfg.autoWriteup = body.autoWriteup; }
-  if (body.executors !== undefined) cfg.executors = validateExecutors(body.executors);
+  if (body.executors !== undefined) {
+    cfg.executors = validateExecutors(body.executors);
+    for (const c of store.challenges) if (executorIdOf(c) !== 'local' && !cfg.executors.some(e => e.id === c.executor))
+      throw httpError(409, `执行器仍被题目「${c.title}」使用，请先明确调整题目归属`);
+  }
+  if (body.dispatchRouting !== undefined) {
+    cfg.dispatchRouting = preparation.validateRouting(body.dispatchRouting);
+  }
+  if (body.dispatchRouting !== undefined || body.executors !== undefined) {
+    for (const rule of [cfg.dispatchRouting, ...Object.values(cfg.dispatchRouting.contests)]) {
+      for (const id of [rule.default, ...Object.values(rule.byBoard)].filter(Boolean))
+        if (id !== 'local' && !cfg.executors.some(e => e.id === id)) throw httpError(400, '派发规则引用未配置的执行器');
+      if (Object.keys(rule.byBoard).some(id => !boardById(id))) throw httpError(400, '派发规则引用不存在的题型');
+    }
+  }
   if (body.linux !== undefined) {
     cfg.linux = linuxHosts.validateLinux(body.linux, cfg.linux);
     if (Object.keys(cfg.linux.byBoard).some(id => !boardById(id))) throw httpError(400, 'Linux 分配包含不存在的题型');

@@ -16,9 +16,11 @@ function validateCapabilities(value) {
   need(value.game === null || typeof value.game === 'string', 'game', 'string or null');
   const c = value.capabilities;
   need(object(c), 'capabilities', 'object');
-  for (const key of ['listChallenges', 'submitFlag']) need(c[key] === true, `capabilities.${key}`, 'true');
+  need(c.listChallenges === true, 'capabilities.listChallenges', 'true');
+  need(typeof c.submitFlag === 'boolean', 'capabilities.submitFlag', 'boolean');
+  if (c.submissionQuery) need(c.submitFlag, 'capabilities.submitFlag', 'true when querying submissions');
   for (const key of ['challengeDetail', 'submissionQuery', 'dynamicTargets']) need(typeof c[key] === 'boolean', `capabilities.${key}`, 'boolean');
-  for (const key of ['paginatedChallenges', 'unsolvedFilter']) if (c[key] !== undefined) need(typeof c[key] === 'boolean', `capabilities.${key}`, 'boolean');
+  for (const key of ['paginatedChallenges', 'unsolvedFilter', 'metadataOnly', 'preparation']) if (c[key] !== undefined) need(typeof c[key] === 'boolean', `capabilities.${key}`, 'boolean');
   need(c.attachments === false || c.attachments === 'local-path', 'capabilities.attachments', 'false or local-path');
   if (c.attachments === 'local-path') {
     need(c.challengeDetail, 'capabilities.challengeDetail', 'true for local attachments');
@@ -28,7 +30,8 @@ function validateCapabilities(value) {
 }
 
 function validateTools(tools, capabilities) {
-  const types = { get_capabilities: {}, list_challenges: { details: 'boolean', unsolvedOnly: 'boolean' }, submit_flag: { id: 'string', flag: 'string' } };
+  const types = { get_capabilities: {}, list_challenges: { details: 'boolean', unsolvedOnly: 'boolean' } };
+  if (capabilities.submitFlag) types.submit_flag = { id: 'string', flag: 'string' };
   if (capabilities.challengeDetail) types.get_challenge = { id: 'string' };
   if (capabilities.submissionQuery) types.get_submission = { id: 'string', submissionId: 'string' };
   if (capabilities.paginatedChallenges) types.list_challenges_page = { limit: 'integer', cursor: 'string', category: 'string', details: 'boolean', unsolvedOnly: 'boolean' };

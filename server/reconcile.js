@@ -16,9 +16,10 @@ async function reconcile() {
     try {
     for (const c of store.challenges) if (c.status === 'queued' && !queue.includes(c.id)) queue.push(c.id);
     const jobs = store.challenges.filter(c => c.sessionId && (executorIdOf(c) === 'local' || c.remoteSession?.native)
-      && c.status !== 'draft' && !starting.has(c.id));
+      && c.status !== 'draft' && !starting.has(c.id)
+      && (!c.archived || c.status === 'running' || c.status === 'queued' || (!c.pendingAction?.completedAt && c.pendingAction?.sessionId === c.sessionId && c.pendingAction?.revision === c.verdictRevision && ['sending', 'sent', 'uncertain'].includes(c.pendingAction?.status))));
     // 在跑、排队和有后续指令在途的卡片先对账:历史题再多,也不让活着的回合排在它们后面等恢复跟踪
-    const urgent = c => c.status === 'running' || c.status === 'queued' || ['sending', 'sent', 'uncertain'].includes(c.pendingAction?.status);
+    const urgent = c => c.status === 'running' || c.status === 'queued' || (!c.pendingAction?.completedAt && c.pendingAction?.sessionId === c.sessionId && c.pendingAction?.revision === c.verdictRevision && ['sending', 'sent', 'uncertain'].includes(c.pendingAction?.status));
     jobs.sort((a, b) => urgent(b) - urgent(a));
     let next = 0;
     await Promise.all(Array.from({ length: Math.min(4, jobs.length) }, async () => {

@@ -50,6 +50,7 @@ function renderPrompt(c, rctx) {
   const v = variants.find(x => x.id === c.variantId) || variants[0];
   const map = {
     ...((c.extra && typeof c.extra === 'object') ? c.extra : {}),
+    ...(c.preparation && c.approval?.phase === 'analysis' ? { target: '' } : {}),
     '题名': c.title, '分类': board ? board.name : c.boardId, '描述': c.desc || '',
     '题目URL': c.url || '',
     '题目录': rctx ? rctx.dir : challengeDir(c),
@@ -75,7 +76,7 @@ function renderPrompt(c, rctx) {
   if (v && v.body && String(v.body).trim()) out += '\n\n---\n\n' + render(rctx ? v.body.replace('切对应分类模块', '按对应题型方法分析') : v.body);
   const environment = linuxHosts.linuxPrompt(store.config.linux, c);
   if (environment) out += '\n\n---\n\n' + environment;
-  return out.toWellFormed(); // 半个表情(孤立代理项,旧数据里可能残留)一旦发出去,模型接口会拒收整条请求
+  return (out + preparationPrompt(c)).toWellFormed(); // 半个表情(孤立代理项,旧数据里可能残留)一旦发出去,模型接口会拒收整条请求
 }
 
 const modelKey = model => JSON.stringify([model.providerId, model.modelId, model.reasoningLevel || 'high']);
@@ -143,6 +144,7 @@ async function configureSession(sessionId, model, mode, current, settings) {
 }
 
 async function startSession(c) {
+  assertPrepared(c);
   const ex = resolveExecutor(c);
   const remoteZcode = ex !== zc && ex.engineOf(c) === 'zcode';
   if (remoteZcode && !zc.desktop && zc.down) throw httpError(503, 'zcode 桌面未连接，请先恢复桌面连接再派发远程项目。');
@@ -158,6 +160,7 @@ async function startSession(c) {
   try {
     // 远程运行时未就绪由下面的 checkNativeReadiness 现查现拒(派发成功后桌面不产事件会静默挂 16+ 分钟,
     // 2026-11 决赛-ColdChain 实测)。不看 ex.readiness 的缓存结论:它最多旧一分钟,桌面刚恢复时会把排队的题误拒出队列
+    if (c.preparation) { await verifyPreparationFiles(c); assertPrepared(c); }
     checkedTaskDir(c, true);
     const workspace = nativeWorkspace({ ...c, remoteSession: null });
     const m = requestModel(c);
@@ -171,6 +174,7 @@ async function startSession(c) {
     if (native && (zc.desktop !== desktop || zc.down)) throw httpError(409, '桌面连接已改变，本次消息尚未发送，请重新派发。', { code: zc.down ? 'PROC_DOWN' : undefined });
     // Like the desktop's own creation, carry the initial model and mode so the snapshot usually needs no setter round trips.
     const initial = native ? { model: modelSelection(m), thoughtLevel: m.reasoningLevel || 'high', mode: c.mode || 'yolo' } : {};
+    assertPrepared(c);
     const r = await zc.req('session/create', { workspace, ...initial }, 30000);
     if (r.error) throw Object.assign(new Error('session/create: ' + (r.error.message || r.error.code)), { code: r.error.code });
     sid = r.result && r.result.session && r.result.session.sessionId;
@@ -183,6 +187,8 @@ async function startSession(c) {
     ]);
 
     if (!unchanged()) throw httpError(409, '原会话已出现新回合，取消重新派发');
+    if (c.preparation) await verifyPreparationFiles(c);
+    assertPrepared(c);
     const prompt = ex === zc ? renderPrompt(c) : renderPrompt(c, remotePromptCtx(ex, c)) + REMOTE_PROMPT_APPENDIX;
     resetWorkflow(c);
     c.sessionId = sid; c.sessionDir = c.dir; c.nativeSession = native;
@@ -201,6 +207,7 @@ async function startSession(c) {
     let se, sendError;
     // Native work survives this process: its new identity must be recoverable before admission.
     if (native && !store._save('challenges.json', store.challenges)) throw httpError(507, '无法保存原生会话身份，本次消息尚未发送；请检查磁盘后重试');
+    markPreparationSent(c);
     sendAttempted = true;
     try { se = await zc.req('session/send', { sessionId: sid, content: prompt }); }
     catch (e) {
@@ -397,6 +404,7 @@ const REMOTE_PROMPT_APPENDIX = `
 缺工具时优先换已有工具或 pip install --user,不为环境问题阻塞主线。`;
 
 async function startRemoteSession(c, ex) {
+  assertPrepared(c);
   const previous = { sessionId: c.sessionId, nativeSession: c.nativeSession, status: c.status, flag: c.flag, dispatchedAt: c.dispatchedAt, wpFed: c.wpFed, engine: c.engine, remoteSession: c.remoteSession,
     pendingAction: c.pendingAction, verdictRevision: c.verdictRevision, solveMs: c.solveMs, solveStartedAt: c.solveStartedAt, flaggedAt: c.flaggedAt };
   const unchanged = captureTurnGuard(c);
@@ -406,11 +414,13 @@ async function startRemoteSession(c, ex) {
   try {
     if (ex.down) throw httpError(503, `远程执行器 ${ex.id} 的 SSH 探活失败：${ex.error || '请先在设置里探活'}`);
     ex.checkEngine(c);
+    if (c.preparation) { await verifyPreparationFiles(c); assertPrepared(c); }
     checkedTaskDir(c, true);
     const engine = ex.engineOf(c);
     if (artifactPulls.has(c.id)) await artifactPulls.get(c.id);
     await ex.prepareWorkspace(c); // ssh/tar 失败直接 throw(工作区没就绪不建会话)
     if (!unchanged()) throw httpError(409, '原会话已出现新回合，取消重新派发');
+    if (c.preparation) { await verifyPreparationFiles(c); assertPrepared(c); }
     const sid = 'r_' + rid(12);
     const prompt = renderPrompt(c, remotePromptCtx(ex, c)) + REMOTE_PROMPT_APPENDIX;
     resetWorkflow(c);
@@ -424,6 +434,7 @@ async function startRemoteSession(c, ex) {
     setStatus(c, 'running');
     armStartupWatch(c);
     pushLine(c, (previous.sessionId ? '\n↻ 重新派发' : '\n⏳') + ` 远程执行器 ${ex.id}(${engine})回合进程启动中…\n`);
+    markPreparationSent(c);
     const spawned = await ex.spawnTurn(c, prompt);
     watchRemoteRun(c, ex, { ...spawned, engine, remoteSid: null });
     turnStarted(c);
@@ -479,6 +490,7 @@ async function feedRemote(c, ex, text, options = {}) {
     if (!sameTurn() || !validAction()) return;
     await ex.prepareWorkspace(c);
     if (!sameTurn() || !validAction()) return;
+    if (!options.purpose || options.purpose === 'solve') { await verifyPreparationFiles(c); markPreparationSent(c); }
     const spawned = await ex.spawnTurn(c, text, s.remoteSid); // --resume 新进程;resume 失败表现为非零退出+stderr 横幅
     if (!sameTurn() || !validAction()) { try { spawned.proc.kill(); } catch {} return; }
     watchRemoteRun(c, ex, { ...spawned, remoteSid: s.remoteSid });
@@ -504,6 +516,8 @@ function assertDispatchable(c) {
 }
 async function dispatchChallenge(c, force) {
   assertDispatchable(c);
+  assertPrepared(c);
+  if (c.preparation && c.approval?.sentAt) throw httpError(409, '该审批已有派发记录；请续喂，或撤销后重新审批');
   if (turnActive(c) || dispatches.has(c.id)) throw { status: 409, message: '正在派发或回合进行中，先停止再重新派发' };
   if (c.status === 'queued') throw { status: 409, message: '已在队列中' };
   if (hasPendingUploads(c)) throw httpError(409, '附件仍在上传，请上传完成后派发');
@@ -511,6 +525,7 @@ async function dispatchChallenge(c, force) {
   const sid = c.sessionId, unchanged = captureTurnGuard(c);
   dispatches.add(c.id);
   try {
+    if (c.preparation) { await verifyPreparationFiles(c); assertPrepared(c); }
     checkedTaskDir(c, true);
     if (poolFull(c)) { enqueue(c); return { queued: true }; } // 排队不需要连通性预检,先入队省去最长 8s 等待
     if (!force) {
@@ -541,6 +556,7 @@ function markSessionDead(c) {
 }
 
 async function feedChallenge(c, text, options = {}) {
+  if (!options.purpose || options.purpose === 'solve') assertPrepared(c);
   if (typeof text === 'string') text = text.toWellFormed(); // 同 renderPrompt:不把半个表情发给模型
   if (c.archived) throw httpError(409, '题目已归档，请恢复后再续喂');
   if (turnActive(c) || dispatches.has(c.id)) throw httpError(409, '回合进行中，等本轮结束后再续喂');
@@ -604,6 +620,7 @@ async function feedChallenge(c, text, options = {}) {
     try {
       if (native && ex !== zc) { if (artifactPulls.has(c.id)) await artifactPulls.get(c.id); await ex.prepareWorkspace(c); }
       if (!warm) await prepare();
+      if (!options.purpose || options.purpose === 'solve') { if (c.preparation) await verifyPreparationFiles(c); assertPrepared(c); }
     }
     finally { starting.delete(c.id); }
     let r;
@@ -617,6 +634,7 @@ async function feedChallenge(c, text, options = {}) {
         setStatus(c, idleStatus(c)); autoWriteup(c); return;
       }
       eventCount = s.eventCount || 0; // Configuration notifications do not prove prompt delivery.
+      if (!options.purpose || options.purpose === 'solve') markPreparationSent(c);
       sendAttempted = true;
       r = await zc.req('session/send', { sessionId: sid, content: text, ...(options.action ? { inputId: options.action.inputId } : {}),
         ...(warm ? { modelSelection: cached.selection } : {}) }, 15000);

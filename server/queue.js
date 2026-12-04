@@ -58,11 +58,11 @@ function assertExecutor(id) {
 }
 function validateExecutorSelection(c, body) {
   const executor = body.executor === undefined ? executorIdOf(c) : String(body.executor);
-  assertExecutor(executor);
+  if (body.executor !== undefined || body.engine !== undefined) assertExecutor(executor);
   const changedExecutor = executor !== executorIdOf(c);
   const engine = body.engine === undefined ? (changedExecutor ? null : c.engine || null)
     : body.engine == null || body.engine === '' ? null : String(body.engine);
-  if (engine && !executorConfig(executor)?.engines.includes(engine)) throw httpError(400, `引擎 ${engine} 不在执行器 ${executor} 的引擎列表内`);
+  if (engine && (body.executor !== undefined || body.engine !== undefined) && !executorConfig(executor)?.engines.includes(engine)) throw httpError(400, `引擎 ${engine} 不在执行器 ${executor} 的引擎列表内`);
   const changed = changedExecutor || engine !== (c.engine || null);
   if (changed && (turnActive(c) || dispatches.has(c.id) || hasPendingUploads(c) || artifactPulls.has(c.id) || c.status === 'queued'))
     throw httpError(409, '回合、派发、产物回收或排队进行中，请结束后切换执行器或引擎');
@@ -217,9 +217,13 @@ function pump() {
     if (desktopBusy) continue;
     if (exId === 'local' ? zc.down : (remoteExecutors.get(exId)?.down ?? true)) continue;
     if (exId !== 'local' && ['unauthenticated', 'missing'].includes(remoteExecutors.get(exId).engineStatus[remoteExecutors.get(exId).engineOf(c)])) continue;
+    try { assertPrepared(c); } catch (error) {
+      queue.splice(queue.indexOf(id), 1); delete c.preparedContinue;
+      setStatus(c, queuedReturnStatus(c), 'preparation-blocked', error.message); continue;
+    }
     if (starting.has(id)) continue; // Keep initialization entries in FIFO order until creation succeeds.
     if ((active.get(exId) || 0) >= slotsOf(c)) continue;
-    startSession(c).catch(e => {
+    startPrepared(c).catch(e => {
       // BUSY keeps the card queued and retries shortly; reporting each refusal would only flood the page.
       if (e?.code !== 'BUSY' && c.status !== 'queued') {
         logFailure(`后台派发失败 ${c.id}`, e);
