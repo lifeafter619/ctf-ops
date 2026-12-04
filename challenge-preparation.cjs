@@ -36,8 +36,9 @@ function validate(value) {
   const state = target.state ?? 'unknown';
   if (!['unknown', 'stopped', 'starting', 'running', 'expired'].includes(state)) fail('靶机状态非法');
   if (target.expiresAt != null && (!Number.isSafeInteger(target.expiresAt) || target.expiresAt < 0)) fail('到期时间需为毫秒时间戳');
+  if (target.instanceId !== undefined && (typeof target.instanceId !== 'string' || target.instanceId.length > 200 || /[\x00-\x1f\x7f]/.test(target.instanceId))) fail('实例标识需为至多 200 字符的单行文本');
   if (value.allowPartial !== undefined && typeof value.allowPartial !== 'boolean') fail('allowPartial 必须为布尔值');
-  return { materials, target: { kind: target.kind, state, ...(target.expiresAt ? { expiresAt: target.expiresAt } : {}) },
+  return { materials, target: { kind: target.kind, state, ...(target.expiresAt ? { expiresAt: target.expiresAt } : {}), ...(target.instanceId ? { instanceId: target.instanceId } : {}) },
     allowPartial: value.allowPartial === true, ...(value.sourceUrl ? { sourceUrl: webUrl(value.sourceUrl) } : {}) };
 }
 function readiness(c, at = Date.now()) {
@@ -58,6 +59,9 @@ function fingerprint(c, phase, route) {
   return createHash('sha256').update(JSON.stringify([c.title, c.desc, c.url, c.boardId, c.contest, c.platformId, c.extra,
     c.preparation, c.sourceAttachments, c.preparationConfirmed, c.linuxHostIds, phase, route, c.workspace, c.dir, c.mode, c.model, c.variantId,
     (c.attachments || []).map(a => [a.origName, a.diskPath, a.size, a.sha256, a.id])])).digest('hex');
+}
+function targetKey(c) {
+  return createHash('sha256').update(JSON.stringify([c.preparation?.target.kind || 'unknown', c.extra?.target || '', c.preparation?.target.instanceId || ''])).digest('hex').slice(0, 24);
 }
 function validateRouting(value) {
   if (!object(value)) fail('派发规则必须为对象');
@@ -90,4 +94,4 @@ function route(c, rules = {}) {
   const contest = Object.hasOwn(rules.contests || {}, c.contest || '') ? rules.contests[c.contest] : null;
   return contest?.byBoard?.[c.boardId] || contest?.default || rules.byBoard?.[c.boardId] || rules.default || 'local';
 }
-module.exports = { driveLinks, webUrl, attachmentLinks, validate, readiness, fingerprint, validateRouting, route };
+module.exports = { driveLinks, webUrl, attachmentLinks, validate, readiness, fingerprint, validateRouting, route, targetKey };

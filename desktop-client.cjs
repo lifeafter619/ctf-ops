@@ -279,7 +279,7 @@ async function installDesktopBridge(binding) {
           delete args.refresh;
           if (prior?.agent === agent && !refresh) return { result: { sessionId: args.sessionId } };
           prior?.listener.dispose();
-          let activityAt = 0;
+          let activityAt = 0, timingIncomplete = false;
           const children = new Map();
           const send = (type, payload, child) => globalThis[binding](JSON.stringify({ method: 'session/event', params: {
             type, ...(payload === undefined ? {} : { payload }), sessionId: args.sessionId, ...(child ? { agent: child } : {}),
@@ -307,9 +307,18 @@ async function installDesktopBridge(binding) {
           const settle = () => { if (batch && Date.now() - sentAt >= TEXT_WINDOW_MS) flush(); };
           // Tool and reasoning events carry private payloads: they become a signal without content, at most one a second.
           // A subagent's count too (tagged with the child): while it works without text the parent emits nothing.
-          const activity = child => {
-            if (Date.now() - activityAt < 1000) { settle(); return; }
-            activityAt = Date.now(); forward('activity', undefined, child);
+          const activity = (child, toolTimingUnavailable = false) => {
+            if (Date.now() - activityAt < 1000 && !(toolTimingUnavailable && !timingIncomplete)) { settle(); return; }
+            if (toolTimingUnavailable) timingIncomplete = true;
+            activityAt = Date.now(); forward('activity', toolTimingUnavailable ? { toolTimingUnavailable: true } : undefined, child);
+          };
+          const toolLifecycle = (event, child) => {
+            const p = event.payload, id = p?.toolCallId ?? p?.entityId;
+            const stage = event.type === 'tool.updated' ? p?.status ?? p?.kind : event.type.replace(/^tool\./, '');
+            const phase = ['started', 'running'].includes(stage) ? 'start' : ['completed', 'failed', 'cancelled'].includes(stage) ? 'end' : null;
+            if (!phase || typeof id !== 'string' || !id || id.length > 200) return false;
+            forward('tool.lifecycle', { id, name: typeof p.toolName === 'string' ? p.toolName.slice(0, 100) : 'tool', phase }, child);
+            return true;
           };
           // ponytail: one batch per subscription. Two sources streaming at once (parent and a subagent, or two subagents)
           // end each other's batch, so their tokens go out one message each, as before batching. Order stays exact.
@@ -333,7 +342,8 @@ async function installDesktopBridge(binding) {
                 const event = message.event, part = event.payload;
                 if (event.type === 'model.streaming' && part?.kind === 'text_delta') text(part, child);
                 else if (['turn.started', 'turn.completed', 'turn.failed'].includes(event.type)) forward('agent.status', { status: event.type.slice(5) }, child);
-                else if (event.type === 'model.streaming' || /tool/i.test(event.type)) activity(child);
+                else if (/^tool\./.test(event.type) && toolLifecycle(event, child)) return;
+                else if (event.type === 'model.streaming' || /tool/i.test(event.type)) activity(child, /tool/i.test(event.type));
                 else settle();
               });
               children.set(id, listener);
@@ -347,6 +357,7 @@ async function installDesktopBridge(binding) {
             // assistantMessageId starts a fresh console section per speech segment; older runtimes only send partId.
             if (event.type === 'model.streaming' && event.payload?.kind === 'text_delta') { text(event.payload); return; }
             if (event.type === 'tool.updated' && event.payload) watchChild(event.payload);
+            if (/^tool\./.test(event.type) && toolLifecycle(event)) return;
             // Mode/model changes from any client invalidate the console's cached settings for this session.
             if (event.type === 'session.updated' && event.payload && ('mode' in event.payload || 'modelSelection' in event.payload)) {
               forward('settings');
@@ -354,9 +365,10 @@ async function installDesktopBridge(binding) {
             }
             // Desktop retains the full conversation; the console receives only public output and turn boundaries.
             if (!['turn.started', 'turn.completed', 'turn.failed'].includes(event.type)) {
-              if (event.type !== 'model.streaming' && !/tool/i.test(event.type)) settle(); else activity();
+              if (event.type !== 'model.streaming' && !/tool/i.test(event.type)) settle(); else activity(undefined, /tool/i.test(event.type));
               return;
             }
+            timingIncomplete = false;
             forward(event.type, event.payload);
           });
           subscriptions.set(args.sessionId, { agent, flush, listener: { dispose() {

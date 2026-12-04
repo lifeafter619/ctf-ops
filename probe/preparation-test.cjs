@@ -2,6 +2,15 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const p = require('../challenge-preparation.cjs');
+
+test('instance identity survives validation and changes the target key, renewal does not', () => {
+  const c = { extra: { target: 'http://fixture.test' }, preparation: p.validate({ target: { kind: 'dynamic', instanceId: 'round-1' } }) };
+  assert.equal(c.preparation.target.instanceId, 'round-1');
+  const key = p.targetKey(c); c.preparation.target.expiresAt = 100;
+  assert.equal(p.targetKey(c), key);
+  c.preparation.target.instanceId = 'round-2'; assert.notEqual(p.targetKey(c), key);
+  for (const instanceId of [7, null, 'x'.repeat(201), 'a\nb']) assert.throws(() => p.validate({ target: { kind: 'dynamic', instanceId } }));
+});
 test('drive URLs use exact hosts and bounded unique results', () => {
   assert.deepEqual(p.driveLinks('百度网盘 https://pan.baidu.com/s/a https://pan.baidu.com/s/a https://pan.quark.cn/s/b https://pan.baidu.com.evil.test/s/c'), ['https://pan.baidu.com/s/a', 'https://pan.quark.cn/s/b']);
   assert.equal(p.driveLinks('https://evil.test/?next=https://pan.baidu.com/s/a').length, 0);

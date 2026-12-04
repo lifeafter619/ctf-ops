@@ -2,6 +2,14 @@
 // 路由:页面、状态快照、题目增删改、比赛、归档、输出、导出 WP
 const routes = [];
 const route = (method, pattern, handler) => routes.push({ method, pattern, handler });
+route('POST', /^\/api\/challenges\/(c_[0-9a-f]+)\/snooze$/, async (req, res, m) => {
+  const body = await readJsonBody(req), c = challengeById(m[1]), s = c && sessions.get(c.sessionId);
+  if (!s?.turnOpen || c.sessionId !== body.sessionId || !s.stall?.key || body.key !== s.stall.key) throw httpError(409, '提醒或回合已变化，请刷新');
+  const monitor = sessionMonitor(s), warning = monitor.check(now(), store.config.monitoring);
+  if (!warning || warningKey(s, warning) !== body.key) throw httpError(409, '提醒已变化，请刷新');
+  monitor.snooze(warning.key, now(), store.config.monitoring); observeSession(c, s);
+  json(res, 200, { ok: true });
+});
 
 // 页面 = console.html + 它引用的 web/ 样式与脚本,内联成一个文档。各文件 mtime 都没变就复用;
 // stat 失败(stamp 为 null)强制重读,页面缺失要报错而非静默空页
@@ -79,12 +87,15 @@ async function stateResponse(req, res, m, urlObj) {
   const snapshot = c => {
     // timeline 只发 UI 实际消费的尾 8 条(console.html 的变更签名也按尾 8 条算),整场大题能省上千条 JSON 序列化
     const o = { ...c, ...challengeLocation(c), preparationState: preparationView(c),
+      observedAgents: undefined,
+      graphTargetKey: preparation.targetKey(c),
       uploadProgress: uploadProgress.get(c.id)?.data || null,
       pendingUploads: uploadStore.pending(c.id),
       _reconciledAt: undefined, turnActive: turnActive(c),
       timeline: timelineSince === null ? (c.timeline || []).slice(-8) : (c.timeline || []).filter(e => e.t > timelineSince && e.t <= timelineAt),
       ...(timelineSince !== null && Array.isArray(c.timeline) && c.timeline.length === 120 && c.timeline[0].t > timelineSince ? { timelineTruncated: true } : {}) };
     const s = c.sessionId && sessions.get(c.sessionId);
+    o.toolTiming = s?.connectionLost || s?.monitor?.incomplete ? 'partial' : s?.monitor?.lifecycleSeen ? 'observed' : 'unavailable';
     if (s?.logError) {
       try { const recovered = diskLogTail(c); if (!s.rb.tail(1)) s.rb.push(recovered); s.logError = null; }
       catch (e) { s.logError = '日志读取失败: ' + e.message; }
@@ -128,7 +139,7 @@ async function stateResponse(req, res, m, urlObj) {
     config: { port: cfg.port, zcodeCli: cfg.zcodeCli, workspace: cfg.workspace, defaultModel: cfg.defaultModel,
       demo: cfg.demo, defaultMode: cfg.defaultMode, maxConcurrent: cfg.maxConcurrent, flagRegex: cfg.flagRegex, flagFormats: cfg.flagFormats, flagAuto: cfg.flagAuto !== false, ringBufferKB: cfg.ringBufferKB,
       autoWriteup: cfg.autoWriteup, maxUploadMB: cfg.maxUploadMB, resumableUploads: true, shortcuts: cfg.shortcuts, executors: executorConfigs(), savedExecutors: cfg.executors || [], dispatchRouting: cfg.dispatchRouting,
-      linux: cfg.linux, mcp: { node: process.execPath, server: MCP_SERVER },
+      linux: cfg.linux, monitoring: { ...taskMonitor.defaults, ...cfg.monitoring }, mcp: { node: process.execPath, server: MCP_SERVER },
       tokenMasked: cfg.token.slice(0, 4) + '…' + cfg.token.slice(-4) },
     executors: [
       { id: 'local', name: '本机 zcode', ok: !zc.down && zc.readiness?.ok === true, readiness: currentReadiness(zc), slots: cfg.maxConcurrent },

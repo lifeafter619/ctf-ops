@@ -5,6 +5,7 @@ const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const crypto = require('node:crypto'), fs = require('node:fs'), http = require('node:http'), os = require('node:os'), path = require('node:path');
 const { spawn } = require('node:child_process');
+const fixtures = new WeakMap();
 
 async function setup(t, platform, routes, env = {}) {
   const hits = [];
@@ -18,11 +19,25 @@ async function setup(t, platform, routes, env = {}) {
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const staging = fs.mkdtempSync(path.join(os.tmpdir(), 'linker-test-'));
-  const childEnv = { ...process.env, LINKER_PLATFORM: platform, LINKER_URL: `http://127.0.0.1:${server.address().port}`, LINKER_STAGING: staging, LINKER_SETTLE_MS: '3000',
+  const childEnv = { ...process.env, LINKER_PLATFORM: platform, LINKER_URL: `http://127.0.0.1:${server.address().port}`, LINKER_STAGING: staging, LINKER_STATE_DIR: path.join(staging, 'state'), LINKER_SETTLE_MS: '3000',
     LINKER_TOKEN: '', LINKER_USER: '', LINKER_PASSWORD: '', LINKER_COOKIE: '', LINKER_GAME: '', ...env };
   const script = path.join(__dirname, '..', 'linkers', 'ctf-linker.cjs');
   const child = spawn(process.execPath, [script], { stdio: ['pipe', 'pipe', 'inherit'], windowsHide: true, env: childEnv });
-  t.after(() => { child.kill(); server.close(); server.closeAllConnections(); fs.rmSync(staging, { recursive: true, force: true }); });
+  if (!fixtures.has(t)) {
+    fixtures.set(t, []);
+    t.after(async () => {
+      const entries = fixtures.get(t);
+      await Promise.all(entries.map(({ child }) => new Promise(resolve => {
+        if (child.exitCode !== null || child.signalCode !== null) return resolve();
+        child.once('close', resolve); child.kill();
+      })));
+      for (const { server, staging } of entries) {
+        server.closeAllConnections(); await new Promise(resolve => server.close(resolve));
+        fs.rmSync(staging, { recursive: true, force: true, maxRetries: 3 });
+      }
+    });
+  }
+  fixtures.get(t).push({ child, server, staging });
   const waiting = new Map(); let buffer = '', next = 0;
   child.stdout.setEncoding('utf8').on('data', chunk => {
     buffer += chunk;
@@ -39,6 +54,55 @@ async function setup(t, platform, routes, env = {}) {
   const verify = () => require('../linkers/check.cjs').check(process.execPath, [script], { env: childEnv, details: true, timeoutMs: 5000 });
   return { rpc, call, hits, staging, verify, port: server.address().port };
 }
+
+test('submission receipts survive a second Linker process without a second POST', async t => {
+  let posts = 0;
+  const first = await setup(t, 'ctfd', { 'POST /api/v1/challenges/attempt': ({ send }) => {
+    posts++; send(200, { data: { status: 'incorrect', message: 'wrong' } });
+  } }, { LINKER_TOKEN: 'same-account' });
+  assert.equal((await first.call('submit_flag', { id: '1', flag: 'candidate' })).status, 'incorrect');
+  const second = await setup(t, 'ctfd', {}, { LINKER_TOKEN: 'same-account', LINKER_URL: `http://127.0.0.1:${first.port}`, LINKER_STATE_DIR: path.join(first.staging, 'state') });
+  assert.equal((await second.call('submit_flag', { id: '1', flag: 'candidate' })).status, 'incorrect');
+  assert.equal(posts, 1);
+  assert.equal((await second.call('list_submission_receipts')).length, 1);
+});
+
+test('malformed accepted response is not replayed and HTTP-date cooldown is respected', async t => {
+  let posts = 0; const deadline = Date.now() + 172800000;
+  const first = await setup(t, 'ctfd', { 'POST /api/v1/challenges/attempt': ({ send, body }) => {
+    posts++; if (body.submission === 'cooldown') send(429, {}, { 'Retry-After': new Date(deadline).toUTCString() });
+    else send(200, { malformed: true });
+  } }, { LINKER_TOKEN: 'fixture' });
+  assert.equal((await first.call('submit_flag', { id: '1', flag: 'candidate' })).status, 'unknown');
+  const second = await setup(t, 'ctfd', {}, { LINKER_TOKEN: 'fixture', LINKER_URL: `http://127.0.0.1:${first.port}`, LINKER_STATE_DIR: path.join(first.staging, 'state') });
+  assert.equal((await second.call('submit_flag', { id: '1', flag: 'candidate' })).cached, true); assert.equal(posts, 1);
+  assert.ok((await second.call('submit_flag', { id: '1', flag: 'cooldown' })).retryAfter > 172790);
+  assert.equal((await first.call('submit_flag', { id: '1', flag: 'cooldown' })).cached, true); assert.equal(posts, 2);
+});
+
+test('two Linker processes race on one receipt and unavailable storage sends no POST', async t => {
+  let posts = 0;
+  const first = await setup(t, 'ctfd', { 'POST /api/v1/challenges/attempt': ({ send }) => { posts++; setTimeout(() => send(200, { data: { status: 'incorrect' } }), 50); } }, { LINKER_TOKEN: 'fixture' });
+  const second = await setup(t, 'ctfd', {}, { LINKER_TOKEN: 'fixture', LINKER_URL: `http://127.0.0.1:${first.port}`, LINKER_STATE_DIR: path.join(first.staging, 'state') });
+  const results = await Promise.all([first, second].map(client => client.call('submit_flag', { id: '1', flag: 'race' })));
+  assert.equal(posts, 1); assert.ok(results.some(r => r.status === 'incorrect'));
+  const badPath = path.join(first.staging, 'not-a-directory'); fs.writeFileSync(badPath, 'fixture');
+  const broken = await setup(t, 'ctfd', {}, { LINKER_TOKEN: 'fixture', LINKER_URL: `http://127.0.0.1:${first.port}`, LINKER_STATE_DIR: badPath });
+  assert.ok((await broken.call('submit_flag', { id: '1', flag: 'new' })).error); assert.equal(posts, 1);
+});
+
+test('pending receipt can be queried after a new process without resubmitting', async t => {
+  let posts = 0, verdict = false;
+  const first = await setup(t, 'ret2shell', {
+    'POST /api/game/1/challenge/1/submit': ({ send }) => { posts++; send(200, { id: 42 }); },
+    'GET /api/game/1/challenge/1/submit': ({ send }) => send(200, { id: 42, solved: verdict ? true : null }),
+  }, { LINKER_TOKEN: 'fixture', LINKER_GAME: '1', LINKER_SETTLE_MS: '500' });
+  assert.equal((await first.call('submit_flag', { id: '1', flag: 'pending' })).status, 'pending');
+  const second = await setup(t, 'ret2shell', {}, { LINKER_TOKEN: 'fixture', LINKER_GAME: '1', LINKER_URL: `http://127.0.0.1:${first.port}`, LINKER_STATE_DIR: path.join(first.staging, 'state') });
+  assert.equal((await second.call('list_submission_receipts'))[0].submissionId, '42');
+  verdict = true; assert.equal((await second.call('get_submission', { id: '1', submissionId: '42' })).status, 'correct');
+  assert.equal((await first.call('submit_flag', { id: '1', flag: 'pending' })).status, 'correct'); assert.equal(posts, 1);
+});
 
 test('metadata-only collection never downloads and staging rejects declared or streamed oversized files', async t => {
   const { call, hits, staging } = await setup(t, 'ctfd', {
@@ -251,7 +315,7 @@ test('ctfd: token auth, details with attachments, and every attempt status maps 
   const init = await rpc('initialize', { protocolVersion: '2025-06-18' });
   assert.equal(init.result.protocolVersion, '2025-06-18'); assert.equal(init.result.serverInfo.name, 'ctf-linker-ctfd');
   const { tools } = (await rpc('tools/list')).result;
-  assert.deepEqual(tools.map(tool => tool.name), ['get_capabilities', 'list_challenges', 'list_challenges_page', 'get_challenge', 'submit_flag'], 'ctfd has no submission lookup, so the tool is not offered');
+  assert.deepEqual(tools.map(tool => tool.name), ['get_capabilities', 'list_challenges', 'list_challenges_page', 'get_challenge', 'submit_flag', 'list_submission_receipts'], 'ctfd has no submission lookup, so the tool is not offered');
   const caps = await call('get_capabilities');
   assert.equal(caps.configured, true); assert.equal(caps.capabilities.submissionQuery, false); assert.ok(!JSON.stringify(caps).includes('t0k'), 'credentials never reach the agent');
 
@@ -278,7 +342,7 @@ test('ctfd: token auth, details with attachments, and every attempt status maps 
   assert.deepEqual(await call('submit_flag', { id: '1', flag: 'flag{no}' }), { status: 'incorrect', message: 'Incorrect' });
   assert.equal((await call('submit_flag', { id: '1', flag: 'flag{dup}' })).status, 'already_solved');
   assert.deepEqual(await call('submit_flag', { id: '1', flag: 'flag{slow}' }), { status: 'rate_limited', message: 'Not accepted. Try again in 17 seconds', retryAfter: 17 });
-  assert.equal((await call('submit_flag', { id: '1', flag: 'flag{part}' })).status, 'error', 'a partial solve is not a verdict on this candidate');
+  assert.equal((await call('submit_flag', { id: '1', flag: 'flag{part}' })).status, 'unknown', 'a partial solve is not a verdict and cannot safely be replayed');
   assert.equal((await call('submit_flag', { id: '1', flag: 'flag{crash}' })).status, 'unknown', 'a 5xx leaves acceptance unknown');
   const beforeUnknown = hits.filter(hit => hit === 'POST /api/v1/challenges/attempt').length;
   assert.equal((await call('submit_flag', { id: '1', flag: 'flag{crash}' })).cached, true, 'an unknown submission is not blindly retried');
@@ -287,7 +351,8 @@ test('ctfd: token auth, details with attachments, and every attempt status maps 
   assert.equal(duplicatePosts, 1, 'parallel calls for one candidate issue a single POST');
   assert.ok(raced.every(result => result.status === 'incorrect'));
   const before = hits.length;
-  assert.deepEqual(await call('submit_flag', { id: '1', flag: 'flag{no}' }), { status: 'incorrect', message: 'Incorrect', cached: true });
+  const cached = await call('submit_flag', { id: '1', flag: 'flag{no}' });
+  assert.equal(cached.status, 'incorrect'); assert.equal(cached.cached, true); assert.ok(cached.candidateHash);
   assert.equal(hits.length, before, 'a judged candidate is not submitted twice');
   assert.match((await call('submit_flag', { id: '1', flag: ' ' })).error, /flag/);
   // U+2028 inside a JSON string must not split the frame
@@ -347,7 +412,8 @@ test('gzctf: encrypted login, re-login on an expired cookie, async verdict polli
   assert.equal((await call('get_submission', { id: '7', submissionId: '102' })).status, 'correct');
   assert.equal((await call('submit_flag', { id: '7', flag: 'flag{never}' })).status, 'correct', 'a manual lookup refreshes the cached verdict');
   assert.equal(flags.size, 3);
-  assert.deepEqual(await call('get_submission', { id: '7', submissionId: '101' }), { submissionId: '101', status: 'incorrect', message: 'WrongAnswer' });
+  const known = await call('get_submission', { id: '7', submissionId: '101' });
+  assert.equal(known.status, 'incorrect'); assert.equal(known.submissionId, '101'); assert.equal(known.cached, true);
   const report = await verify(); assert.equal(report.ok, true, JSON.stringify(report));
 });
 

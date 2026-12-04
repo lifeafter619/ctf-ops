@@ -76,7 +76,7 @@ function renderPrompt(c, rctx) {
   if (v && v.body && String(v.body).trim()) out += '\n\n---\n\n' + render(rctx ? v.body.replace('切对应分类模块', '按对应题型方法分析') : v.body);
   const environment = linuxHosts.linuxPrompt(store.config.linux, c);
   if (environment) out += '\n\n---\n\n' + environment;
-  return (out + preparationPrompt(c)).toWellFormed(); // 半个表情(孤立代理项,旧数据里可能残留)一旦发出去,模型接口会拒收整条请求
+  return (out + preparationPrompt(c) + explorationPrompt(c)).toWellFormed(); // 半个表情(孤立代理项,旧数据里可能残留)一旦发出去,模型接口会拒收整条请求
 }
 
 const modelKey = model => JSON.stringify([model.providerId, model.modelId, model.reasoningLevel || 'high']);
@@ -401,7 +401,8 @@ const REMOTE_PROMPT_APPENDIX = `
 远程执行环境说明:本回合跑在 Linux 执行器上；原生项目根目录不是题目录。
 使用开头给出的本题规则和工件绝对路径；本题 AGENTS.md 已在发送提示词前同步校验，包含完整规则。
 本机 brain 模块不属于远端依赖，不尝试探测这些本机路径。
-缺工具时优先换已有工具或 pip install --user,不为环境问题阻塞主线。`;
+这是 zcode 原生远程项目，由 zcode 管理会话；与另行分配的 SSH Linux 工具机不同，不做通用环境能力扫描。
+所有写入（临时文件、缓存、虚拟环境、依赖）必须在本题目录内；禁止全局安装或 pip install --user。优先使用已有工具，缺少能力时报告具体缺口。`;
 
 async function startRemoteSession(c, ex) {
   assertPrepared(c);

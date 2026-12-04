@@ -19,6 +19,18 @@ async function bridgeFixture(sessionsById, timings = true, methods = {}, setup =
   return context.__ctfOpsDesktopClients.get('fixtureBinding');
 }
 
+test('tool lifecycle forwards bounded identity and stage without private payloads', async () => {
+  let listener; const events = [];
+  const bridge = await bridgeFixture({}, true, { onDynamicSessionEvent: () => callback => { listener = callback; return { dispose() {} }; } },
+    { fixtureBinding: raw => events.push(JSON.parse(raw).params) });
+  await bridge.request({ method: 'session/subscribe', params: { sessionId: 's' }, workspace: { workspacePath: 'C:/fixture' } });
+  for (const type of ['tool.started', 'tool.completed']) listener({ type: 'session.event', event: { type,
+    payload: { toolCallId: 'call1', toolName: 'shell', input: 'private', output: 'private' } } });
+  assert.deepEqual(events.map(e => e.payload), [{ id: 'call1', name: 'shell', phase: 'start' }, { id: 'call1', name: 'shell', phase: 'end' }]);
+  assert.ok(events.every(e => e.type === 'tool.lifecycle'));
+  assert.ok(!JSON.stringify(events).includes('private')); bridge.dispose();
+});
+
 test('native setters and resume do not serialize unused conversation history', async () => {
   const snapshot = { session: { sessionId: 'sess_large', traceId: 'trace' }, settings: { mode: { current: 'yolo' } },
     messages: [{ content: 'x'.repeat(2 * 1024 * 1024) }] };
@@ -504,7 +516,7 @@ test('subagent streams keep their identity and cannot finish their parent turn',
   childTool();
   assert.ok(!events.some(e => e.params.type === 'activity' && e.params.agent), 'the signal is limited to one a second across parent and children');
   clock += 1000; childTool();
-  assert.deepEqual(events.at(-1).params, { type: 'activity', sessionId: 'sess_parent', agent: { id: 'search-1', name: 'search', sessionId: 'sess_child' } });
+  assert.deepEqual(events.at(-1).params, { type: 'activity', sessionId: 'sess_parent', payload: { toolTimingUnavailable: true }, agent: { id: 'search-1', name: 'search', sessionId: 'sess_child' } });
   listeners.get('sess_child')({ type: 'session.event', event: { type: 'turn.completed', payload: { response: 'private payload' } } });
   const output = events.find(e => e.params.payload?.delta === 'public research');
   assert.equal(output.params.sessionId, 'sess_parent');

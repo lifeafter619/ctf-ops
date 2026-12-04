@@ -119,8 +119,9 @@ function handleSSE(m) {
   }
   else if (m.type === 'stall' && c) {
     // 同一回合内同类卡住只提醒一次:事件间隔长于检测窗口时卡住会反复清除/重设
-    const fresh = m.data && m.data.kind !== c.stall?.kind && !(c._stallNotified?.kind === m.data.kind && c._stallNotified.sid === c.sessionId && c._stallNotified.status === c.status);
-    if (fresh) c._stallNotified = { kind: m.data.kind, sid: c.sessionId, status: c.status };
+    const identity = m.data?.key || m.data?.kind;
+    const fresh = m.data && identity !== (c.stall?.key || c.stall?.kind) && !(c._stallNotified?.identity === identity && c._stallNotified.sid === c.sessionId && c._stallNotified.status === c.status);
+    if (fresh) c._stallNotified = { identity, sid: c.sessionId, status: c.status };
     c.stall = m.data; refreshCardShell(c); refreshStatusSummary();
     if (fresh) notify(c, stallText(m.data), 'warn');
   }

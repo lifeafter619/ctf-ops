@@ -413,7 +413,16 @@ async function renderDispTab(body) {
   mc.onchange = () => { if (mc.reportValidity()) saveSetting({ maxConcurrent: Number(mc.value) }, '同时解题数已保存'); };
   md.onchange = () => saveSetting({ defaultMode: md.value }, '默认权限已保存');
   aw.onchange = () => saveSetting({ autoWriteup: aw.checked }, aw.checked ? '已开启自动 writeup' : '已关闭自动 writeup');
-  body.append(tabIntro('最常调整的几项。<b>改动立刻保存并生效</b>，不用点保存。'), renderFlagSection(), s, renderDemoSection(), s2, renderRoutingSettings(), renderBrowserPairing());
+  const monitoring = el('div', 'sec'); monitoring.append(el('div', 'sec-t', '行为提醒'));
+  const controls = {}, defaults = { quietMinutes: 5, textMinutes: 10, toolMinutes: 10 };
+  for (const [key, title] of [['quietMinutes', '无活动'], ['textMinutes', '无文字输出'], ['toolMinutes', '工具运行过久']]) {
+    const label = document.createElement('label'), input = document.createElement('input');
+    label.textContent = title + '（分钟）'; input.type = 'number'; input.min = '0'; input.max = '1440'; input.name = key;
+    input.value = cfg.monitoring?.[key] ?? defaults[key]; controls[key] = input; label.append(input); monitoring.append(label);
+    input.onchange = () => { if (Object.values(controls).every(i => i.reportValidity())) saveSetting({ monitoring: Object.fromEntries(Object.entries(controls).map(([k, i]) => [k, Number(i.value)])) }, '行为提醒已保存'); };
+  }
+  monitoring.append(el('div', 'hint', '0 关闭对应检查。每 30 秒检查，仅提醒人类。工具时长只覆盖提供稳定调用标识的事件；重连前的时长可能未知。'));
+  body.append(tabIntro('最常调整的几项。<b>改动立刻保存并生效</b>，不用点保存。'), renderFlagSection(), s, renderDemoSection(), s2, monitoring, renderRoutingSettings(), renderBrowserPairing());
 }
 
 /* ---- 连接 tab ---- */

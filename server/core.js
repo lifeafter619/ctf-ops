@@ -16,6 +16,7 @@ const { renderPage, pageFiles } = require('./web/page.cjs');
 const { clipText, sanitizeFileName } = require('./attachment-name.cjs');
 const linuxHosts = require('./linux-hosts.cjs');
 const preparation = require('./challenge-preparation.cjs');
+const taskMonitor = require('./task-monitor.cjs');
 
 const ROOT = __dirname;
 const DATA_DIR = path.join(ROOT, 'data');

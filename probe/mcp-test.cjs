@@ -8,6 +8,17 @@ const { spawn } = require('node:child_process');
 const source = fs.readFileSync(path.join(__dirname, 'regression-test.cjs'), 'utf8');
 const harness = new Function('require', '__dirname', source.slice(0, source.indexOf("test('operator candidates")) + '\nreturn harness;')(require, __dirname);
 
+test('MCP graph tools preserve revision and claims never dispatch or judge', async t => {
+  const { app, call } = await setup(t), c = app.add('MCP graph');
+  const read = await call('get_task_graph', { id: c.id }); assert.equal(read.error, false, read.text);
+  const args = { id: c.id, revision: read.data.revision, targetKey: read.data.targetKey, node: { id: 'inspect', kind: 'intent', summary: 'Review input' } };
+  const saved = await call('report_task_node', args); assert.equal(saved.error, false, saved.text);
+  assert.equal(saved.data.nodes.length, 1); assert.equal(c.status, 'draft'); assert.equal(c.sessionId, null);
+  assert.equal((await call('report_task_node', args)).error, true);
+  assert.equal((await call('update_config', { settings: { monitoring: { quietMinutes: 2, textMinutes: 4, toolMinutes: 8 } } })).error, false);
+  assert.equal((await call('get_config', {})).data.monitoring.toolMinutes, 8);
+});
+
 test('MCP attachment redirects remove all custom credentials on a different origin', async t => {
   const { call } = await setup(t); let leaked, hits = 0;
   const http = require('node:http');
@@ -119,7 +130,7 @@ test('the server completes the handshake and lists tools with schemas', async t 
   assert.deepEqual((await rpc('ping')).result, {});
   const { tools } = (await rpc('tools/list')).result;
   assert.deepEqual(tools.map(tool => tool.name).sort(), ['add_attachments', 'archive_challenges', 'ask_quiz', 'continue_challenge', 'create_board', 'create_contest', 'delete_board',
-    'delete_challenge', 'dispatch_challenge', 'export_writeups', 'get_challenge', 'get_config', 'get_contest', 'get_messages', 'get_output', 'get_status', 'get_templates',
+    'delete_challenge', 'dispatch_challenge', 'export_writeups', 'get_challenge', 'get_config', 'get_contest', 'get_messages', 'get_output', 'get_status', 'get_templates', 'get_task_graph', 'report_task_node',
     'import_challenges', 'judge_flag', 'list_challenges', 'list_contests', 'list_models', 'list_quiz', 'preview_prompt', 'push_challenge', 'remove_attachment', 'reorder_challenges', 'retry_followup',
     'run_diagnostics', 'send_message', 'stop_challenge', 'test_flag_format', 'update_board', 'update_challenge', 'update_config', 'update_templates', 'wait_for_events', 'list_browser_links', 'browser_command', 'get_browser_result', 'sync_challenge_source'].sort());
   for (const tool of tools) { assert.equal(tool.inputSchema.type, 'object'); assert.ok(tool.description); assert.equal(tool.run, undefined); }
@@ -602,7 +613,7 @@ test('an agent reads runtime state, changes a running challenge and resumes it t
   const draft = (await call('push_challenge', { board: 'web', title: 'lifecycle', desc: 'first description', target: 'http://old/' })).data;
   const c = app.store.challenges.find(x => x.id === draft.id);
   const seen = async () => (await call('get_challenge', { id: c.id, logChars: 0 })).data;
-  assert.deepEqual((await seen()).runtime, { sessionId: null, next: 'dispatch_challenge 开跑' }, 'a draft says how to start it');
+  assert.deepEqual((await seen()).runtime, { sessionId: null, toolTiming: 'unavailable', next: 'dispatch_challenge 开跑' }, 'a draft says how to start it');
 
   const before = await call('preview_prompt', { id: c.id });
   assert.equal(before.error, false, before.text); assert.match(before.data.prompt, /first description/); assert.match(before.data.prompt, /http:\/\/old\//);

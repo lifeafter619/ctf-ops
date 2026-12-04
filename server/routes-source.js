@@ -1,7 +1,7 @@
 'use strict';
 const sourceDigest = value => crypto.createHash('sha256').update(JSON.stringify(value ?? null)).digest('hex');
 const sourceFacts = c => ({ desc: c.desc, address: c.extra?.target || '', materials: c.preparation?.materials,
-  'target.kind': c.preparation?.target.kind, 'target.state': c.preparation?.target.state, 'target.expiresAt': c.preparation?.target.expiresAt,
+  'target.kind': c.preparation?.target.kind, 'target.state': c.preparation?.target.state, 'target.expiresAt': c.preparation?.target.expiresAt, 'target.instanceId': c.preparation?.target.instanceId,
   attachments: c.sourceAttachments || [] });
 function syncChallengeSource(c, body) {
   if (c.archived || turnActive(c) || dispatches.has(c.id) || preparationChecks.has(c.id) || c.status === 'queued' || hasPendingUploads(c)) throw httpError(409, '回合或材料处理进行中，请稍后同步');
@@ -22,7 +22,7 @@ function syncChallengeSource(c, body) {
       ...(patch.target && typeof patch.target === 'object' && !Array.isArray(patch.target) ? { target: { ...c.preparation?.target, ...patch.target } } : {}) });
     if (patch.materials !== undefined) incoming.materials = p.materials;
     if (patch.target !== undefined) {
-      for (const field of ['kind', 'state', 'expiresAt']) if (patch.target && Object.hasOwn(patch.target, field)) incoming['target.' + field] = p.target[field];
+      for (const field of ['kind', 'state', 'expiresAt', 'instanceId']) if (patch.target && Object.hasOwn(patch.target, field)) incoming['target.' + field] = p.target[field];
       if (['stopped', 'expired'].includes(patch.target?.state)) incoming.address = '';
     }
   }
@@ -42,7 +42,7 @@ function syncChallengeSource(c, body) {
   }
   c.desc = current.desc; c.extra = { ...c.extra, target: current.address };
   if (c.preparation || body.preparation !== undefined) applyPreparation(c, { preparation: { ...c.preparation, materials: current.materials,
-    target: { kind: current['target.kind'] || 'unknown', state: current['target.state'] || 'unknown', expiresAt: current['target.expiresAt'] } } });
+    target: { kind: current['target.kind'] || 'unknown', state: current['target.state'] || 'unknown', expiresAt: current['target.expiresAt'], instanceId: current['target.instanceId'] } } });
   c.source = { ...source, revision: source.revision + 1, values };
   if (!store._save('challenges.json', store.challenges)) {
     for (const key of Object.keys(c)) if (!Object.hasOwn(previous, key)) delete c[key];

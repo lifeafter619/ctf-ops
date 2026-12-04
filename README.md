@@ -126,6 +126,7 @@ docs/                             操作、开发和协议说明
 ## Linker 与 Provider
 
 - [平台 Linker](docs/linkers.md)：CTFd / GZCTF / Ret2Shell、分页取题、附件和提交边界。
+- [行为提醒与执行图](docs/task-observation.md)：监视设置、提交恢复、靶机身份及两类远程环境。
 - [Linker v1 契约](docs/linker-contract-v1.md)：能力声明与兼容性检查。
 - [Provider v1](docs/providers.md)：持久化 Mock 与会话生命周期。
 

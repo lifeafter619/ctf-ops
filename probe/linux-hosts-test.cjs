@@ -55,6 +55,9 @@ test('prompt includes all assigned hosts, safe commands, provenance and isolated
   const text = linuxPrompt(validateLinux(config()), { id: 'c_abc123', boardId: 'pwn', linuxHostIds: ['webbox', 'pwnbox'] });
   assert.match(text, /ssh -p 2222 -l ctf -- 192\.0\.2\.10/);
   assert.match(text, /ssh -- lab-pwn/);
+  assert.match(text, /不同于运行会话的 zcode 原生远程项目/);
+  assert.match(text, /临时文件、缓存和虚拟环境/);
+  assert.match(text, /不提供操作系统级强制隔离/);
   assert.match(text, /Ubuntu 24\.04/);
   assert.match(text, /Kali Linux/);
   assert.match(text, /c_abc123/);

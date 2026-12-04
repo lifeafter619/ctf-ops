@@ -465,7 +465,9 @@ details.adv summary:hover,details.tline summary:hover{color:var(--tx)}
 .linux-options input[type=checkbox], .linux-settings input[type=checkbox] { width: auto; flex: none; }
 .linux-settings [role=status] { overflow-wrap: anywhere; white-space: pre-wrap; }
 
-.preparation { margin: 8px 0; }
+.preparation, .task-graph { margin: 8px 0; }
+.task-graph { overflow-wrap: anywhere; }
+.task-graph li { margin: 8px 0; }
 .preparation-fields { display: grid; gap: 8px; padding: 8px 0; }
 .preparation-fields label, .paired-links { display: grid; gap: 4px; }
 .preparation-fields a { overflow-wrap: anywhere; }

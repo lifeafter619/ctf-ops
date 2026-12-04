@@ -28,12 +28,13 @@ function pauseNativeSessions() {
   for (const c of store.challenges) if (executorIdOf(c) === 'local' || c.remoteSession?.native) {
     pauseSolve(c);
     const s = sessions.get(c.sessionId);
-    if (s) s.connectionLost = true;
+    if (s) { s.connectionLost = true; if (s.monitor) { s.monitor.tools.clear(); s.monitor.incomplete = true; } }
   }
   saveChallenges();
 }
 
 function startSolve(c, s) {
+  if (s?.turnOpen) sessionMonitor(s);
   if (s?.turnOpen && !s.connectionLost && s.turnPurpose !== 'writeup' && c.status === 'running' && c.solveStartedAt == null) {
     c.solveStartedAt = now();
     saveChallenges();
@@ -321,8 +322,10 @@ function appendDelta(c, delta, partId, origin, separator = false) {
     s.flagwin.reset(); s.flagPartId = partId;
   }
   const message = outputMessage(s, 'assistant', partId, agent);
+  ingestTaskProgress(c, s, delta, partId, agent, separator);
   // Only actual parent output can acknowledge the next parent prompt.
   if (!agent && !separator) { delete s.awaitingTurnStart; s.eventCount = (s.eventCount || 0) + 1; }
+  if (!separator) observeSession(c, s, 'text');
   s.seenEventAt = now();
   if (!separator) s.workSeen = true; // 子 Agent 的文字不经过 touchSession,同样算已经在干活
   startSolve(c, s);
@@ -465,6 +468,7 @@ function turnCompleted(c, payload) {
   s.seenEventAt = now();
   if (!s.turnOpen || (s.awaitingTurnStart && s.awaitingTurnStart === s.turnGeneration)) return;
   pauseSolve(c);
+  ingestTaskProgress(c, s, '\n', s.progressPartId);
   s.turnOpen = false;
   appendDelta(c, '\n');
   const dur = payload && payload.duration ? ` (${Math.round(payload.duration / 1000)}s)` : '';
@@ -494,7 +498,7 @@ function turnCompleted(c, payload) {
 
 // boundary:回合开始/结束这类确认事件。它们证明连接是通的,但不代表模型或工具已经在干活(见 armStartupWatch)。
 // opening:其中「回合已开始」的确认。child:子 Agent 的活动信号,算动静,但不计入主回合的事件数(送达判断只认主回合)
-const touchSession = (sid, boundary = false, opening = false, child = false) => {
+const touchSession = (sid, boundary = false, opening = false, child = false, deferMonitor = false) => {
   const s = sessions.get(sid);
   if (!s) return;
   s.seenEventAt = now(); if (!child) s.eventCount = (s.eventCount || 0) + 1;
@@ -507,10 +511,39 @@ const touchSession = (sid, boundary = false, opening = false, child = false) => 
   // 确认事件不推:只收到确认时卡片不该显示「处理中」
   if (!boundary && s.turnOpen && now() - (s.aliveSentAt || 0) >= 3000) { s.aliveSentAt = now(); sseSend({ type: 'alive', challengeId: c.id }); }
   // 迟到的「回合已开始」不撤「疑似未启动」:它之后仍可能什么都不做,而启动检查只有一次,撤掉就只剩 5 分钟后不带重派按钮的提醒
-  if (s.stall && !(opening && s.stall.kind === 'startup')) { s.stall = null; sseSend({ type: 'stall', challengeId: c.id, data: null }); }
+  if (s.stall && !s.stall.key && !(opening && s.stall.kind === 'startup')) { s.stall = null; sseSend({ type: 'stall', challengeId: c.id, data: null }); }
+  if (!boundary && !deferMonitor) observeSession(c, s, 'activity');
 };
 const STALL_SILENT_MS = 5 * 60000;
+function sessionMonitor(s) {
+  if (!s.monitor || s.monitorGeneration !== s.turnGeneration) {
+    s.monitor = new taskMonitor.Monitor(s.seenEventAt || now()); s.monitorGeneration = s.turnGeneration;
+  }
+  return s.monitor;
+}
+const warningKey = (s, warning) => `${s.turnGeneration || 0}:${s.monitor.snoozed.get(warning.key) || 0}:${warning.key}`;
+function observeSession(c, s, event, payload, agent) {
+  if (!s.turnOpen) return;
+  const monitor = sessionMonitor(s), at = now();
+  if (s.connectionLost) { monitor.tools.clear(); monitor.incomplete = true; return; }
+  if (event === 'text') monitor.text(at);
+  else if (event === 'activity') monitor.activity(at);
+  else if (event === 'tool') monitor.tool(payload, at, agent?.sessionId || '');
+  if (s.stall && !s.stall.key && s.stall.kind !== 'silent') return;
+  const warning = monitor.check(at, store.config.monitoring);
+  const next = warning ? { ...warning, key: warningKey(s, warning) } : null;
+  if (!s.stall && !next) return;
+  if (s.stall?.key && s.stall.key === next?.key) return;
+  s.stall = next; sseSend({ type: 'stall', challengeId: c.id, sessionId: c.sessionId, data: next });
+}
+function sweepObservation() {
+  for (const [sid, s] of sessions) {
+    if (!s.turnOpen || s.connectionLost || zc.down) continue;
+    const c = challengeBySession(sid); if (c) observeSession(c, s);
+  }
+}
 function setStall(c, s, kind) {
+  if (kind === 'silent') { observeSession(c, s); return; }
   // 「派发后无输出」比「5 分钟无事件」更具体(卡片上带「停止并重派」),不被后者顶掉
   if (s.stall?.kind === kind || (kind === 'silent' && s.stall?.kind === 'startup')) return;
   s.stall = { kind, since: s.seenEventAt };
@@ -565,14 +598,18 @@ zc.notifyHandler = j => {
   if (j.method === 'session/event') {
     const c = challengeBySession(p.sessionId); if (!c) return;
     if (p.type === 'settings') { if (s) delete s.nativeSettings; return; } // Changed elsewhere: the next send re-reads.
-    if (!publicAgent(p.agent)) touchSession(p.sessionId, /^turn\./.test(p.type || ''), p.type === 'turn.started');
-    else if (p.type === 'activity') touchSession(p.sessionId, false, false, true); // 子 Agent 在跑工具或推理:不出文字也不是静默
+    const deferMonitor = p.type === 'tool.lifecycle' || p.type === 'model.streaming' && p.payload?.kind === 'text_delta';
+    if (s?.turnOpen && p.type === 'activity' && p.payload?.toolTimingUnavailable === true) sessionMonitor(s).incomplete = true;
+    if (!publicAgent(p.agent)) touchSession(p.sessionId, /^turn\./.test(p.type || ''), p.type === 'turn.started', false, deferMonitor);
+    else if (p.type === 'activity' || p.type === 'tool.lifecycle') touchSession(p.sessionId, false, false, true, deferMonitor); // Child activity is not parent acknowledgement.
+    if (p.type === 'tool.lifecycle' && s) observeSession(c, s, 'tool', p.payload, publicAgent(p.agent));
     if (p.type === 'model.streaming') {
       const pl = p.payload || {};
       // Current runtimes identify each speech segment by assistantMessageId (not partId); either key must start a new section.
       if (pl.kind === 'text_delta' && typeof pl.delta === 'string') appendDelta(c, pl.delta, pl.assistantMessageId ?? pl.partId, p.agent);
       else if (typeof pl.delta === 'string') { const s = sessions.get(c.sessionId); if (s) delete s.awaitingTurnStart; }
     } else if (p.type === 'agent.status' && publicAgent(p.agent)) {
+      observeChild(c, publicAgent(p.agent), p.payload?.status);
       const status = { started: '开始执行', completed: '本轮完成', failed: '本轮失败', unavailable: '实时订阅不可用，可在结束后查看历史摘要' }[p.payload?.status];
       if (status) pushLine(c, '\n' + status + '\n', 'subagent', p.agent);
     } else if (p.type === 'turn.started') turnStarted(c);

@@ -415,6 +415,8 @@ function readableError(value) {
 const alertText = a => (ALERT_TXT[a.event] || '已停止') + (a.note ? '：' + readableError(a.note) : '');
 const stallText = st => st.kind === 'permission' ? '等待权限确认 · 请到 zcode 桌面处理'
   : st.kind === 'startup' ? '派发后长时间无任何输出 · 疑似未启动，可重派或停止'
+  : st.kind === 'long-tool' ? `工具 ${st.name || 'tool'} 已运行 ${Math.max(1, Math.floor((Date.now() - st.since) / 60000))} 分钟 · 请检查是否需要干预`
+  : st.kind === 'no-text' ? `已 ${Math.max(1, Math.floor((Date.now() - st.since) / 60000))} 分钟没有文字输出 · 工具或推理仍可能在运行`
   : `已 ${Math.max(1, Math.round((Date.now() - st.since) / 60000))} 分钟没有新事件 · 可能卡住，可在下方输入指令中断并重定向`;
 const hhmm = t => { const d = new Date(t); return String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0'); };
 function notify(c, text, kind = 'err') {
@@ -448,6 +450,11 @@ function renderAlert(c, card) {
   const time = el('time'); time.textContent = hhmm(alert ? alert.t : stall.since);
   const span = el('span'); span.textContent = text;
   bar.replaceChildren(time, span);
+  if (!alert && stall.key) {
+    const snooze = el('button', 'btn ghost', '此提醒稍后 10 分钟'); snooze.name = 'snooze';
+    snooze.onclick = () => runAction(snooze, async () => { await api('POST', `/api/challenges/${c.id}/snooze`, { sessionId: c.sessionId, key: stall.key }); await fetchState(true); });
+    bar.append(snooze);
+  }
   if (!alert && stall.kind === 'startup') {
     // 疑似未启动:一键「停止并重派」,省去先找停止再点派发两步(2026-11 决赛-ColdChain 场景)
     const rego = el('button', 'btn ghost', '停止并重派'); rego.name = 'startup-redispatch';
@@ -489,7 +496,7 @@ async function dismissAlert(c) {
 
 /* ---- 卡片状态刷新(仅就地更新,不重建 DOM) ---- */
 const CHIP_TXT = { draft: '草稿', queued: '排队中', running: '运行中', idle: '已停下', review: '待确认', solved: '已解出', failed: '已中断', interrupted: '会话丢失' };
-const needsAttention = c => c.status === 'review' || (!!c.alert && !isRunning(c)) || (isRunning(c) && c.stall?.kind === 'permission');
+const needsAttention = c => c.status === 'review' || (!!c.alert && !isRunning(c)) || (isRunning(c) && !!c.stall);
 function refreshCardShell(c) {
   const card = els.get(c.id); if (!card) return;
   card._shellSnapshot = null; // Direct event/local rendering invalidates the last bulk snapshot.
@@ -718,6 +725,7 @@ function refreshCardShell(c) {
   const running = c.turnActive || c.status === 'running', queued = c.status === 'queued';
   go.textContent = card._dispatching ? '派发中…' : c.status === 'draft' ? '派发' : '重新派发';
   refreshPreparation(c, card);
+  refreshTaskGraph(c, card);
   go.style.display = (running || queued || c.preparation) ? 'none' : '';
   go.disabled = !!c.archived || !!c.executionPaused || !!card._dispatching || attachmentsPending(c);
   const stopBtn = ensureStopBtn(card);

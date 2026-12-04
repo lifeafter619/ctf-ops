@@ -12,6 +12,7 @@ function refreshPreparation(c, card) {
     <label>靶机类型<select name="kind"><option value="unknown">待确认</option><option value="none">无需靶机</option><option value="static">固定靶机</option><option value="dynamic">动态靶机</option></select></label>
     <label>实例状态<select name="state"><option value="unknown">待确认</option><option value="stopped">未创建</option><option value="starting">启动中</option><option value="running">运行中</option><option value="expired">已过期</option></select></label></div>
     <label>到期时间（可选）<input name="expires" type="datetime-local"></label>
+    <label>实例标识（重建靶机后更换，可选）<input name="instanceId" maxlength="200"></label>
     <label class="checkrow"><input name="partial" type="checkbox">允许先分析现有附件</label>
     <label class="checkrow"><input name="automatic" type="checkbox">按比赛和题型规则选择执行位置</label>
     <button class="btn" name="save-preparation">确认并保存材料要求</button><div class="preparation-actions"></div>`;
@@ -20,6 +21,7 @@ function refreshPreparation(c, card) {
     const d = new Date(p.target.expiresAt); form.querySelector('[name=expires]').value = new Date(d - d.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
   }
   form.querySelector('[name=partial]').checked = p.allowPartial;
+  form.querySelector('[name=instanceId]').value = p.target.instanceId || '';
   form.querySelector('[name=automatic]').checked = !c.routeManual;
   form.querySelector('[name=save-preparation]').onclick = async () => {
     try {
@@ -27,7 +29,7 @@ function refreshPreparation(c, card) {
       const expiry = form.querySelector('[name=expires]').value;
       await api('PUT', `/api/challenges/${c.id}`, { confirmMaterials: true, routeManual: !form.querySelector('[name=automatic]').checked,
         preparation: { ...p, materials: form.querySelector('[name=materials]').value, allowPartial: form.querySelector('[name=partial]').checked,
-          target: { kind: form.querySelector('[name=kind]').value, state: form.querySelector('[name=state]').value, ...(expiry ? { expiresAt: new Date(expiry).getTime() } : {}) } } });
+          target: { kind: form.querySelector('[name=kind]').value, state: form.querySelector('[name=state]').value, instanceId: form.querySelector('[name=instanceId]').value, ...(expiry ? { expiresAt: new Date(expiry).getTime() } : {}) } } });
       form.querySelector('[name=save-preparation]').blur(); panel._signature = null;
       await fetchState(true); toast('材料要求已保存');
     } catch (e) { toast(e.message, 'err'); }

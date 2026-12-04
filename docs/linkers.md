@@ -36,6 +36,10 @@ Host 的 MCP 配置示例：
 
 `LINKER_STAGING` 改附件暂存目录，默认 `<系统临时目录>/ctf-linker`。
 
+提交回执默认保存在 `data/linker-state/submissions.sqlite`，可用 `LINKER_STATE_DIR` 指向持久目录。相同平台、地址、比赛与凭据指纹下，相同题目和原始候选字节跨进程去重；不保存 flag 原文、凭据或平台回显消息。更换凭据会建立新的范围，不能推断仍是同一账号。不要在比赛中删除账本，也不要把多个工作副本配置到不同账本后期待互相去重。
+
+`list_submission_receipts({limit,offset})` 读取分页记录（每页最多 100）。`pending` 用保存的 `submissionId` 查询；`unknown` 表示平台可能已接收，必须人工核对，不能自动重交。已取得提交 ID 后，即使查询报错也不能再次提交；明确的拒绝可重试，限流等待按平台返回时间。账本最多 20,000 条，满后拒绝新候选，保留旧记录。迁移或备份时先停止 Linker，复制整个状态目录（包括仍存在的 WAL 文件）。
+
 `list_challenges`、`list_challenges_page` 和 `get_challenge` 可传 `downloadAttachments:false` 只收集信息和链接；省略时保持原来的自动下载行为。普通附件默认最大 4 GiB，`LINKER_MAX_ATTACHMENT_MB` 可设为 1–4096 MiB；超限会报告附件错误并删除未完成文件。网盘不自动下载。已下载并上传的附件仍需操作员确认齐全，采集结果不等于派发授权。
 
 ## 分页导入

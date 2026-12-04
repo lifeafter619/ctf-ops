@@ -6,7 +6,7 @@ function syncLinuxSelection(box, value, inherited, changed, config = ST.config.l
   const selected = value ?? inherited ?? [], names = selected.map(id => hosts.find(h => h.id === id)).filter(h => h?.enabled).map(h => h.name);
   let summary = box.querySelector('summary');
   if (!summary) { summary = el('summary'); box.append(summary); }
-  summary.textContent = 'Linux 环境：' + (value == null ? '跟随默认 · ' : '') + (names.join('、') || '不使用');
+  summary.textContent = 'SSH Linux 工具机：' + (value == null ? '跟随默认 · ' : '') + (names.join('、') || '不使用');
   box.querySelector('.linux-options')?.remove();
   const options = el('div', 'linux-options');
   if (inherited !== undefined) {
@@ -37,7 +37,7 @@ const linuxConnectionKey = host => JSON.stringify([host.source, host.alias, host
 function renderLinuxSettings(body, config = linuxSaveCount || linuxDeleting ? linuxSettingsDraft : structuredClone(ST.config.linux || { hosts: [], defaults: [], byBoard: {} })) {
   linuxSettingsDraft = config;
   const section = el('div', 'sec linux-settings');
-  section.innerHTML = '<div class="sec-t">Linux 做题环境</div><p class="hint">添加可供 AI 使用的 Linux 主机。选择的环境会随题目提示词发送；无需在远端安装 AI。连接检测使用本机 SSH 身份，首次使用请先在终端登录并核对主机指纹。</p><div class="row3"><button class="btn ghost" name="import-ssh">读取本机 SSH config</button><button class="btn ghost" name="add-linux">+ 手动添加</button></div><div name="ssh-import" role="status"></div><div class="linux-host-rows"></div><div class="linux-assignments"></div><p class="hint" name="linux-save-status" role="status" aria-live="polite"></p>';
+  section.innerHTML = '<div class="sec-t">SSH Linux 工具机</div><p class="hint">AI 按提示词连接的辅助机器，与运行会话的 zcode 原生远程项目分别配置；无需在工具机安装 AI。写入限定本题目录，普通 SSH 不提供强制隔离。可选连接检测使用本机 SSH 身份，首次使用请先在终端登录并核对主机指纹。</p><div class="row3"><button class="btn ghost" name="import-ssh">读取本机 SSH config</button><button class="btn ghost" name="add-linux">+ 手动添加</button></div><div name="ssh-import" role="status"></div><div class="linux-host-rows"></div><div class="linux-assignments"></div><p class="hint" name="linux-save-status" role="status" aria-live="polite"></p>';
   const rows = section.querySelector('.linux-host-rows'), assignments = section.querySelector('.linux-assignments'), note = section.querySelector('[name=linux-save-status]');
   const addAlias = el('button', 'btn ghost', '+ 填写 SSH 别名'); addAlias.name = 'add-linux-alias';
   section.querySelector('.row3').append(addAlias);

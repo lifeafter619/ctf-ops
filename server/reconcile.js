@@ -27,6 +27,7 @@ async function reconcile() {
         const c = jobs[next++], sid = c.sessionId, s = trackSession(c.sessionId, c);
         const same = () => challengeById(c.id) === c && c.sessionId === sid && sessions.get(sid) === s && !starting.has(c.id);
         s.turnOpen ||= c.status === 'running';
+        if (s.turnOpen && (!s.monitor || s.connectionLost)) { const monitor = sessionMonitor(s); monitor.tools.clear(); monitor.incomplete = true; }
         const action = c.pendingAction;
         const sameAction = () => c.pendingAction === action && action?.sessionId === sid && action.revision === c.verdictRevision;
         if (sameAction() && action.kind === 'writeup' && ['sending', 'sent', 'uncertain'].includes(action.status) && !action.completedAt) s.turnPurpose = 'writeup';
@@ -190,7 +191,7 @@ async function checkStaleRunning() {
   }
   }));
 }
-setInterval(correctStaleRunning, 30000);
+setInterval(() => { sweepObservation(); correctStaleRunning(); }, 30000);
 
 // app-server 进程死亡 → local 会话随之死亡(远程执行器的会话跑在各自 ssh 进程里,不受影响)
 zc.onDeath = () => {

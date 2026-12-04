@@ -2488,7 +2488,7 @@ test('custom fields with prototype property names survive create, edit and promp
   assert.equal(updated.status, 200);
   assert.deepEqual(updated.body.challenge.extra, { ...extra, ['__proto__']: 'updated' });
   app.store.templates = { global: keys.map(key => '{{' + key + '}}').join('|'), byBoard: {} };
-  assert.equal(app.renderPrompt(c), app.SEARCH_POLICY + '\n\n' + keys.map(key => key === '__proto__' ? 'updated' : extra[key]).join('|'));
+  assert.equal(app.renderPrompt(c).split('\n\n执行图进度')[0], app.SEARCH_POLICY + '\n\n' + keys.map(key => key === '__proto__' ? 'updated' : extra[key]).join('|'));
 });
 
 for (const evidence of ['turn.started', 'model.streaming']) test(`duplicate solving ends do not finish writeup before ${evidence}`, async t => {
@@ -3833,7 +3833,7 @@ test('prompt rendering preserves reserved facts and uses actual task paths', t =
   app.store.templates.byBoard.web = [];
   c.attachments = [{ origName: 'source.zip', diskPath: 'tasks/prompt-path/source.zip' }];
   const prompt = app.renderPrompt(c);
-  assert.equal(prompt, app.SEARCH_POLICY + '\n\n' + [c.title, app.root, path.join(app.root, 'tasks', c.dir),
+  assert.equal(prompt.split('\n\n执行图进度')[0], app.SEARCH_POLICY + '\n\n' + [c.title, app.root, path.join(app.root, 'tasks', c.dir),
     '- ' + path.join(app.root, 'tasks', c.dir, 'source.zip'), c.extra.target, ''].join('|'));
 });
 
@@ -7199,6 +7199,7 @@ test('a quiet session is told apart from a dead one: startup watch, activity bea
   // 状态读不出来(远程项目断开)且已静默 5 分钟以上:要有提醒,不能一直挂着「运行中」
   app.store._reconciledAt = Date.now();
   s.seenEventAt = Date.now() - 400000;
+  if (s.monitor) s.monitor.lastActivity = s.seenEventAt;
   app.zc.req = async () => { throw Object.assign(new Error('remote workspace disconnected'), { code: 'ZCODE_REMOTE_WORKSPACE_DISCONNECTED' }); };
   await app.correctStaleRunning();
   await tick();
@@ -7476,6 +7477,78 @@ test('archived inactive native history does not reserve global recovery admissio
   await app.reconcile(); assert.equal(subscribed, false);
   app.zc.desktop = null;
   assert.equal((await app.dispatchChallenge(fresh, true)).ok, true);
+});
+
+test('task graph API persists bounded claims and rejects stale revisions, targets and links', async t => {
+  let failWrite = false;
+  const app = harness(t, { fs: { ...fs, renameSync(from, to) { if (failWrite && path.basename(path.dirname(to)) === 'task-graphs') throw new Error('fixture disk full'); return fs.renameSync(from, to); } } });
+  const c = app.add('graph fixture'), url = `/api/challenges/${c.id}/graph`;
+  const initial = (await api(app, 'GET', url)).body;
+  const body = { revision: 0, targetKey: initial.targetKey, node: { id: 'inspect', kind: 'intent', summary: 'Inspect input' } };
+  assert.equal((await api(app, 'POST', url, body, 'wrong')).status, 401);
+  assert.equal((await api(app, 'POST', url, body)).status, 200);
+  assert.equal((await api(app, 'POST', url, body)).status, 409);
+  const persisted = JSON.parse(fs.readFileSync(path.join(app.root, 'data', 'task-graphs', c.id + '.json')));
+  assert.equal(persisted.nodes[0].summary, 'Inspect input'); assert.equal(c.status, 'draft');
+  assert.equal((await api(app, 'GET', '/api/state?logs=0')).body.challenges[0].graphSummary.nodes, 1);
+  failWrite = true;
+  assert.equal((await api(app, 'POST', url, { ...body, revision: 1, node: { ...body.node, summary: 'new summary' } })).status, 507);
+  assert.equal((await api(app, 'GET', url)).body.nodes[0].summary, 'Inspect input'); failWrite = false;
+  const outside = path.join(app.root, 'outside'); fs.mkdirSync(outside);
+  fs.symlinkSync(outside, path.join(app.root, 'tasks', c.dir, 'linked'), 'junction');
+  assert.equal((await api(app, 'POST', url, { ...body, revision: 1, node: { id: 'found', kind: 'finding', summary: 'unsafe', evidence: ['linked/missing.txt'] } })).status, 403);
+  c.extra.target = 'http://new.fixture';
+  assert.equal((await api(app, 'GET', url)).body.nodes[0].stale, true);
+  assert.equal((await api(app, 'POST', url, { ...body, revision: 1 })).status, 409);
+});
+
+test('explicit parent progress survives message boundaries and children cannot report as parent', async t => {
+  const app = harness(t), c = app.add('progress fixture'); await app.dispatchChallenge(c, true);
+  const targetKey = require('../challenge-preparation.cjs').targetKey(c), url = `/api/challenges/${c.id}/graph`;
+  const line = 'CTF_PROGRESS: ' + JSON.stringify({ targetKey, node: { id: 'first', kind: 'intent', summary: 'Inspect input' } });
+  app.appendDelta(c, line + '\n', 'child', { id: 'child', sessionId: 'child' });
+  assert.equal((await api(app, 'GET', url)).body.nodes.length, 0);
+  app.appendDelta(c, line.slice(0, 10), 'parent'); app.appendDelta(c, line.slice(10), 'parent');
+  app.turnCompleted(c);
+  assert.equal((await api(app, 'GET', url)).body.nodes.length, 1); assert.equal(c.flag, null);
+  const s = app.sessions.get(c.sessionId); app.turnStarted(c);
+  app.appendDelta(c, 'CTF_PROGRESS: ' + JSON.stringify({ targetKey: 'old', node: { id: 'other', kind: 'fact', summary: 'stale' } }) + '\n', 'second');
+  assert.ok(c.graphWarning); assert.equal((await api(app, 'GET', url)).body.nodes.length, 1);
+  app.zc.notifyHandler({ method: 'session/event', params: { sessionId: c.sessionId, type: 'agent.status', agent: { id: 'child', sessionId: 'child', name: 'search' }, payload: { status: 'completed' } } });
+  assert.equal((await api(app, 'GET', url)).body.agents[0].status, 'completed'); assert.equal(s.turnOpen, true);
+});
+
+test('behavior warnings survive heartbeat and snooze is scoped to the active turn', async t => {
+  const app = harness(t), c = app.add('behavior fixture'); await app.dispatchChallenge(c, true);
+  const s = app.sessions.get(c.sessionId), event = (type, payload) => app.zc.notifyHandler({ method: 'session/event', params: { sessionId: c.sessionId, type, payload } });
+  event('tool.lifecycle', { id: 'slow', name: 'shell', phase: 'start' });
+  s.monitor.tools.get(':slow').since = Date.now() - 700000; s.monitor.lastText = Date.now();
+  app.intervals.get(30000)(); assert.equal(s.stall.kind, 'long-tool');
+  event('activity'); assert.equal(s.stall.kind, 'long-tool');
+  const key = s.stall.key, url = `/api/challenges/${c.id}/snooze`;
+  assert.equal((await api(app, 'POST', url, { key, sessionId: 'old' })).status, 409);
+  assert.equal((await api(app, 'POST', url, { key, sessionId: c.sessionId })).status, 200);
+  assert.equal(s.stall, null); assert.equal(s.turnOpen, true);
+  s.monitor.snoozed.set(s.monitor.snoozed.keys().next().value, Date.now() - 1); app.intervals.get(30000)(); assert.equal(s.stall.kind, 'long-tool'); assert.notEqual(s.stall.key, key);
+  app.turnCompleted(c); app.turnStarted(c); event('activity');
+  assert.equal(s.monitor.tools.size, 0); assert.equal(s.stall, null);
+  assert.equal((await api(app, 'POST', url, { key, sessionId: c.sessionId })).status, 409);
+  assert.equal((await api(app, 'PUT', '/api/config', { monitoring: { quietMinutes: -1 } })).status, 400);
+});
+
+test('resolving text and tool events never emit transient timeout alerts', async t => {
+  const app = harness(t), c = app.add('monitor boundary'); await app.dispatchChallenge(c, true);
+  const s = app.sessions.get(c.sessionId), sent = [];
+  const client = { write: text => { if (text.startsWith('data:')) sent.push(JSON.parse(text.slice(5))); return true; }, writableLength: 0 };
+  app.sseClients.add(client);
+  const event = (type, payload) => app.zc.notifyHandler({ method: 'session/event', params: { sessionId: c.sessionId, type, payload } });
+  event('tool.lifecycle', { id: 'finished', name: 'shell', phase: 'start' });
+  s.monitor.tools.get(':finished').since = Date.now() - 700000;
+  event('tool.lifecycle', { id: 'finished', name: 'shell', phase: 'end' });
+  s.monitor.lastText = Date.now() - 700000;
+  event('model.streaming', { kind: 'text_delta', delta: 'Still working', partId: 'new' });
+  assert.equal(sent.some(e => e.type === 'stall' && e.data), false);
+  app.sseClients.delete(client);
 });
 
 test('failed quiz retry persistence keeps the previous answer and does not call a model', async t => {

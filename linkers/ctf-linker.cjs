@@ -27,6 +27,7 @@ const { pipeline } = require('node:stream/promises');
 const env = process.env;
 const PLATFORM = (env.LINKER_PLATFORM || '').toLowerCase(), BASE = (env.LINKER_URL || '').replace(/\/+$/, ''), GAME = env.LINKER_GAME || '';
 const STAGING = env.LINKER_STAGING || path.join(os.tmpdir(), 'ctf-linker');
+const STATE_DIR = env.LINKER_STATE_DIR || path.join(__dirname, '..', 'data', 'linker-state');
 const REQUEST_MS = 30000, DOWNLOAD_MS = 600000, SETTLE_MS = Number(env.LINKER_SETTLE_MS) || 10000;
 const platformOrigin = (() => { try { return new URL(BASE).origin; } catch { return ''; } })();
 const blockedNetworks = new net.BlockList();
@@ -81,8 +82,14 @@ const gzPublicKey = () => gzKey ||= http('GET', '/api/config').then(r => {
 
 // 交旗的非 2xx：429 是限流；5xx 时平台是否已记下这次提交不可知；其余是明确的拒绝
 const refused = r => r.status === 429 ? { status: 'rate_limited', message: errorText(r), ...retryAfter(r) }
-  : { status: r.status >= 500 ? 'unknown' : 'error', message: `HTTP ${r.status} ${errorText(r)}`.trim() };
-const retryAfter = (r, fallback) => { const s = Number(r.headers.get('retry-after')) || Number(/in (\d+) seconds/.exec(errorText(r))?.[1]) || fallback; return s ? { retryAfter: s } : {}; };
+  : { status: r.ok || r.status >= 500 ? 'unknown' : 'error', message: `HTTP ${r.status} ${errorText(r)}`.trim() };
+const retryAfter = (r, fallback) => {
+  const raw = r.headers.get('retry-after');
+  const seconds = raw && /^\d+(?:\.\d+)?$/.test(raw) ? Number(raw) : raw ? Math.ceil((Date.parse(raw) - Date.now()) / 1000) : 0;
+  if (raw && !Number.isFinite(seconds)) throw new Error('Unrecognized Retry-After; do not replay the submission');
+  const s = seconds > 0 ? seconds : Number(/in (\d+) seconds/.exec(errorText(r))?.[1]) || fallback;
+  return s ? { retryAfter: s } : {};
+};
 
 const DRIVERS = {
   // CTFd：令牌认证只在请求带 JSON Content-Type 时生效（它的 before_request 钩子检查 request.is_json），GET 也要带
@@ -101,7 +108,7 @@ const DRIVERS = {
       if (status === 'correct' || status === 'incorrect' || status === 'already_solved') return { status, message };
       if (status === 'ratelimited') return { status: 'rate_limited', message, ...retryAfter(r) };
       // partial（多 flag 题只对了一部分）、paused、authentication_required：都不是对这个候选的判定
-      return status ? { status: 'error', message: `${status} ${message}`.trim() } : refused(r);
+      return refused(r);
     },
   },
   gzctf: {
@@ -302,43 +309,52 @@ async function challengePage(a) {
     nextCursor: end < list.length ? Buffer.from(JSON.stringify({ v: 1, offset: end, snapshot })).toString('base64url') : null };
 }
 
-// 已提交的候选先缓存，避免超时或排队时重复消耗平台提交额度
-const attempts = new Map(), submitting = new Map(), submissionOwners = new Map();
+// Commit intent before network I/O: a crash can lose a response, never the dedup reservation.
+const submitting = new Map();
+let submissionJournal;
+function journal() {
+  if (!submissionJournal) {
+    const { SubmissionJournal } = require('./submission-journal.cjs');
+    submissionJournal = new SubmissionJournal(STATE_DIR, JSON.stringify([PLATFORM, BASE, GAME,
+      env.LINKER_TOKEN || '', env.LINKER_USER || '', env.LINKER_PASSWORD || '', env.LINKER_COOKIE || '']));
+  }
+  return submissionJournal;
+}
 const settled = result => result.status === 'correct' || result.status === 'incorrect';
 async function submit(id, flag) {
   const key = id + '\0' + flag;
-  if (attempts.has(key)) return { ...attempts.get(key), cached: true };
   if (submitting.has(key)) return { ...await submitting.get(key), cached: true };
-  const request = submitNow(id, flag, key);
+  if (id.length > 512) throw new Error('题目 ID 过长');
+  const reservation = journal().reserve(id, flag);
+  if (!reservation.owned) return { ...reservation.receipt, cached: true,
+    message: '已保存的提交记录；pending 可查询，unknown 不可自动重交。' };
+  const request = submitNow(id, flag);
   submitting.set(key, request);
-  let result;
-  try { result = await request; } finally { submitting.delete(key); }
-  if (result.submissionId || !['error', 'rate_limited'].includes(result.status)) attempts.set(key, result);
-  return result;
+  try { return await request; } finally { submitting.delete(key); }
 }
-async function submitNow(id, flag, key) {
+async function submitNow(id, flag) {
   let result;
   try { result = await driver.submit(id, flag); }
   // 超时或断线：请求可能已到平台。不判定，也不要盲目重交
-  catch (error) { return { status: 'unknown', message: '提交结果不明：' + (error.cause?.message || error.message) }; }
+  catch { result = { status: 'unknown', message: '提交结果不明；平台可能已接收，请人工核对，不要重交。' }; }
+  try { journal().update(id, flag, result); }
+  catch { return { status: 'unknown', message: '提交回执保存失败；已保留提交前记录，请人工核对。' }; }
   if (result.status === 'pending' && result.submissionId) {
-    submissionOwners.set(id + '\0' + result.submissionId, key);
     for (const deadline = Date.now() + SETTLE_MS; Date.now() < deadline;) {
       await new Promise(resolve => setTimeout(resolve, 500));
-      try { result = { ...result, ...await driver.submission(id, result.submissionId) }; } catch (error) { result.message = '查询判定失败：' + error.message; }
+      try { result = { ...result, ...await getSubmission(id, result.submissionId) }; } catch { result.message = '查询或保存判定失败，可用 submissionId 重查，不要重交。'; }
       if (result.status !== 'pending') break;
     }
-    if (settled(result)) submissionOwners.delete(id + '\0' + result.submissionId);
   }
   return result;
 }
 async function getSubmission(id, submissionId) {
-  const result = await driver.submission(id, submissionId), key = submissionOwners.get(id + '\0' + submissionId);
-  if (key && attempts.has(key)) {
-    attempts.set(key, { ...attempts.get(key), ...result, submissionId });
-    if (settled(result)) submissionOwners.delete(id + '\0' + submissionId);
-  }
-  return { submissionId, ...result };
+  const old = journal().find(id, submissionId);
+  if (old && settled(old)) return { ...old, cached: true };
+  const result = await driver.submission(id, submissionId);
+  journal().updateSubmission(id, submissionId, result);
+  const saved = journal().find(id, submissionId);
+  return saved && settled(saved) && saved.status !== result.status ? saved : { submissionId, ...result };
 }
 
 const text = (value, name) => { if (typeof value !== 'string' && typeof value !== 'number' || String(value).trim() === '') throw new Error(name + ' 需为非空字符串'); return String(value).trim(); };
@@ -352,7 +368,7 @@ const TOOLS = [
     async run() {
       let problem = null; try { ready(); } catch (error) { problem = error.message; }
       return { linkerContract: '1.0', platform: PLATFORM || null, instance: (() => { try { const url = new URL(BASE); return url.origin + url.pathname; } catch { return null; } })(), game: GAME || null, configured: !problem, ...(problem ? { problem } : {}),
-        capabilities: { metadataOnly: true, preparation: true, listChallenges: true, paginatedChallenges: true, unsolvedFilter: !!driver && PLATFORM !== 'ret2shell', challengeDetail: true, attachments: 'local-path', submitFlag: true, submissionQuery: !!driver?.submission, dynamicTargets: false },
+        capabilities: { metadataOnly: true, preparation: true, listChallenges: true, paginatedChallenges: true, unsolvedFilter: !!driver && PLATFORM !== 'ret2shell', challengeDetail: true, attachments: 'local-path', submitFlag: true, submissionQuery: !!driver?.submission, persistentReceipts: true, dynamicTargets: false },
         staging: STAGING,
         notes: ['attachments 是本机路径：Linker 与 CTF OPS 的 MCP 进程须在同一台机器上', '动态靶机不会自动开启；dynamic=true 的题需先在平台上开靶机再取 target',
           ...(PLATFORM === 'ret2shell' ? ['平台限制每个账号 5 分钟内最多约 10 次提交，超过会被冻结 5 分钟'] : [])] };
@@ -393,6 +409,9 @@ const TOOLS = [
   ...(driver?.submission ? [{ name: 'get_submission', description: '查询一次提交的判定结果，用于 submit_flag 返回 pending 之后。' + STATUS_HELP,
     inputSchema: { type: 'object', required: ['id', 'submissionId'], properties: { ...ID, submissionId: { type: 'string', description: 'submit_flag 返回的 submissionId' } } },
     async run(a) { ready(); const submissionId = text(a.submissionId, 'submissionId'); return getSubmission(text(a.id, 'id'), submissionId); } }] : []),
+  { name: 'list_submission_receipts', description: '读取本平台和凭据范围的持久提交账本，不含 flag 原文。重启后据 submissionId 查询 pending；unknown 交给人核对，禁止自动重交。',
+    inputSchema: { type: 'object', properties: { limit: { type: 'integer', minimum: 1, maximum: 100 }, offset: { type: 'integer', minimum: 0 } } },
+    async run(a) { ready(); return journal().list(a); } },
 ];
 for (const tool of TOOLS) tool.annotations = { readOnlyHint: tool.name !== 'submit_flag', destructiveHint: false };
 

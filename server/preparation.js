@@ -78,7 +78,7 @@ async function startPrepared(c) {
   const qi = queue.indexOf(c.id); if (qi >= 0) queue.splice(qi, 1);
   if (c.status === 'queued') c.status = queuedReturnStatus(c);
   delete c.preparedContinue;
-  return feedChallenge(c, '操作员已批准下一阶段。请沿用当前会话的分析与脚本继续。' + preparationPrompt(c));
+  return feedChallenge(c, '操作员已批准下一阶段。请沿用当前会话的分析与脚本继续。' + preparationPrompt(c) + explorationPrompt(c));
 }
 const expiryStops = new Map();
 async function stopExpiredTargets() {

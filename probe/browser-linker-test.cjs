@@ -91,6 +91,19 @@ test('source sync never adopts an omitted manual target expiry as source-owned',
   assert.ok(next.data.preservedManualFields.includes('target.expiresAt'));
 });
 
+test('source instance replacement invalidates approval while manual identity remains protected', async t => {
+  const { app, api, pair } = await setup(t);
+  const target = { kind: 'dynamic', state: 'running', instanceId: 'first' };
+  const c = (await api('POST', '/api/browser/import', { ...draft, target: 'http://fixture', preparation: { materials: 'none', target } }, pair.token)).data.challenge;
+  assert.equal((await api('POST', `/api/challenges/${c.id}/approve`, { phase: 'full' })).status, 200);
+  const updated = await api('POST', `/api/challenges/${c.id}/sync`, { revision: 1, preparation: { target: { instanceId: 'second' } } });
+  assert.equal(updated.status, 200); assert.equal(app.store.challenges[0].preparation.target.instanceId, 'second');
+  assert.equal((await api('POST', `/api/challenges/${c.id}/dispatch`, {})).status, 409);
+  await api('PUT', `/api/challenges/${c.id}`, { preparation: { materials: 'none', target: { ...target, instanceId: 'manual' } } });
+  const next = await api('POST', `/api/challenges/${c.id}/sync`, { revision: updated.data.revision, preparation: { target: { instanceId: 'third' } } });
+  assert.ok(next.data.preservedManualFields.includes('target.instanceId')); assert.equal(app.store.challenges[0].preparation.target.instanceId, 'manual');
+});
+
 test('managed running inputs cannot disable expiry and expiry does not stop writeups', async t => {
   const { app, api } = await setup(t), c = app.add('expiry');
   const preparation = { materials: 'none', target: { kind: 'dynamic', state: 'running', expiresAt: Date.now() + 500 } };

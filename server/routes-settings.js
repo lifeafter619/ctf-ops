@@ -108,6 +108,7 @@ route('GET', /^\/api\/config$/, async (req, res) => {
 route('PUT', /^\/api\/config$/, async (req, res) => {
   const body = await readJsonBody(req);
   const cfg = { ...store.config };
+  if (body.monitoring !== undefined) cfg.monitoring = taskMonitor.validateSettings(body.monitoring);
   if (body.port !== undefined) { const p = Number(body.port); if (!Number.isInteger(p) || p < 1 || p > 65535) throw httpError(400, 'port 非法'); cfg.port = p; }
   for (const key of ['zcodeCli', 'workspace']) if (body[key] !== undefined) {
     if (typeof body[key] !== 'string' || !body[key].trim()) throw httpError(400, `${key} 不能为空`);
