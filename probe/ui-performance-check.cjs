@@ -7,7 +7,7 @@ const { execFileSync } = require('node:child_process');
 const root = path.resolve(__dirname, '..');
 const baseline = process.argv[2] || 'da99a78';
 let playwright;
-for (const target of [process.env.PLAYWRIGHT_MODULE, 'playwright', 'C:/Users/lenovo/Tools/playwright-mcp/node_modules/playwright'].filter(Boolean)) {
+for (const target of [process.env.PLAYWRIGHT_MODULE, 'playwright', require('node:path').join(require('node:os').homedir(), 'Tools/playwright-mcp/node_modules/playwright')].filter(Boolean)) {
   try { playwright = require(target); break; } catch (error) { if (error.code !== 'MODULE_NOT_FOUND') throw error; }
 }
 if (!playwright) throw new Error('Playwright is unavailable; set PLAYWRIGHT_MODULE to an installed module.');

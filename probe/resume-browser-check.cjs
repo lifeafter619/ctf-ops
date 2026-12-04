@@ -6,7 +6,7 @@ const crypto = require('node:crypto');
 const source = fs.readFileSync(path.join(__dirname, 'regression-test.cjs'), 'utf8');
 const harness = new Function('require', '__dirname', source.slice(0, source.indexOf("test('operator candidates")) + '\nreturn harness;')(require, __dirname);
 const cleanup = [], app = harness({ after: fn => cleanup.push(fn) });
-const playwright = require([process.env.PLAYWRIGHT_MODULE, 'playwright', 'C:/Users/lenovo/Tools/playwright-mcp/node_modules/playwright'].filter(Boolean).find(target => { try { require(target); return true; } catch (error) { if (error.code !== 'MODULE_NOT_FOUND') throw error; return false; } }));
+const playwright = require([process.env.PLAYWRIGHT_MODULE, 'playwright', require('node:path').join(require('node:os').homedir(), 'Tools/playwright-mcp/node_modules/playwright')].filter(Boolean).find(target => { try { require(target); return true; } catch (error) { if (error.code !== 'MODULE_NOT_FOUND') throw error; return false; } }));
 (async () => {
   let browser;
   try {

@@ -6,6 +6,30 @@ const path = require('node:path');
 const os = require('node:os');
 const { spawn, spawnSync } = require('node:child_process');
 
+test('fresh Windows launcher discovers a custom desktop and checks requirements without launching', { skip: process.platform !== 'win32' }, t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ctf-fresh-launch-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const installation = path.join(root, '应用 with spaces');
+  fs.mkdirSync(path.join(installation, 'resources/glm'), { recursive: true });
+  fs.copyFileSync(path.join(process.env.SystemRoot, 'System32/where.exe'), path.join(installation, 'ZCode.exe'));
+  fs.writeFileSync(path.join(installation, 'resources/glm/zcode.cjs'), '');
+  fs.copyFileSync(path.join(__dirname, '../start-console.ps1'), path.join(root, 'start-console.ps1'));
+  fs.writeFileSync(path.join(root, 'console.js'), "require('fs').writeFileSync(require('path').join(__dirname, 'unexpected-start'), 'bad');");
+  const args = ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', path.join(root, 'start-console.ps1'), '-ZcodePath', path.join(installation, 'ZCode.exe'), '-CheckOnly'];
+  // Hosted Windows runners may spend over ten seconds on the first PowerShell launch.
+  const result = spawnSync('powershell.exe', args, { encoding: 'utf8', windowsHide: true, timeout: 30000 });
+  assert.equal(result.status, 0, String(result.error || '') + result.stdout + result.stderr);
+  assert.ok(result.stdout.includes('Node.js: ' + process.versions.node));
+  const reported = /^zcode: (.+)$/m.exec(result.stdout)?.[1].trim();
+  assert.ok(reported, result.stdout);
+  assert.equal(fs.realpathSync.native(reported), fs.realpathSync.native(path.join(installation, 'ZCode.exe')));
+  assert.ok(!fs.existsSync(path.join(root, 'unexpected-start')));
+  assert.ok(!fs.existsSync(path.join(root, 'data/config.json')), 'check mode must not write user config');
+  const run = spawnSync('powershell.exe', args.slice(0, -1), { encoding: 'utf8', windowsHide: true, timeout: 30000 });
+  assert.equal(run.status, 0, String(run.error || '') + run.stdout + run.stderr);
+  assert.ok(fs.existsSync(path.join(root, 'unexpected-start')));
+});
+
 test('double-click launcher handles spaces and Chinese paths without command parsing noise', { skip: process.platform !== 'win32' }, t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ctf-launcher-'));
   t.after(() => { assert.equal(path.dirname(root), os.tmpdir()); fs.rmSync(root, { recursive: true, force: true }); });
@@ -45,6 +69,7 @@ test('PowerShell launcher restarts the console after a crash, not after a startu
     // Stand-in desktop: a small program that exits by itself when started with the debugging arguments.
     const desktop = path.join(root, 'app');
     fs.mkdirSync(path.join(desktop, 'resources', 'glm'), { recursive: true });
+    fs.writeFileSync(path.join(desktop, 'resources/glm/zcode.cjs'), '');
     fs.copyFileSync(path.join(process.env.SystemRoot, 'System32', 'where.exe'), path.join(desktop, 'ZCode.exe'));
     fs.mkdirSync(path.join(root, 'data'));
     fs.writeFileSync(path.join(root, 'data/config.json'), JSON.stringify({ zcodeCli: path.join(desktop, 'resources/glm/zcode.cjs') }));

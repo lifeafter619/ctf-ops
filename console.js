@@ -6,6 +6,10 @@
 // ============================================================================
 // 本文件只是入口:逻辑在 server/ 下按职责分片(清单与加载顺序见 server/parts.cjs)。
 'use strict';
+if (Number(process.versions.node.split('.')[0]) < 24) {
+  console.error('需要 Node.js 24 或更高版本，请更新 Node.js 后重新打开终端。');
+  process.exit(1);
+}
 const fs = require('fs');
 const vm = require('vm');
 const { PARTS, partFile } = require('./server/parts.cjs');

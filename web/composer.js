@@ -66,6 +66,7 @@ composer.querySelector('.cat-chips').onkeydown = e => {
 };
 function syncQuickConfig(f, b) {
   if (f._submitting) return;
+  syncComposerLinux(b);
   const variants = ST.variants[b.id] || [];
   const demo = ST.config.demo?.enabled, displayModels = ST.config.demo?.models || [];
   const options = {
@@ -164,7 +165,7 @@ async function qSubmit(f, b, start = false) {
     let selectedModel = model ? JSON.parse(model) : null;
     if (ST.config.demo?.enabled) selectedModel = cid ? f._submittedFields?.model ?? null : null;
     else if (selectedModel?.providerId?.startsWith('demo:')) selectedModel = null;
-    const fields = { boardId: b.id, title, desc, url, extra, executor: f.querySelector('[name=executor]').value,
+    const fields = { boardId: b.id, title, desc, url, extra, linuxHostIds: f.querySelector('.linux-selection')._value ?? null, executor: f.querySelector('[name=executor]').value,
       contest: f.querySelector('[name=contest]').value.trim(),
       variantId: variant === ST.variants[b.id]?.[0]?.id ? null : variant || null,
       model: selectedModel };
@@ -177,7 +178,7 @@ async function qSubmit(f, b, start = false) {
     }
     else {
       const previous = f._submittedFields || {}, patch = {}, changedExtra = Object.create(null);
-      for (const key of ['boardId', 'title', 'desc', 'url', 'contest', 'executor', 'variantId', 'model']) if (JSON.stringify(fields[key]) !== JSON.stringify(previous[key])) patch[key] = fields[key];
+      for (const key of ['boardId', 'title', 'desc', 'url', 'contest', 'executor', 'variantId', 'model', 'linuxHostIds']) if (JSON.stringify(fields[key]) !== JSON.stringify(previous[key])) patch[key] = fields[key];
       for (const [key, value] of Object.entries(extra)) if (value !== previous.extra?.[key]) changedExtra[key] = value;
       if (Object.keys(changedExtra).length) patch.extra = changedExtra;
       if (Object.keys(patch).length) await api('PUT', '/api/challenges/' + cid, patch);
@@ -278,7 +279,7 @@ async function startInBackground(cid, title) {
     setFormBusy(composer, true);
     try {
       for (const row of rows) {
-        try { await api('POST', '/api/challenges', { boardId: b.id, title: row.title, desc: row.desc, extra: row.target ? { target: row.target } : {}, executor: composer.querySelector('[name=executor]').value, contest: composer.querySelector('[name=contest]').value.trim() }); ok++; }
+        try { await api('POST', '/api/challenges', { boardId: b.id, title: row.title, desc: row.desc, extra: row.target ? { target: row.target } : {}, linuxHostIds: composer.querySelector('.linux-selection')._value ?? null, executor: composer.querySelector('[name=executor]').value, contest: composer.querySelector('[name=contest]').value.trim() }); ok++; }
         catch (e) { remain.push(row.raw); reasons.add(e.message); }
       }
       toast(`已导入 ${ok} 题到 ${b.name}` + (remain.length ? `，${remain.length} 行失败已保留：${[...reasons].join('；')}` : ''), remain.length ? 'err' : 'ok');

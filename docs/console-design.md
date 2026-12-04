@@ -122,7 +122,7 @@ ctf-web-zcode/
 {
   "port": 7891,
   "token": "<首次启动 crypto.randomBytes 生成，设置页可查看/重置>",
-  "zcodeCli": "D:/Zcode/resources/glm/zcode.cjs",  // app-server 载体路径
+  "zcodeCli": "C:/Apps/ZCode/resources/glm/zcode.cjs",  // 示例路径；实际位置由启动器发现或手动指定
   "workspace": "C:\\path\\to\\ctf-web-zcode",  // 本机仓库绝对路径
   "defaultModel": { "providerId": "zai-api", "modelId": "GLM-5.3", "reasoningLevel": "high" },
   "maxConcurrent": 4,

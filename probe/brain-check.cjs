@@ -28,6 +28,24 @@ function shell(script, args, prefix = '', env = {}) {
   });
 }
 
+test('task tools accept Windows short paths without treating them as directory links', { skip: process.platform !== 'win32' }, t => {
+  const directory = path.join(temporary(t), 'long task directory'); fs.mkdirSync(directory);
+  const result = spawnSync('python', ['-I', '-X', 'utf8', '-c',
+    'import ctypes, sys; b = ctypes.create_unicode_buffer(32768); assert ctypes.windll.kernel32.GetShortPathNameW(sys.argv[1], b, len(b)); print(b.value)', directory],
+    { encoding: 'utf8', windowsHide: true });
+  assert.equal(result.status, 0, result.stderr);
+  const short = result.stdout.trim();
+  if (short.toLowerCase() === directory.toLowerCase()) { t.skip('8.3 names are disabled on this volume'); return; }
+  const note = spawnSync('python', ['-I', '-X', 'utf8', path.join(root, 'brain/tools/state_note.py'), '--state-dir', short, '--fact', 'short path'], { encoding: 'utf8', windowsHide: true });
+  assert.equal(note.status, 0, note.stderr);
+  const artifact = shell('new_artifact_dir.sh', ['triage', 'file', '--state-dir', short]);
+  assert.equal(artifact.status, 0, artifact.stderr);
+  const hunt = shell('web_source_hunt.sh', ['--url', 'https://example.invalid', '--state-dir', short, '--output', path.join(short, 'artifacts/web')], webStub);
+  assert.equal(hunt.status, 0, hunt.stderr);
+  assert.ok(fs.existsSync(path.join(directory, 'state.md')));
+  assert.ok(fs.existsSync(path.join(directory, 'artifacts/web/exact-probes.txt')));
+});
+
 test('state notes append to the exact heading rather than a heading with the same prefix', t => {
   const directory = temporary(t);
   const evidence = path.join(directory, 'evidence.md');

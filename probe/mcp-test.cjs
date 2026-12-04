@@ -73,6 +73,22 @@ function connect(t, script, env) {
   return { child, rpc, call, lines };
 }
 
+test('MCP config, creation, updates and prompt previews preserve Linux assignment semantics', async t => {
+  const { call } = await setup(t);
+  const linux = { hosts: [{ id: 'lab', name: 'Lab', enabled: true, source: 'ssh', alias: 'test-lab', os: 'Ubuntu 24.04' }], defaults: ['lab'], byBoard: {} };
+  assert.equal((await call('update_config', { settings: { linux } })).error, false);
+  assert.equal((await call('get_config', {})).data.linux.hosts.length, 1);
+  const created = await call('push_challenge', { board: 'web', title: 'linux fixture', linuxHostIds: [] });
+  assert.equal(created.error, false, created.text);
+  const id = created.data.id;
+  assert.deepEqual((await call('get_challenge', { id })).data.linuxHostIds, []);
+  assert.ok(!(await call('preview_prompt', { id })).text.includes('ssh -- test-lab'));
+  assert.equal((await call('update_challenge', { id, linuxHostIds: null })).error, false);
+  assert.equal((await call('get_challenge', { id })).data.linuxHostIds, null);
+  assert.ok((await call('preview_prompt', { id })).text.includes('ssh -- test-lab'));
+  assert.equal((await call('update_challenge', { id, linuxHostIds: ['missing'] })).error, true);
+});
+
 test('the server completes the handshake and lists tools with schemas', async t => {
   const { rpc, child, lines } = await setup(t);
   const init = await rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test', version: '0' } });
@@ -421,6 +437,8 @@ test('an agent sees every competition and challenge in it, and the full page-sid
 
 test('an upper-layer agent syncs a platform challenge list idempotently and follows events', async t => {
   const { app, call } = await setup(t);
+  const stateReads = [];
+  app.server.on('request', req => { if (req.url.startsWith('/api/state')) stateReads.push(req.url); });
   // 比赛平台的附件下载:要登录态,没带 Cookie 时回 200 的登录页
   const platform = require('node:http').createServer((req, res) => {
     if (req.headers.cookie !== 'session=abc') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end('<html>login</html>'); }
@@ -476,6 +494,8 @@ test('an upper-layer agent syncs a platform challenge list idempotently and foll
   const beta = app.store.challenges.find(c => c.title === 'beta');
   const idle = await call('wait_for_events', { timeoutSeconds: 0 });
   assert.equal(idle.error, false, idle.text); assert.deepEqual([idle.data.timedOut, idle.data.changed.length], [true, 0]);
+  assert.ok(stateReads.some(url => url.includes('timelineSince=9007199254740991')),
+    'the initial cursor read requests an empty event delta instead of every challenge');
   // 快照分批生成期间落下的事件(时间晚于快照时钟)留给下一次读取,游标不能越过它
   beta.timeline.push({ t: idle.data.cursor + 3600000, event: 'candidate', note: 'flag{late}' });
   const early = await call('wait_for_events', { since: idle.data.cursor, timeoutSeconds: 0 });

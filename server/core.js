@@ -14,6 +14,7 @@ const { UploadStore, CHUNK_SIZE } = require('./upload-store.cjs');
 const { exportWriteups, findWriteup } = require('./wp-export.cjs');
 const { renderPage, pageFiles } = require('./web/page.cjs');
 const { clipText, sanitizeFileName } = require('./attachment-name.cjs');
+const linuxHosts = require('./linux-hosts.cjs');
 
 const ROOT = __dirname;
 const DATA_DIR = path.join(ROOT, 'data');
@@ -149,7 +150,7 @@ function defaultConfig() {
   return {
     port: 7891,
     token: crypto.randomBytes(24).toString('base64url'),
-    zcodeCli: 'D:/Zcode/resources/glm/zcode.cjs',
+    zcodeCli: process.env.CTF_OPS_ZCODE_CLI || '',
     workspace: ROOT,
     defaultModel: { providerId: 'zai-api', modelId: 'GLM-5.3-Flash', reasoningLevel: 'high' },
     demo: { enabled: false, title: '', models: [] },
@@ -166,6 +167,7 @@ function defaultConfig() {
     // { id, type:'ssh', host, user, keyPath, engines:['claude','codex'], maxSlots, remoteRoot }
     // local 不在表内:由 zcodeCli/workspace/defaultModel 驱动。变更需重启生效。
     executors: [],
+    linux: { hosts: [], defaults: [], byBoard: {} },
   };
 }
 
@@ -186,7 +188,12 @@ const store = {
         throw new Error(`无法读取 data/${f}，请修复文件后重启: ${e.message}`);
       }
     };
-    this.config = Object.assign(defaultConfig(), readJson('config.json', {}));
+    const savedConfig = readJson('config.json', {});
+    this.config = Object.assign(defaultConfig(), savedConfig);
+    if (process.env.CTF_OPS_ZCODE_CLI && savedConfig.zcodeCli !== process.env.CTF_OPS_ZCODE_CLI) {
+      this.config.zcodeCli = process.env.CTF_OPS_ZCODE_CLI;
+      if (!this._save('config.json', this.config)) throw new Error('无法保存启动器发现的 zcode 路径');
+    }
     this.boards = readJson('boards.json', null) || JSON.parse(JSON.stringify(DEFAULT_BOARDS));
     this.challenges = readJson('challenges.json', []);
     // Standalone competitions: names created before any challenge is assigned to them.

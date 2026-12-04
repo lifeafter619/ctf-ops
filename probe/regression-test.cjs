@@ -64,7 +64,7 @@ function harness(t, options = {}) {
     __dirname: root, Buffer, URL, fetch, AbortSignal,
     console: { log: (...args) => output.push(['log', ...args]), error: (...args) => output.push(['error', ...args]) },
     process: proc,
-    require: name => name.startsWith('./') ? require(path.join(__dirname, '..', name)) : name === 'os' ? { ...os, homedir: () => root }
+    require: name => name === './linux-hosts.cjs' && options.linux ? options.linux : name.startsWith('./') ? require(path.join(__dirname, '..', name)) : name === 'os' ? { ...os, homedir: () => root }
       : name === 'crypto' && options.crypto ? options.crypto
       : name === 'fs' && options.fs ? options.fs
       : name === 'child_process' && (options.spawn || options.exec) ? { ...require(name),
@@ -4932,7 +4932,8 @@ for (const ending of ['solved', 'stopped', 'process-death']) test(`periodic log 
 
 test('suspect channel catches flags split across streaming deltas', t => {
   const app = harness(t);
-  const win = app.makeFlagWindow('flag\\{[^}]+\\}');
+  // Test stream boundaries with the built-in rule; regex-check covers timed custom rules.
+  const win = app.makeFlagWindow(app.store.config.flagRegex);
   const flat = hits => [...hits].map(hit => hit.kind + ':' + hit.value);
   // 完整匹配恰好结束于增量末尾,再跨界拼接出新的 flag:两个都必须检出且只报一次
   // (vm 沙箱返回的对象原型与主 realm 不同,只能比较标量,不能对返回数组 deepEqual)
@@ -6651,7 +6652,8 @@ test('a flag window trimmed inside a token never reports the tail of that token 
   for (const size of [1, 2, 3, 5, 7, 4096]) {
     const window = app.makeFlagWindow('flag\\{[^}\\s]{1,64}\\}', ['[a-z]+\\{[a-z_]+\\}'], true), values = [];
     for (let i = 0; i < text.length; i += size) values.push(...window.feed(text.slice(i, i + size)).map(hit => hit.value));
-    assert.deepEqual([...new Set(values)].sort(), ['DASCTF{second_real_one}', 'custom{third_value_ok}', 'flag{abcd_1234_real}'], 'delta size ' + size);
+    const warnings = (await api(app, 'GET', '/api/state')).body.flagRegexWarnings;
+    assert.deepEqual([...new Set(values)].sort(), ['DASCTF{second_real_one}', 'custom{third_value_ok}', 'flag{abcd_1234_real}'], 'delta size ' + size + '; regex warnings: ' + JSON.stringify(warnings));
   }
   // A token that only completes after the window was trimmed is still found, and reset() forgets the trim.
   const window = app.makeFlagWindow('', [], true);
@@ -7303,4 +7305,70 @@ test('native recovery persists completion of an already-finished writeup turn', 
 test('an unparseable request target is a client error, not a logged failure', async t => {
   const app = harness(t);
   assert.equal((await api(app, 'GET', '//')).status, 400);
+});
+
+test('Linux hosts API validates assignments and injects selected machines into custom prompts', async t => {
+  const app = harness(t);
+  const hosts = ['webbox', 'pwnbox'].map(id => ({ id, name: id, enabled: true, source: 'ssh', alias: id, os: 'Kali Linux' }));
+  const linux = { hosts, defaults: ['webbox'], byBoard: { pwn: ['pwnbox'] } };
+  assert.equal((await api(app, 'PUT', '/api/config', { linux })).status, 200);
+  assert.equal((await api(app, 'GET', '/api/state')).body.config.linux.hosts.length, 2);
+  const created = await api(app, 'POST', '/api/challenges', { boardId: 'pwn', title: 'host-routing' });
+  assert.equal(created.status, 200);
+  const c = app.store.challenges.find(c => c.id === created.body.challenge.id);
+  app.store.templates.global = 'custom';
+  assert.match(app.renderPrompt(c), /ssh -- pwnbox/);
+  assert.doesNotMatch(app.renderPrompt(c), /ssh -- webbox/);
+  const url = '/api/challenges/' + c.id;
+  assert.equal((await api(app, 'PUT', url, { linuxHostIds: ['webbox', 'pwnbox'] })).status, 200);
+  assert.match(app.renderPrompt(c), /ssh -- webbox/);
+  assert.equal((await api(app, 'PUT', url, { linuxHostIds: [] })).status, 200);
+  assert.doesNotMatch(app.renderPrompt(c), /ssh --/);
+  assert.equal((await api(app, 'PUT', url, { linuxHostIds: null, boardId: 'web' })).status, 200);
+  assert.match(app.renderPrompt(c), /ssh -- webbox/);
+  assert.equal((await api(app, 'PUT', url, { linuxHostIds: ['missing'], desc: 'must not save' })).status, 400);
+  assert.notEqual(c.desc, 'must not save');
+  assert.equal((await api(app, 'PUT', url, { linuxHostIds: ['pwnbox'] })).status, 200);
+  assert.equal((await api(app, 'PUT', '/api/config', { linux: { hosts: hosts.slice(0, 1), defaults: [], byBoard: {} } })).status, 409);
+  const discovered = await api(app, 'GET', '/api/linux/ssh-hosts');
+  assert.equal(discovered.status, 200); assert.deepEqual(discovered.body.hosts, []);
+  assert.equal((await api(app, 'GET', '/api/linux/ssh-hosts', undefined, 'wrong')).status, 401);
+});
+
+test('Linux host probes reject stale results and concurrent checks without contacting real SSH', async t => {
+  const linuxModule = require('../linux-hosts.cjs');
+  const pending = deferred();
+  const app = harness(t, { linux: { ...linuxModule, probeLinuxHost: () => pending.promise } });
+  const host = { id: 'lab', name: 'Lab', enabled: true, source: 'ssh', alias: 'before', os: '' };
+  const config = { hosts: [host], defaults: ['lab'], byBoard: {} };
+  assert.equal((await api(app, 'PUT', '/api/config', { linux: config })).status, 200);
+  const probing = api(app, 'POST', '/api/linux/hosts/lab/probe');
+  await new Promise(resolve => setTimeout(resolve, 30));
+  assert.equal((await api(app, 'POST', '/api/linux/hosts/lab/probe')).status, 409);
+  assert.equal((await api(app, 'PUT', '/api/config', { linux: { ...config, hosts: [{ ...host, alias: 'after' }] } })).status, 200);
+  pending.resolve({ checkedAt: Date.now(), sshOk: true, systemOk: true, os: 'Linux' });
+  assert.equal((await probing).status, 409);
+  assert.equal(app.store.config.linux.hosts[0].health, undefined);
+});
+
+test('Linux probes survive unchanged pool saves but reject connection changes even when changed back', async t => {
+  const linuxModule = require('../linux-hosts.cjs');
+  let pending = deferred();
+  const app = harness(t, { linux: { ...linuxModule, probeLinuxHost: () => pending.promise } });
+  const host = { id: 'lab', name: 'Lab', enabled: true, source: 'ssh', alias: 'before', os: '' };
+  const config = { hosts: [host], defaults: ['lab'], byBoard: {} };
+  await api(app, 'PUT', '/api/config', { linux: config });
+  const probing = api(app, 'POST', '/api/linux/hosts/lab/probe');
+  await new Promise(resolve => setTimeout(resolve, 30));
+  await api(app, 'PUT', '/api/config', { linux: { ...config, hosts: [{ ...host, name: 'Renamed' }] } });
+  pending.resolve({ checkedAt: Date.now(), sshOk: true, systemOk: false });
+  assert.equal((await probing).status, 200);
+  assert.equal(app.store.config.linux.hosts[0].health.sshOk, true);
+  pending = deferred();
+  const again = api(app, 'POST', '/api/linux/hosts/lab/probe');
+  await new Promise(resolve => setTimeout(resolve, 30));
+  await api(app, 'PUT', '/api/config', { linux: { ...config, hosts: [{ ...host, alias: 'after' }] } });
+  await api(app, 'PUT', '/api/config', { linux: config });
+  pending.resolve({ checkedAt: Date.now(), sshOk: true, systemOk: false });
+  assert.equal((await again).status, 409);
 });

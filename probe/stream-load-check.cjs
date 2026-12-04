@@ -14,7 +14,7 @@ const net = require('node:net');
 const { performance } = require('node:perf_hooks');
 const { DesktopClient } = require('../desktop-client.cjs');
 let playwright;
-for (const target of [process.env.PLAYWRIGHT_MODULE, 'playwright', 'C:/Users/lenovo/Tools/playwright-mcp/node_modules/playwright'].filter(Boolean)) {
+for (const target of [process.env.PLAYWRIGHT_MODULE, 'playwright', require('node:path').join(require('node:os').homedir(), 'Tools/playwright-mcp/node_modules/playwright')].filter(Boolean)) {
   try { playwright = require(target); break; } catch (error) { if (error.code !== 'MODULE_NOT_FOUND') throw error; }
 }
 if (!playwright) throw new Error('Playwright is unavailable; set PLAYWRIGHT_MODULE to an installed module.');

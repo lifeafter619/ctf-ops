@@ -1,169 +1,132 @@
-# CTF OPS —— zcode 调度台
+# CTF OPS
 
-拿到 CTF 题目后，用最快的路径把题目信息分发给 zcode Agent 开跑，并在同一个页面里实时指挥。
+给 CTF 队伍用的 AI 做题控制台：录入题目和附件，一键交给 zcode Agent；在网页中查看输出、补充线索、确认 flag、导出 writeup。需要 Linux 的题，可以把指定的虚拟机或 SSH 主机随提示词交给 AI 使用。
 
+**面向原生 Windows。控制台零 npm 运行依赖，无需 Docker、WSL 或前端构建。** AI 能力来自你自己的 zcode 登录或模型渠道；本项目不提供模型额度。
+
+## 1. 安装软件
+
+| 软件 | 如何准备 |
+| --- | --- |
+| **Node.js 24.x 或更新版本** | 从 [Node.js 官网](https://nodejs.org/en/download) 下载 Windows 安装包；安装后重新打开终端，执行 `node -v` 确认版本 |
+| **zcode 桌面版** | 按 [官方安装说明](https://zcode.z.ai/en/docs/install) 安装，登录或配置自己的模型渠道，先在桌面中完成一次普通对话 |
+| 浏览器 | 使用 Edge 或 Chrome |
+
+按需要安装：
+
+- **SSH 连接 Linux**：Windows“可选功能”中的 **OpenSSH 客户端**，`ssh -V` 能输出版本即可；Linux 机器需要启动 SSH 服务。
+- **做题工具**：Python 3、Git for Windows（提供 Git Bash），以及各题型需要的工具。控制台不会替你安装它们。
+- **开发和测试**：见 [开发与验证](docs/development.md)。只使用控制台不必安装 Playwright。
+
+## 2. 下载并启动
+
+1. 在本仓库 GitHub 页面选择 **Code → Download ZIP**，解压到有写入权限的目录，例如 `C:\CTF\ctf-ops`。也可以用 Git 克隆 `main`。不要直接在压缩包里运行。
+2. 双击根目录的 **`启动控制台.cmd`**。
+3. 在窗口中复制带 token 的本机地址，用浏览器打开。
+4. 到 **设置 → 常用** 选择自己账号可用的默认模型，再到 **设置 → 连接 → 检查派发条件**。
+5. 新建比赛，粘贴题名、描述、靶机地址，拖入附件，点击 **创建并开跑**。
+
+使用 Git 下载源码：
+
+```powershell
+git clone --branch main https://github.com/lifeafter619/ctf-ops.git
+Set-Location ctf-ops
 ```
-浏览器（console.html + web/ · 原生 JS 单页）
-   │  REST(JSON) + 单条 SSE 流
-   ▼
-console.js → server/（Node ≥ 24，零 npm 依赖，监听 0.0.0.0:7891）
-   ├─ desktop-client：经本机调试端口连接 zcode 原生会话服务
-   ├─ 原生会话与任务服务：保存对话、工具历史并同步标题
-   ├─ upload：附件流式落盘 tasks/<题名>/
-   └─ zcode 远程项目：通过桌面已打开的远程项目服务派发，SSH 同步题目文件
+
+启动器会查找已运行的 zcode、常见安装目录和安装记录；没找到时会提示填写 `ZCode.exe` 路径。**无需把软件装在 D 盘，也无需复制作者的 `data/` 或个人配置。**
+
+若 zcode 已在运行但未启用调试端口，先保存桌面中的工作并完全退出 zcode，再双击启动器。启动器使用本机 `127.0.0.1:9231` 连接桌面，不会强制结束已有桌面进程。
+
+自定义安装目录可在 PowerShell 中指定：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\start-console.ps1 -ZcodePath 'E:\Apps\ZCode\ZCode.exe'
 ```
 
-## 快速开始
+只检查 Node 和安装路径，不启动软件：
 
-```bash
-powershell -NoProfile -File start-console.ps1  # 或双击「启动控制台.cmd」
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\start-console.ps1 -CheckOnly
+# 自定义目录也可同时传入 -ZcodePath
 ```
 
-1. **启动**：无需 `npm install`（零依赖）。启动窗口只打印带 token 的本机访问地址和必要状态，浏览器打开即用。
-2. **前置**：zcode 桌面版已登录；启动器会启用仅本机的 `9231` 调试端口。若桌面版已经在运行但未启用该端口，完成当前工作并退出后重新运行启动器。
-3. **用起来**：在 CTF 平台逐条复制题名、描述、提示、靶机，回到左侧录入台逐条 `Ctrl+V`（粘贴后光标自动跳下一栏），附件拖到页面任意空白处 → `Enter` 创建并开跑 → 右侧题目列表实时显示输出，人工确认候选 flag（可一键复制去平台提交）。
+上述参数不修改系统环境变量或全局执行策略。正常启动后路径保存在 `data/config.json`。以后优先用启动器；桌面已经通过启动器打开时，也可运行 `node console.js`。直接运行 Node 不负责查找或启动桌面。
 
-当前以本机 zcode 为默认，保留 zcode 原生 remote 项目。自建 SSH Claude/Codex 的选择入口、派发、续喂、后台调度和探活已暂停；代码、旧配置和历史记录保留，保存设置不会删除它们。更新代码后重启控制台生效。
+## 3. 配置 Linux 做题环境
 
-完整操作说明（配置项、批量录入、靶机受限工作流、故障排查）见 **[操作手册](docs/usage.md)**。
+在 **设置 → 连接 → Linux 做题环境** 添加主机，支持多台：
 
-⚠ 两条最重要的使用红线：
+- **读取本机 SSH config**：从 `%USERPROFILE%\.ssh\config` 导入具体的 `Host` 别名，点击所需主机加入。连接时沿用本机密钥、跳板机等设置；不把私钥或整个配置文件发给 AI。
+- **手动添加**：填写名称、IP/域名、用户、端口、系统与版本。系统框可选 Ubuntu、Kali、Debian、Fedora 等预设，也可自行填写。复杂身份/跳板机配置请使用 SSH 别名。
+- **检查连接并识别系统**：通过 SSH 验证登录并读取 Linux 发行版、架构和内核；分别显示连接结果、系统识别结果和检测时间。手填版本不会冒充检测结果。
 
-- **不要把 7891 暴露到公网**（无 HTTPS，token 是唯一防线，仅供内网）。
-- **图片题建议同时提供关键文字**：图片读取能力取决于当前运行时；不可读时 Agent 会说明限制并使用已有 OCR。
+首次连接先在 PowerShell 中执行 `ssh 别名`（手填主机则用 `ssh -p 22 用户@地址`），核对主机指纹并确认能登录。网页检测不弹密码框，需要密钥或 ssh-agent 可用，不会跳过主机密钥校验。检测结果是历史快照。
 
-## 功能一览
+**分配优先级：单题选择 → 题型分配 → 全局默认。**
 
-- **板块** = 题型（Web/Misc/Pwn/Crypto/Reverse/Forensics，可增删改、隐藏、排序 + 自定义表单字段）。
-- **录入台 + 题目列表并排**：宽屏（≥1000px）左侧常驻单一录入台、右侧按方向分组显示已建题目，无需切换；窄屏用两个标签切换且保留草稿、附件和终端。
-- **为复制粘贴优化的录入**：字段顺序 = 复制顺序（题名 → 描述 → 提示 → 靶机/自定义字段 → 附件）；空栏粘贴后自动跳下一栏，`Enter` 创建并开跑，`Ctrl+Enter` 下一栏，`Shift+Enter` 换行，`Ctrl+S` 仅保存，`Alt+数字` 切换题型。设置 → 派发支持按键录制与保存。焦点不在输入框时粘贴会填入第一个空栏；附件拖到页面任意空白处、或粘贴截图即加入。保存与上传完成即清空放行下一题，派发在后台进行；失败保留草稿，重试复用已建题目。项目、解题方式和模型保留给下一题。
-- **派发**：一键建 zcode 会话，由原生模型配置和发送校验可用性，不额外生成预检回复；并发闸（默认 4）FIFO 排队；板块列头「▶▶」批量派发草稿；**单题单会话**，桌面端同权可见可接手。
-- **逐题选项目**：录入台和批量导入均可选择 `local-ctf` / `remote-ctf`；卡片始终显示归属与题目录。远端 zcode 会话归属真实远程项目，支持同会话续喂；新题放在所选项目的 `tasks/` 下。
-- **实时指挥**：SSE 推流进卡片终端，随时续喂一句话（idle/solved 同会话继续，受执行器并发上限约束）；已热会话的续喂与桌面输入框一样只有一次原生调用，回车即清空输入框并保持焦点，失败放回原文；「动态」面板看事件时间线；断线自动重连并按偏移补回输出。
-- **免配置的 flag 识别**：任意「前缀{...}」自动识别（比赛 flag 头未知也能用，含 `DASCTF{...}`、`0xGame{...}` 这类），`FLAG:` 行兼容 markdown/全角冒号/带空格取值；设置 → 常用 里把已支持的格式全列成标签，输入样例立刻判断认不认，回车即加即存。代码片段（CSS、结构体、压缩 JS）不误报。
-- **候选结果与人工判定**：支持多个 flag 格式及候选置信度排序；`FLAG:` / `CANDIDATE:` 都进入待确认（浏览器标签标题显示待确认数），候选与已确认 flag 均可一键复制（局域网 http 下自动回退），人工点正确才标 solved，点错误在原会话继续。
-- **自动收尾与计时**：正确判定后按设置向同一会话发送 WP 指令；只累计实际解题时间。送达不确定时可核对原会话记录或明确重试。
-- **靶机受限工作流**：「仅本地分析」变体先离线解题，靶机上线后续喂地址，同会话接着打。
-- **查找与整理**：`Ctrl+K` 全字段搜索 + 状态/比赛筛选；题目可设置所属比赛，支持单题或整场比赛归档、恢复；归档从首页隐藏并保留现场和会话。题目转移板块保留目录/附件/会话/字段；改名、删除（默认保留解题现场目录）。
-- **同名题与导出 WP**：不同比赛可以有同名题，题目录撞名自动加 `(2)`；同一场比赛里重名则题名也加 `(2)`。顶栏「导出 WP」把当前比赛里已确认 flag 的题目的 writeup 汇总到 `exports/<比赛名>-wp/`，可整场、按方向或逐题勾选分批导出。
-- **比赛入口与 MCP**：打开页面先选择或新建比赛，之后建题默认归入；`mcp-server.cjs` 的 37 个工具与页面功能对齐——看比赛与题目全貌、推题改题（改完可顺手续喂）、随时换模型与思考强度、派发（可批量）、打断/续喂/一键续跑、读取运行状态和解题输出、预览派发提示词、判定 flag、归档删除、附件、板块/提示词/配置；上层编排 Agent 可用 `import_challenges` 把比赛平台的题目幂等同步进来（`platformId` 对账、附件可直接给下载链接），用 `wait_for_events` 等新动态。「设置 → 接入」可一键导入 Claude Code、Codex 和 cc-switch，见操作手册第 9 节。
-- **理论题模式**：顶栏「CTF | 理论题」切换，两边数据互不相干。理论题不进题目列表、不占解题并发：`Ctrl+V` 粘贴题目文字或截图、可继续编辑，`Enter` 直接发给模型接口，答案回显在输入框下方；单选、多选、判断、填空、简答的题型从模型回复自动识别，不用选。按比赛分组（与 CTF 比赛各管各的）。带 API Key 的渠道直连模型接口，Start Plan 等账号渠道经已连接的 zcode 桌面作答；每个模型可选的思考档位读 zcode 的配置，默认取中档。见操作手册第 10 节。
-- **恢复**：桌面连接断开后自动重连，重新订阅并核对原会话；暂停断线期间计时，明确失效才标 interrupted，连接恢复后队列续派。
-- **zcode 远程项目**：附件自动推送、产物回收至 `artifacts/remote-<执行器>/`，通过 `session/resume` 延续远端原生会话。独立并发池与探活只服务启用的 zcode 项目。见 **[远程项目与保留的旧实现](docs/remote-executors.md)**。
-- **Agent 大脑**：先初探，再说明搜索价值；有价值时派最多一个子 Agent 用 Exa 等已配置 MCP 搜索，主 Agent 立即继续解题。默认与自定义模板均携带该派发契约，见 `docs/agent-brain.md`。
+| 用法 | 配置方式 |
+| --- | --- |
+| 只有一台 Linux | 第一台添加时自动设为全局默认，新题默认写入这台机器 |
+| Web 与 Pwn 用不同机器 | 在“默认分配”里为 Web、Pwn 分别勾选主机 |
+| 一道题需要多台机器 | 在录入台或题目卡片展开“Linux 环境”，取消“跟随默认”，勾选多台 |
+| 某题不需要 Linux | 取消“跟随默认”后取消全部主机 |
+| 暂时不用某台机器 | 关闭“启用”；仍被题目显式选择的机器需先解除分配才能删除 |
 
-状态机速查：`draft → queued → running ⇄ idle → review → solved`，可 `failed` / `interrupted`。
+选中的所有主机会合并进提示词，由 AI 按任务选择用途和顺序。配置对**下一次新派发**生效；已有会话不会自动收到新配置，可以通过续喂告知变化。远程工件按题目 ID 隔离，并保留本机附件原件。
+
+这是本机 Agent 可使用的 Linux 工具环境；已有的“远程机器 / zcode 远程项目”用于把整个 Agent 会话派到远程项目。SSH 别名属于控制台所在的 Windows 用户，不能假定远程 Agent 拥有同一份配置。
+
+## 4. 日常使用
+
+- **录入与并发**：批量建题、附件上传、按题型分组、并发排队、逐题模型与提示词。
+- **指挥与收尾**：实时输出、续喂、打断、候选 flag 人工判定、自动 writeup、按比赛导出。
+- **MCP**：在“设置 → 接入”查看配置；Linux 主机池和分配可通过现有配置、改题和预览提示词工具管理。
+- **理论题**：独立的文本/图片问答，不占 CTF 解题并发。
+
+详细说明：[操作手册](docs/usage.md) · [远程项目](docs/remote-executors.md) · [Agent 规则](docs/agent-brain.md) · [实现细节](docs/internals.md)。
+
+## 5. 常见问题
+
+| 现象 | 处理 |
+| --- | --- |
+| `node` 找不到或版本太旧 | 安装 Node.js 24+，重新打开终端 |
+| 找不到 zcode | 用 `-ZcodePath` 指向实际 `ZCode.exe`，不要填写快捷方式 `.lnk` |
+| 缺少 `resources/glm/zcode.cjs` | 安装包结构与当前桥接不兼容；记录桌面版本及报错后反馈 |
+| 桌面未连接 | 保存工作、完全退出 zcode，再运行启动器 |
+| 默认模型不可用 | 在“设置 → 常用”选择自己渠道中已有的模型 |
+| 7891 端口被占用 | 检查是否重复启动，或修改 `data/config.json` 的 `port` 后重启 |
+| SSH 指纹或认证失败 | 在本机终端手动登录、核对指纹、检查密钥/ssh-agent；配置中不存密码 |
+| SSH config 没列出所有主机 | 导入支持 `.ssh` 内普通 `Include` 和具体别名；不枚举通配符或执行 `Match`，遗漏的别名可手动填写 |
+| 双击窗口报错 | 窗口会保留；查看 `data/console-errors.log`，分享前删除 token、主机地址和题目内容 |
+
+## 数据、更新与兼容性
+
+- `data/` 保存 token、配置与题目索引；`tasks/` 保存附件和现场；`exports/` 保存 writeup。它们都被 Git 忽略；分享源码不要打包自己的运行目录。
+- 更新前停止控制台并备份以上目录。Git 用户可拉取 `main`；ZIP 用户用新源码覆盖程序文件，保留自己的运行目录。
+- 服务默认监听 `0.0.0.0:7891`，以 token 控制访问，**不要把端口暴露到公网**，截图需遮住 token。
+- 本项目使用 zcode 桌面内部协议，桌面升级可能需要适配。验证涵盖原生 Windows、Node 24、离线协议替身、中文路径、自定义安装位置和独立用户目录；尚未在第二台实体电脑完成真实模型派发验收。详见 [发布验证记录](docs/release-readiness.md)。
 
 ## 目录
 
-```
-console.js        服务端入口：按 server/parts.cjs 的顺序加载分片（零依赖）
-server/           服务端逻辑，按职责分片（见下「代码结构」）
-console.html      页面骨架；样式与脚本在 web/，发给浏览器前由 web/page.cjs 内联成一个文档（无构建）
-web/              前端样式 console.css 与按功能拆开的脚本
-wp-export.cjs     导出 WP（查找并复制 writeup）
-desktop-client.cjs / upload-store.cjs / upload-hash.js   桌面桥接、断点续传存储、浏览器端分块校验
-mcp-server.cjs    MCP 服务（stdio，零依赖）：让外部 Agent 推题、选模型、派发、打断/续喂、查状态与输出、判定 flag、同步比赛平台题目
-mcp-stdio-client.cjs / providers/   共用 MCP 工具传输、Provider v1 客户端与持久化 Mock（尚未接入控制台派发）
-AGENTS.md         派发 Agent 的路由大脑（常驻硬规则 + 标准流程）
-brain/            Agent 按需知识库：prompt-modules(root+分类) / memory / tools
-data/             运行时状态 + 索引备份（勿提交 git）
-tasks/<题名>/      附件 + meta.json + session.log（Agent 的解题现场）
-docs/             全部文档（见下表）
-probe/            已验证探针（事件捕获/SQLite 写库/API 冒烟/E2E/重启恢复）
-启动控制台.cmd      Windows 双击启动
+```text
+启动控制台.cmd / start-console.ps1  Windows 启动与安装自检
+console.js / server/               Node 服务与派发逻辑
+console.html / web/                网页界面，无构建步骤
+linux-hosts.cjs                    SSH 导入、主机校验、系统探测与提示词
+mcp-server.cjs                     MCP 服务
+linkers/                          平台取题、附件与交旗
+mcp-stdio-client.cjs / providers/  MCP 传输与 Provider v1 Mock（未接入派发）
+brain/ / AGENTS.md                 Agent 规则与工具
+probe/                            隔离回归测试
+docs/                             操作、开发和协议说明
 ```
 
-## 代码结构
+## Linker 与 Provider
 
-服务端分片共享一个顶层作用域，按顺序加载（像同一页面里的多个 `<script>`）：顶层代码只能用前面分片的声明，函数体内的引用不受顺序限制。报错栈指向具体分片的文件和行。
+- [平台 Linker](docs/linkers.md)：CTFd / GZCTF / Ret2Shell、分页取题、附件和提交边界。
+- [Linker v1 契约](docs/linker-contract-v1.md)：能力声明与兼容性检查。
+- [Provider v1](docs/providers.md)：持久化 Mock 与会话生命周期。
 
-| 分片 | 内容 |
-|---|---|
-| `server/core.js` | 依赖、路径常量、出厂默认值、store（JSON 持久化） |
-| `server/paths.js` | 题目录与文件路径：清洗、唯一目录名、越界与链接校验 |
-| `server/zcclient.js` | 桌面原生桥接 / app-server 协议客户端 |
-| `server/remote-executor.js` | 远程执行器：SSH 推拉附件与产物 |
-| `server/indexer.js` | 桌面任务标题同步 |
-| `server/flags.js` | flag 识别：格式、协议行、流式窗口 |
-| `server/sessions.js` | 会话跟踪：判定与自动收尾、输出与日志、状态流转、回合边界 |
-| `server/queue.js` | 队列与并发闸、执行器路由 |
-| `server/dispatch.js` | 派发、续喂、停止 |
-| `server/reconcile.js` | 启动对账、断线恢复、卡住回合校正 |
-| `server/http.js` | SSE、HTTP 基础、令牌、字段校验 |
-| `server/routes-challenges.js` | 页面、状态快照、题目增删改、比赛、归档、输出、导出 WP |
-| `server/routes-uploads.js` | 附件上传、派发 / 停止 / 续喂路由 |
-| `server/routes-settings.js` | 提示词、板块、配置、MCP 导入、模型清单 |
-| `server/quiz.js` | 理论题模式：读 zcode 渠道与模型规则、直连模型接口、题型识别、路由 |
-| `server/boot.js` | HTTP 服务、监听、退出与崩溃落盘 |
+## 许可证
 
-前端脚本同理，按 `console.html` 里 `<script src>` 的顺序：`base`（基础）、`dropdown`（统一下拉）、`auth-sse`（令牌与事件流）、`state`（状态拉取、筛选、分组）、`composer`（录入台）、`contest`（当前比赛、导出 WP）、`cards`（卡片）、`terminal`（输出终端）、`theme-sound`、`settings`（设置抽屉）、`quiz`（理论题模式）、`main`。
-
-## 文档索引
-
-| 文档 | 内容 |
-|---|---|
-| [docs/usage.md](docs/usage.md) | **操作手册**：启动、配置、录入、派发、指挥、收尾、故障排查 |
-| [docs/internals.md](docs/internals.md) | **实现内幕**：状态机、并发闸、日志、竞态防护、内存上限、安全边界 |
-| [docs/remote-executors.md](docs/remote-executors.md) | **远程执行器**：SSH + Claude Code/Codex 接入、部署清单、协议形状、故障排查 |
-| [docs/console-design.md](docs/console-design.md) | 最初设计蓝图（含实现时确认的协议细节） |
-| [docs/zcode-integration.md](docs/zcode-integration.md) | app-server 协议、远程身份、桌面恢复条件与验证范围 |
-| [docs/agent-brain.md](docs/agent-brain.md) | brain/ 从旧框架移植的映射与接入机制 |
-| [docs/linkers.md](docs/linkers.md) | **平台 Linker**：CTFd / GZCTF / Ret2Shell 接入、分页筛选与恢复、身份迁移、附件与提交边界 |
-| [Linker v1 契约](docs/linker-contract-v1.md) | 第三方扩展字段、能力声明、读取兼容性检查与离线样例 |
-| [Provider v1 会话](docs/providers.md) | 持久化 Mock、会话创建/恢复/打断、幂等回执、事件游标与隔离演示 |
-| [MCP 扩展路线](docs/superpowers/plans/2026-11-22-mcp-first-extensibility.md) | 当前分支进度、Linker / Agent Provider 契约与待验收工作 |
-
-> 历轮审计记录、旧实施计划与环境盘点可在 git 历史（`docs/audit-*.md`、`docs/superpowers/` 等路径）中查阅；本分支继续维护上方的 MCP 扩展路线。
-
-## 回归验证（probe）
-
-安全的本地回归检查（零 npm 依赖，不调用真实模型，不修改桌面端数据）：
-
-```powershell
-node --check console.js; Get-ChildItem server/*.js, web/*.js | ForEach-Object { node --check $_.FullName }
-node probe/run-tests.cjs
-python -I -B probe/zcode-bridge-check.py
-node probe/ui-check-run.cjs
-node --expose-gc probe/memory-check.cjs
-node probe/performance-check.cjs
-node probe/ui-performance-check.cjs
-node probe/load-check.cjs
-node probe/stream-load-check.cjs
-```
-
-- `run-tests.cjs`：并行跑全部离线测试（约 11 秒）。主回归 `regression-test.cjs` 按 `CTF_TEST_SHARD` 拆成多份各占一个进程，其余测试文件各一个进程；单个进程超过 3 分钟按失败处理。仍可用 `node --test probe/<文件>` 单独跑某个文件。
-- `regression-test.cjs`：REST、调度并发、RPC 断开、状态与日志重试、流式候选/确认协议、模板升级、附件身份与路径边界、自定义字段合并、SQLite 写入范围。
-- `regex-check.cjs`：由主回归调用，也可单独执行；在有父进程超时的隔离进程中验证恶意正则中断、跨会话停用、告警与配置恢复。浏览器驱动另运行 `ui-regex-check.cjs` 检查后台高亮、页面响应和过期结果。
-- `brain-check.cjs`：模块引用、验旗工具契约、native 环境巡检。
-- `remote-cli-test.cjs`：用隔离 SSH 替身验证诊断脚本的引擎选择，不连接远端或调用模型。
-- `linker-test.cjs`：三个平台的 stdio Linker、分页筛选与游标恢复、来源身份与附件隔离、提交原文、异步判定和重复提交缓存；`mcp-test.cjs` 另覆盖 Linker 到控制台的真实进程逐页导入及批量附件重名保全。
-- `linker-check-test.cjs`：独立兼容性检查命令的契约/分页/身份、坏帧、超时/退出、附件与错误隐藏；扩展作者可运行 `node linkers/check.cjs -- node <自己的Linker.cjs>`，详见接入文档。
-- `mcp-test.cjs`：经 stdio 驱动真实 MCP 服务进程，对接隔离控制台：握手、工具清单、推题与附件、模型/推理等级校验、派发、打断、输出分块轮询、判定 flag、比赛全貌、改题/归档/删除/附件、板块/模板/配置与 flag 自检、平台题目幂等同步（platformId、链接附件）与事件等待，以及错误回传。主回归另覆盖「设置 → 接入」的导入接口：用 PATH 替身和假的协议处理器调用，不改动本机真实配置。
-- `memory-check.cjs`：隔离进程 + 显式 GC，检查环形缓冲、flag 窗口、日志截断/重试及 RPC 剩余行的保留内存。
-- `performance-check.cjs`：真实控制台/桥接代码配合合成原生服务，对比 `da99a78` 与工作区的 1/4/16 并发续喂；不调用真实模型。
-- `ui-performance-check.cjs`：隔离浏览器对比 80/500/1,000 卡片的状态事件、文本增量和状态刷新；不读取题目现场。
-- `load-check.cjs`：5,000 卡片调度、512 静默会话、64 路共 64,000 次日志增量、磁盘故障恢复及 16 个并发 HTTP 读者。可传入旧版本源码目录或 Git 版本比较。
-- `stream-load-check.cjs`：多路流式输出的两处开销。桥接部分用真实 `DesktopClient` 经真实调试连接对接一个替身渲染页，核对每个会话收到的文本与发出的完全一致、顺序与回合边界不变、增量确实被合并；页面部分用真实页面对接隔离服务，40 张卡片 12 路在流、CPU 降速 4 倍，核对每条增量到达页面、收起的预览不逐帧重排。约 20 秒，不需要桌面和模型。
-- 浏览器回归：`node probe/ui-check-run.cjs`（零依赖驱动自起服务，各专项各开一页并行跑、约 20 秒，单项超过 2 分钟按失败处理；包括 `ui-check.js`、`ui-audit`、项目/维护/派发/接入(MCP)/设置(下拉、flag 标签与自动保存)/正则/工作区/提醒/输出/布局/归档/比赛专项，覆盖 320–1920px 布局/主题/竞态/令牌/终端内存上限，截图写 `output/playwright/`；`--mcp-only` 等参数可只跑单个专项）。
-
-需要真实桌面或 app-server 的协议诊断（不属于自动回归）：
-
-| 脚本 | 用途 |
-|---|---|
-| `native-session-check.cjs` | 独立目录中调用一次真实 Start Plan 回合，核验工具结果、输入回执、新连接恢复及准备/确认/首字耗时；使用独立订阅，可与控制台并存 |
-| `capture-sub2.cjs` | 带 deliveryKind 的事件订阅与文本增量捕获 |
-| `brain-load-test.cjs` | 验证会话自动加载根规则，调用一次真实模型回合 |
-| `model-probe.cjs` | 捕获运行时模型及推理等级清单 |
-| `resume-desktop-surface.cjs` | 用指定 sessionId 检查桌面方式恢复会话 |
-| `stop-idle-probe.cjs` | 检查空闲会话停止接口的响应 |
-
-## 实测协议要点（细节见 docs/zcode-integration.md）
-
-- 文本增量必须先 `session/subscribe {sessionId, deliveryKind:"desktop-continuous"}`，随后 `session/event` 通知携带 `model.streaming {kind:"text_delta", delta}`；不订阅收不到任何文本。
-- 回合边界三信号（任一即可，需去重）：`turn.completed` / `operation-event kind=turn-completed` / `state.updated reason=prompt_completed`。
-- `FLAG:` 按完整行识别；最后一行没有换行时在回合结束时补齐检测。控制台记录 Agent 的验旗声明供人工判定，不独立核验。
-- 文本 SSE 带 `sessionId`、`streamId`、`offset`，配对用于断线恢复；偏移按 JavaScript 字符串长度计数。
-- 首次输出时间取决于模型、网络、上下文及排队，需分别测准备、发送确认和首字耗时，不能用固定延迟判断正常。
-- 反向请求自动应答：`session/requestRuntimePreferences` 回 `{nativeSearchEnhancementsEnabled:false}`，其余回 `{}`。
-- ⚠ SQLite 的 `LIKE 'sess_%'` 中 `_` 是通配符，前缀过滤必须用 `substr(task_id,1,5)='sess_'`（2026-10-29 事故教训）。
+[MIT](LICENSE) · Copyright © 2026 CTF OPS contributors。

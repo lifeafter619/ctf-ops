@@ -128,7 +128,7 @@ async function stateResponse(req, res, m, urlObj) {
     config: { port: cfg.port, zcodeCli: cfg.zcodeCli, workspace: cfg.workspace, defaultModel: cfg.defaultModel,
       demo: cfg.demo, defaultMode: cfg.defaultMode, maxConcurrent: cfg.maxConcurrent, flagRegex: cfg.flagRegex, flagFormats: cfg.flagFormats, flagAuto: cfg.flagAuto !== false, ringBufferKB: cfg.ringBufferKB,
       autoWriteup: cfg.autoWriteup, maxUploadMB: cfg.maxUploadMB, resumableUploads: true, shortcuts: cfg.shortcuts, executors: executorConfigs(), savedExecutors: cfg.executors || [],
-      mcp: { node: process.execPath, server: MCP_SERVER },
+      linux: cfg.linux, mcp: { node: process.execPath, server: MCP_SERVER },
       tokenMasked: cfg.token.slice(0, 4) + '…' + cfg.token.slice(-4) },
     executors: [
       { id: 'local', name: '本机 zcode', ok: !zc.down && zc.readiness?.ok === true, readiness: currentReadiness(zc), slots: cfg.maxConcurrent },
@@ -207,6 +207,7 @@ route('POST', /^\/api\/challenges$/, async (req, res) => {
   for (let n = 2; taken.has(title.toLowerCase()); n++) title = `${entered} (${n})`;
   const c = newChallenge(board.id, title);
   c.contest = contest;
+  if (body.linuxHostIds !== undefined) c.linuxHostIds = linuxHosts.validateHostIds(body.linuxHostIds, store.config.linux.hosts);
   if (body.platformId !== undefined) c.platformId = validatePlatformId(body.platformId);
   const selection = validateExecutorSelection(c, body);
   c.dir = uniqueDir(sanitizeTitle(entered), taskRoot(c)); // numbered from the title as entered: "x (3)", never "x (2) (2)"
@@ -373,6 +374,7 @@ route('PUT', /^\/api\/challenges\/(c_[0-9a-f]+)$/, async (req, res, m) => {
   const url = body.url !== undefined ? String(body.url) : undefined;
   const contest = body.contest !== undefined ? validateContest(body.contest) : undefined;
   const platformId = body.platformId !== undefined ? validatePlatformId(body.platformId) : undefined;
+  const linuxHostIds = body.linuxHostIds !== undefined ? linuxHosts.validateHostIds(body.linuxHostIds, store.config.linux.hosts) : undefined;
   let renamedFrom, previous;
   if (body.title !== undefined) {
     const title = String(body.title).trim();
@@ -398,6 +400,7 @@ route('PUT', /^\/api\/challenges\/(c_[0-9a-f]+)$/, async (req, res, m) => {
   if (url !== undefined) c.url = url;
   if (contest !== undefined) c.contest = contest;
   if (platformId !== undefined) c.platformId = platformId;
+  if (linuxHostIds !== undefined) c.linuxHostIds = linuxHostIds;
   c.extra = extra;
   if (moving) { c.boardId = board.id; c.variantId = null; addTimeline(c, 'moved', board.name); }
   if (body.mode !== undefined) c.mode = body.mode;

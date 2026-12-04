@@ -84,6 +84,7 @@ function buildCard(c) {
   const body = el('div', 'card-b');
   const project = el('div', 'fld proj');
   project.innerHTML = '<label>项目</label><div class="row3"><select name="ex" aria-label="解题项目"></select><select name="eng" aria-label="引擎"></select></div><div class="project-path"></div>';
+  project.append(el('details', 'linux-selection'));
   const detail = el('div', 'detail'); detail.style.display = 'none';
   detail.innerHTML = `
     <div class="fld"><label>所属板块</label><select name="board" aria-label="转移题目板块"></select></div>
@@ -571,6 +572,9 @@ function refreshCardShell(c) {
   if (document.activeElement !== engSel) engSel.value = curEngine || exCfg?.engines[0] || '';
   const exLocked = !!(c.turnActive || c.status === 'running' || c.status === 'queued' || card._dispatching);
   exSel.disabled = exLocked; engSel.disabled = exLocked;
+  syncLinuxSelection(card.querySelector('.linux-selection'), editedValue(c, 'linuxHostIds', c.linuxHostIds ?? null), linuxInherited(c.boardId), value => {
+    const pending = saveField(c, { linuxHostIds: value }); refreshCardShell(c); return pending;
+  });
   const projectPath = card.querySelector('.project-path');
   projectPath.textContent = [c.projectPath ? '题目录：' + c.projectPath : '', continuationBlocked(c)].filter(Boolean).join(' · ');
   // 自定义字段

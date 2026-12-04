@@ -2,7 +2,7 @@
 // 用法: node probe/stop-idle-probe.cjs  (独立 app-server 进程,与控制台无关)
 'use strict';
 const { spawn } = require('child_process');
-const CLI = 'D:/Zcode/resources/glm/zcode.cjs';
+const CLI = (process.env.CTF_OPS_ZCODE_CLI || require('../data/config.json').zcodeCli);
 const ROOT = require('path').resolve(__dirname, '..');
 const proc = spawn(process.execPath, [CLI, 'app-server'], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, cwd: ROOT });
 let buf = '', nextId = 1;

@@ -772,15 +772,17 @@ async (page) => {
       form.querySelector('[name=qf_target]').value = 'original target'; form.querySelector('[name=qf_hint]').value = 'original hint';
       qAddFiles(form, [new File(['retry'], 'boundary.zip')]); await qSubmit(form, board);
       server.title = 'Renamed card'; server.desc = 'Fresh card facts'; server.extra.hint = 'fresh card hint';
+      form.querySelector('.linux-selection')._value = ['retry-host'];
       form.querySelector('[name=qf_target]').value = 'changed quick target'; await qSubmit(form, board);
       const metadataPreserved = server.title === 'Renamed card' && server.desc === 'Fresh card facts'
-        && server.extra.hint === 'fresh card hint' && server.extra.target === 'changed quick target';
+        && server.extra.hint === 'fresh card hint' && server.extra.target === 'changed quick target' && server.linuxHostIds?.[0] === 'retry-host';
       deleted = true; form.querySelector('[name=title]').value = 'Intentional new title'; await qSubmit(form, board);
       const deletedRecoverable = !form._createdChallenge && qfiles.get(form).length === 1 && creates === 1;
       failUploads = false; await qSubmit(form, board);
       return { metadataPreserved, deletedRecoverable: deletedRecoverable && creates === 2 && !qfiles.get(form).length };
     } finally {
       window.fetch = original; delete form._createdChallenge; delete form._submittedFields; qfiles.set(form, []); renderQAtts(form);
+      form.querySelector('.linux-selection')._value = null;
       form.querySelectorAll('input,textarea').forEach(input => input.value = '');
     }
   });

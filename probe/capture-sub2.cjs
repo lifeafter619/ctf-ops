@@ -8,7 +8,7 @@ const OUT = require('node:path').join(__dirname, 'capture-sub2.jsonl');
 fs.writeFileSync(OUT, '');
 const dump = o => fs.appendFileSync(OUT, JSON.stringify(o) + '\n');
 
-const p = spawn('node', ['D:/Zcode/resources/glm/zcode.cjs', 'app-server'], { stdio: ['pipe', 'pipe', 'pipe'] });
+const p = spawn('node', [(process.env.CTF_OPS_ZCODE_CLI || require('../data/config.json').zcodeCli), 'app-server'], { stdio: ['pipe', 'pipe', 'pipe'] });
 let buf = '', sid = null, t0 = Date.now(), phase = 'create';
 const ts = () => ((Date.now() - t0) / 1000).toFixed(1).padStart(5);
 const send = o => { dump({ dir: '>>>', at: ts(), ...o }); p.stdin.write(JSON.stringify(o) + '\n'); };

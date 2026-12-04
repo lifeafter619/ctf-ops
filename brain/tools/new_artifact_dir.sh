@@ -73,8 +73,9 @@ import sys
 state = Path(os.path.abspath(sys.argv[1]))
 if not state.is_dir():
     sys.exit('[!] --state-dir must name an existing task directory')
-if state.resolve() != state:
+if any(p.is_symlink() or getattr(p.lstat(), 'st_reparse_tag', 0) for p in (state, *state.parents)):
     sys.exit('[!] --state-dir must not traverse a symlink or junction')
+state = state.resolve()
 repo = Path(sys.argv[2]).resolve().parents[2]
 if state.is_relative_to(repo) and state.parent != repo / 'tasks':
     sys.exit('[!] --state-dir inside the repo must name one task under tasks/')
