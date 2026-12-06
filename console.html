@@ -17,9 +17,10 @@
   </div>
   <div id="conn"><span id="srv-dot"></span><span id="connection-label" aria-live="polite">连接中</span></div>
   <div id="stats">
-    <span>题目<b id="st-total">0</b></span>
-    <span class="s-run">进行中<b id="st-run">0</b></span>
-    <span class="s-flag">解出<b id="st-solved">0</b></span>
+    <button type="button" class="stat-pill" data-stat-filter="" title="点击查看全部当前题目">题目<b id="st-total">0</b></button>
+    <button type="button" class="stat-pill s-run" data-stat-filter="running" title="点击筛选运行中的题目">进行中<b id="st-run">0</b></button>
+    <button type="button" class="stat-pill s-attn" id="st-attn-btn" data-stat-filter="attention" title="点击筛选待确认或需处理的题目" hidden>待处理<b id="st-attn">0</b></button>
+    <button type="button" class="stat-pill s-flag" data-stat-filter="solved" title="点击筛选已解出的题目">解出<b id="st-solved">0</b></button>
     <button class="tbtn" id="btn-contest" aria-haspopup="dialog">比赛：未分组</button>
     <button class="tbtn" id="btn-wp" aria-haspopup="dialog" title="把当前比赛里已确认 flag 的题目的 WP 导出到一个文件夹">导出 WP</button>
   </div>
@@ -43,12 +44,13 @@
     <div class="qcard" id="composer" data-bid="">
       <div class="cmp-h">
         <h2>新建题目</h2>
+        <button type="button" class="iconbtn" id="composer-clear" title="清空当前录入栏与待上传附件" hidden>清空</button>
         <label class="checkrow" title="粘贴到空白栏后，光标自动跳到下一栏；在 CTF 平台复制后切回来直接 Ctrl+V"><input type="checkbox" id="paste-advance"> 粘贴后跳下一栏</label>
       </div>
       <div class="cat-chips" role="radiogroup" aria-label="题型"></div>
       <div class="fld"><label>题名</label><input name="title" autocomplete="off" placeholder="粘贴题名"></div>
-      <div class="fld"><label>描述</label><textarea name="desc" rows="5" placeholder="粘贴题目描述"></textarea></div>
-      <div class="fld"><label>提示 <span class="hint">可选 · 合并进描述</span></label><textarea name="hint" rows="2" placeholder="粘贴题目提示 · 没有就按 Enter 跳过"></textarea></div>
+      <div class="fld"><label>描述</label><textarea name="desc" rows="4" placeholder="粘贴题目描述"></textarea></div>
+      <div class="fld"><label>提示 <span class="hint">可选 · 合并进描述</span></label><textarea name="hint" rows="1" placeholder="粘贴题目提示 · 没有就按 Enter 跳过"></textarea></div>
       <div class="q-row"></div>
       <div class="dropzone" tabindex="0" role="button" aria-label="选择本题附件">拖入附件到页面任意空白处 · 点击选择 · Ctrl+V 粘贴文件</div>
       <div class="attrow"></div>

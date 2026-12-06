@@ -140,6 +140,13 @@ function renderQAtts(f) {
   if (f._createdChallenge && (f._submitting || arr.length)) quickUploads.add(f); else quickUploads.delete(f);
   const c = ST?.challenges.find(c => c.id === f._createdChallenge);
   if (c) refreshCardShell(c);
+  syncComposerClear();
+}
+function syncComposerClear() {
+  const btn = $('#composer-clear');
+  if (!btn) return;
+  const dirty = !composer._createdChallenge && (!!(qfiles.get(composer)?.length) || entryFields().some(i => i.value.trim()));
+  btn.hidden = !dirty;
 }
 async function qSubmit(f, b, start = false) {
   if (f._submitting) return;
@@ -248,7 +255,16 @@ async function startInBackground(cid, title) {
   composer.addEventListener('input', e => {
     const advance = e.target._pasteAdvance; e.target._pasteAdvance = false;
     if (advance && e.inputType === 'insertFromPaste' && e.target.value) nextEntryTarget(e.target, true).focus();
+    syncComposerClear();
   });
+  const clearBtn = $('#composer-clear');
+  if (clearBtn) clearBtn.onclick = () => {
+    if (composer._submitting || composer._createdChallenge) return;
+    composer.querySelectorAll('[name=title],[name=desc],[name=hint],[name^=qf_]').forEach(i => i.value = '');
+    composer._fieldValues?.clear();
+    qfiles.set(composer, []); renderQAtts(composer);
+    composer.querySelector('[name=title]').focus();
+  };
   composer.addEventListener('keydown', e => {
     if (e.defaultPrevented || e.isComposing || e.keyCode === 229 || e.repeat) return;
     if (e.target.closest('.bulk')) {

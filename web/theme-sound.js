@@ -30,6 +30,7 @@ $('#btn-theme').onclick = () => {
 function beep() {
   try {
     const ctx = beep.ctx || (beep.ctx = new (window.AudioContext || window.webkitAudioContext)());
+    if (ctx.state === 'suspended') ctx.resume().catch(() => {});
     [[880, 0], [1318, .16]].forEach(([f, d]) => {
       const o = ctx.createOscillator(), g = ctx.createGain();
       o.frequency.value = f; o.type = 'sine';

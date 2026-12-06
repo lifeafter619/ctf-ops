@@ -13,7 +13,7 @@ document.querySelectorAll('.d-tabs button').forEach((button, index) => button.on
   event.preventDefault(); tabs[next].focus(); tabs[next].click();
 });
 let drawerReturnFocus = null, drawerVersion = 0;
-const drawerBackground = () => document.querySelectorAll('#top,#workspace-nav,#app,#health');
+const drawerBackground = () => document.querySelectorAll('#top,#workspace-nav,#app,#quiz,#health');
 function closeDrawer() {
   drawerVersion++;
   $('#drawer').classList.remove('open'); $('#drawer-backdrop').hidden = true;
@@ -27,6 +27,7 @@ document.addEventListener('keydown', event => {
   const controls = [...$('#drawer').querySelectorAll('button,input,textarea,select,a[href],[tabindex]')]
     .filter(element => !element.disabled && element.tabIndex >= 0 && element.getBoundingClientRect().width);
   const first = controls[0], last = controls[controls.length - 1];
+  if (!first) return;
   if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
   else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
 });
@@ -427,7 +428,8 @@ function renderConnTab(body) {
       const message = ex.restartRequired ? '配置已保存，请重启控制台后重新检查'
         : !ST.serverOk ? readableError(ST.serverError || 'zcode 桌面未连接，请恢复连接后重新检查')
         : `${check?.pending ? '远程项目连接中，正在自动重试' : check ? check.ok && ex.ok !== false ? '设置已核对' : '无法派发' : '尚未检查'}${check?.msg ? ' · ' + readableError(check.msg) : ''}`;
-      return el('p', '', esc(`${ex.name || ex.id}：${message}`));
+      const label = ex.id === 'local' ? `${workspaceLabel()}（本机 zcode）` : `${ex.id}（${ex.name}）`;
+      return el('p', '', esc(`${label}：${message}`));
     }));
   };
   const recheck = el('button', 'btn ghost', '检查派发条件');
@@ -603,7 +605,7 @@ function renderSysTab(body) {
     };
   }
   body.append(tabIntro('令牌、快捷键和运行参数。<b>改动自动保存</b>；端口与路径在重启控制台后生效。'), s1, keyboard, s2);
-  body.append(el('div', 'hint', '⚠ 不要将 7891 暴露到公网 —— 本服务无 HTTPS，令牌为唯一防线，仅供内网 CTF 场景使用。'));
+  body.append(el('div', 'hint', `⚠ 不要将 ${cfg.port} 暴露到公网 —— 本服务无 HTTPS，令牌为唯一防线，仅供内网 CTF 场景使用。`));
 }
 
 /* ---- 接入 tab（MCP） ---- */
