@@ -42,6 +42,12 @@ async function check() {
     assert.equal(window.feed('ticket-12').length, 0);
     assert.deepEqual(JSON.parse(JSON.stringify(window.feed('34 CTF{fixture}'))).map(hit => hit.value), ['1234', 'CTF{fixture}']);
     assert.equal(window.feed('\n').length, 0, 'deduplication must survive the execution boundary');
+    const custom = app.makeFlagWindow('', ['[a-z]+\\{[a-z_]+\\}']);
+    const token = 'custom{third_value_ok}';
+    assert.equal(custom.feed('x.' + token + '.'.repeat(1025 - token.length)).map(hit => hit.value).join(), token);
+    assert.equal(custom.feed('.').length, 0, 'a trimmed custom match must not report the suffix of an earlier token');
+    custom.reset();
+    assert.equal(custom.feed('other{next_value}').map(hit => hit.value).join(), 'other{next_value}', 'reset must clear the custom-rule trim boundary');
     const formats = app.makeFlagWindow('', [bad, 'SAFE{...}']);
     assert.ok(formats.feed(input + '\nSAFE{fixture}').some(hit => hit.value === 'SAFE{fixture}'));
     assert.equal((await api(app, 'GET', '/api/state')).body.flagRegexWarnings.length, 1, 'regex-form formats need the same containment');

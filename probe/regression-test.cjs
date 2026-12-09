@@ -6668,7 +6668,8 @@ test('a flag window trimmed inside a token never reports the tail of that token 
   const filler = 'lorem ipsum dolor sit amet '.repeat(60); // > 1024 chars after each token
   const text = 'FLAG: flag{abcd_1234_real}\n' + filler + ' DASCTF{second_real_one} ' + filler + ' x.custom{third_value_ok} ' + filler;
   for (const size of [1, 2, 3, 5, 7, 4096]) {
-    const window = app.makeFlagWindow('flag\\{[^}\\s]{1,64}\\}', ['[a-z]+\\{[a-z_]+\\}'], true), values = [];
+    // Exercise thousands of stream boundaries with safe templates; regex-check covers timed custom-rule trimming.
+    const window = app.makeFlagWindow(app.store.config.flagRegex, ['custom{...}'], true), values = [];
     for (let i = 0; i < text.length; i += size) values.push(...window.feed(text.slice(i, i + size)).map(hit => hit.value));
     const warnings = (await api(app, 'GET', '/api/state')).body.flagRegexWarnings;
     assert.deepEqual([...new Set(values)].sort(), ['DASCTF{second_real_one}', 'custom{third_value_ok}', 'flag{abcd_1234_real}'], 'delta size ' + size + '; regex warnings: ' + JSON.stringify(warnings));
