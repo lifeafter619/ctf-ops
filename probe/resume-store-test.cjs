@@ -104,6 +104,26 @@ test('local installs skip the whole-file digest but still verify every stored ch
   store.finish(s);
 });
 
+test('zero progress writes fail promptly and allow upload retry', async t => {
+  const f = fixture(t), store = f.make(), data = Buffer.from('bytes');
+  const s = store.init('c_fixture', f.input('input.bin', [data]), f.dir, 2 ** 32);
+  const open = fs.promises.open;
+  let calls = 0, closed = false;
+  fs.promises.open = async (...args) => {
+    const handle = await open(...args);
+    return {
+      truncate: (...args) => handle.truncate(...args),
+      write: async () => { if (++calls > 1) throw new Error('test stopped repeated zero writes'); return { bytesWritten: 0 }; },
+      close: async () => { closed = true; await handle.close(); },
+    };
+  };
+  try { await assert.rejects(store.chunk(s, 0, Readable.from(data)), /write did not advance/i); }
+  finally { fs.promises.open = open; }
+  assert.equal(calls, 1); assert.equal(closed, true); assert.equal(store.busy.size, 0); assert.equal(s.offset, 0);
+  await store.chunk(s, 0, Readable.from(data));
+  assert.equal(s.offset, data.length);
+});
+
 test('chunk initialization failure closes its file and releases the upload lock', async t => {
   const f = fixture(t), store = f.make(), data = Buffer.from('bytes');
   const s = store.init('c_fixture', f.input('input.bin', [data]), f.dir, 2 ** 32);

@@ -109,7 +109,11 @@ class UploadStore {
           hash.update(chunk);
           if (file) {
             let written = 0;
-            while (written < chunk.length) written += (await file.write(chunk, written, chunk.length - written, offset + count - chunk.length + written)).bytesWritten;
+            while (written < chunk.length) {
+              const result = await file.write(chunk, written, chunk.length - written, offset + count - chunk.length + written);
+              if (result.bytesWritten <= 0) throw error(500, 'Upload write did not advance');
+              written += result.bytesWritten;
+            }
           }
         }
         if (count !== length || hash.digest('hex') !== s.hashes[offset / CHUNK_SIZE]) throw error(422, 'Upload chunk checksum mismatch');
