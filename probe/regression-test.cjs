@@ -1400,7 +1400,7 @@ function indexFixture(app) {
   return db;
 }
 
-async function api(app, method, pathname, body, token = app.store.config.token, timeout = 1500) {
+async function api(app, method, pathname, body, token = app.store.config.token) {
   if (!app.server.listening) await new Promise(resolve => app.server.listen(0, '127.0.0.1', resolve));
   const port = app.server.address().port;
   return new Promise((resolve, reject) => {
@@ -1414,7 +1414,8 @@ async function api(app, method, pathname, body, token = app.store.config.token, 
       if (res.headers['content-type']?.startsWith('text/event-stream')) { resolve({ status: res.statusCode }); req.destroy(); }
     });
     req.on('error', reject);
-    req.setTimeout(timeout, () => req.destroy(new Error('request timed out')));
+    // Bound functional checks without treating hosted-runner startup or fixture I/O as a latency assertion.
+    req.setTimeout(10000, () => req.destroy(new Error(`${method} ${pathname} request timed out`)));
     req.end(typeof body === 'string' || Buffer.isBuffer(body) ? body : body === undefined ? undefined : JSON.stringify(body));
   });
 }
@@ -6565,14 +6566,13 @@ test('MCP CLI import drives the client binary with quoted argv and reports missi
   const previous = process.env.PATH;
   process.env.PATH = shim + ';' + previous; // 子进程继承的是真实环境,这里改的就是 spawn 看到的那份
   t.after(() => { process.env.PATH = previous; });
-  // Hosted Windows can cold-start several real CLI processes more slowly than the default HTTP test timeout.
-  const result = await api(app, 'POST', '/api/mcp/install', { client: 'claude' }, undefined, 10000);
+  const result = await api(app, 'POST', '/api/mcp/install', { client: 'claude' });
   assert.equal(result.status, 200, JSON.stringify(result.body));
   const logged = fs.readFileSync(log, 'utf8');
   assert.match(logged, /"mcp" "add" "-s" "user" "ctf-ops" "--"/);
   assert.ok(logged.includes(app.process.execPath) && logged.includes(path.join(app.root, 'mcp-server.cjs')), logged);
   process.env.PATH = empty;
-  const notFound = await api(app, 'POST', '/api/mcp/install', { client: 'claude' }, undefined, 10000);
+  const notFound = await api(app, 'POST', '/api/mcp/install', { client: 'claude' });
   assert.equal(notFound.status, 503); assert.match(notFound.body.error, /PATH/);
 });
 
