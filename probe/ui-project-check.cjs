@@ -40,10 +40,22 @@ module.exports = async page => {
     await current.goto('http://projects.fixture/');
     const quick = current.locator('#composer');
     await current.waitForFunction(() => !!ST);
+    const destination = quick.locator('.project-destination');
+    check(await destination.count() === 1 && (await destination.textContent()).includes('C:\\local-ctf\\tasks'), 'entry shows the local destination before a challenge is created');
+    const supported = await current.evaluate(() => {
+      const previous = MODELS;
+      try {
+        MODELS = [{ providerId: 'limited', models: ['small'], reasoningLevels: { small: ['low', 'medium'] } }];
+        syncQuickConfig(composer, composerBoard());
+        return [...composer.querySelector('[name=qmodel]').options].filter(option => option.value).map(option => JSON.parse(option.value)).find(model => model.providerId === 'limited');
+      } finally { MODELS = previous; syncQuickConfig(composer, composerBoard()); }
+    });
+    check(['low', 'medium'].includes(supported?.reasoningLevel), 'composer models use a supported reasoning level when the default level is unavailable');
     state.config.executors = configuredExecutors;
     await current.evaluate(() => fetchState(true));
     check(await quick.locator('[name=executor] option[value="remote-ctf"]').count() === 1, 'the composer refreshes projects after a server restart');
     await quick.locator('[name=executor]').selectOption('remote-ctf');
+    check(await destination.count() === 1 && (await destination.textContent()).includes('/opt/remote-ctf/tasks'), 'changing the project immediately shows its remote destination');
     await quick.locator('[name=title]').fill('remote-quick');
     await quick.locator('[name=go]').click();
     await current.waitForFunction(() => ST.challenges.length === 1);

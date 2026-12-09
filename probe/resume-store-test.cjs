@@ -35,6 +35,42 @@ test('verified chunks survive restart, retry acknowledgement and interrupted tai
   await store.install(s, final); // Lost response after rename must remain recoverable.
   store.finish(s); assert.equal(store.pending('c_fixture').length, 0);
 });
+test('install verifies chunk boundaries independently of disk read sizes', async t => {
+  const f = fixture(t), store = f.make(), first = Buffer.alloc(f.chunk, 11), last = Buffer.from('tail');
+  const s = store.init('c_fixture', f.input('input.bin', [first, last]), f.dir, 2 ** 32);
+  await store.chunk(s, 0, Readable.from(first));
+  await store.chunk(s, first.length, Readable.from(last));
+  const read = fs.createReadStream;
+  t.mock.method(fs, 'createReadStream', (file, options) => read(file, { ...options, highWaterMark: 1024 * 1024 - 1 }));
+  const final = path.join(f.dir, s.name);
+  await store.install(s, final);
+  assert.equal(s.sha256, hash(Buffer.concat([first, last])));
+  assert.equal(hash(fs.readFileSync(final)), s.sha256);
+});
+
+test('invalid checksum types do not create an unfinished upload', t => {
+  const f = fixture(t), store = f.make(), input = f.input('input.bin', [Buffer.from('one')]);
+  input.hashes = [input.hashes];
+  assert.throws(() => store.init('c_fixture', input, f.dir, 100), error => error.status === 400);
+  assert.deepEqual(store.pending('c_fixture'), []);
+});
+
+test('an older receipt with a wrapped checksum can still be resumed after restart', async t => {
+  const f = fixture(t), store = f.make(), data = Buffer.from('one');
+  const input = f.input('input.bin', [data]), owner = 'c_fixture', hashes = [input.hashes];
+  const id = hash(JSON.stringify([owner, input.name, input.size, hashes]));
+  store.load();
+  const receipt = { ...input, owner, dir: f.dir, id, hashes, offset: 0 };
+  store.persist(receipt);
+  fs.writeFileSync(store.part(receipt), '');
+  const reopened = f.make(), s = reopened.init(owner, input, f.dir, 100);
+  assert.equal(s.id, id, 'reselecting the original file reuses its staged bytes');
+  await reopened.chunk(s, 0, Readable.from(data));
+  await reopened.install(s, path.join(f.dir, s.name));
+  reopened.finish(s);
+  assert.deepEqual(reopened.pending(owner), []);
+});
+
 test('corrupt chunks preserve old bytes and same-name content requires explicit cancel', async t => {
   const f = fixture(t), store = f.make(), final = path.join(f.dir, 'input.bin'); fs.writeFileSync(final, 'old');
   const s = store.init('c_fixture', f.input('input.bin', [Buffer.from('new')]), f.dir, 2 ** 32);
@@ -102,6 +138,26 @@ test('local installs skip the whole-file digest but still verify every stored ch
   await store.install(s, final);
   assert.equal(s.sha256, hash(data), 'the default still records the digest for remote synchronization');
   store.finish(s);
+});
+
+test('zero progress writes fail promptly and allow upload retry', async t => {
+  const f = fixture(t), store = f.make(), data = Buffer.from('bytes');
+  const s = store.init('c_fixture', f.input('input.bin', [data]), f.dir, 2 ** 32);
+  const open = fs.promises.open;
+  let calls = 0, closed = false;
+  fs.promises.open = async (...args) => {
+    const handle = await open(...args);
+    return {
+      truncate: (...args) => handle.truncate(...args),
+      write: async () => { if (++calls > 1) throw new Error('test stopped repeated zero writes'); return { bytesWritten: 0 }; },
+      close: async () => { closed = true; await handle.close(); },
+    };
+  };
+  try { await assert.rejects(store.chunk(s, 0, Readable.from(data)), /write did not advance/i); }
+  finally { fs.promises.open = open; }
+  assert.equal(calls, 1); assert.equal(closed, true); assert.equal(store.busy.size, 0); assert.equal(s.offset, 0);
+  await store.chunk(s, 0, Readable.from(data));
+  assert.equal(s.offset, data.length);
 });
 
 test('chunk initialization failure closes its file and releases the upload lock', async t => {

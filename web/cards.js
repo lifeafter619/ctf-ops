@@ -66,7 +66,7 @@ function buildCard(c) {
   grip.title = '拖动调整顺序（聚焦后可用方向键）'; grip.setAttribute('aria-label', '调整题目顺序');
   const fold = el('button', 'iconbtn', ''); fold.name = 'fold';
   const edit = el('button', 'iconbtn det', '详情'); edit.title = '展开/收起详情';
-  edit.setAttribute('aria-label', '展开或收起题目详情');
+  edit.setAttribute('aria-label', '展开或收起题目详情'); edit.setAttribute('aria-expanded', 'false');
   const del = el('button', 'iconbtn danger', '删除'); del.title = '删除题目';
   const archive = el('button', 'iconbtn', '归档'); archive.name = 'archive';
   del.setAttribute('aria-label', '删除题目');
@@ -99,11 +99,21 @@ function buildCard(c) {
   const disp = el('div', 'dispatchrow');
   disp.innerHTML = `<select class="vsel" aria-label="提示词变体"></select><select name="cmodel" aria-label="本题模型"></select><button class="btn acc" name="go">派发</button>`;
   const term = el('div', 'term');
-  term.innerHTML = `<div class="term-h"><button class="tg" aria-haspopup="dialog" aria-expanded="false" aria-controls="output-${c.id}">查看实时输出</button><span class="live"></span><a name="download-log" download>下载日志</a></div><dialog class="output-dialog" id="output-${c.id}" aria-labelledby="output-title-${c.id}"><div class="output-head"><h2 id="output-title-${c.id}"></h2><button class="x" name="close-output" aria-label="关闭实时输出" autofocus>✕</button></div><div class="term-body" id="term-${c.id}" tabindex="0" aria-label="本题实时输出"></div></dialog>`;
+  term.innerHTML = `<div class="term-h"><button class="tg" aria-haspopup="dialog" aria-expanded="false" aria-controls="output-${c.id}">查看实时输出</button><span class="live"></span><a name="download-log" download>下载日志</a></div><dialog class="output-dialog" id="output-${c.id}" aria-labelledby="output-title-${c.id}"><div class="output-head"><h2 id="output-title-${c.id}"></h2><button class="tbtn" name="copy-output" title="复制当前显示的全部输出">复制输出</button><button class="tbtn" name="scroll-output" title="滚动到底部并跟随最新输出">跳到底部</button><button class="x" name="close-output" aria-label="关闭实时输出" autofocus>✕</button></div><div class="term-body" id="term-${c.id}" tabindex="0" aria-label="本题实时输出"></div></dialog>`;
   const logWarning = el('div', 'log-warning'); logWarning.hidden = true; logWarning.setAttribute('role', 'status');
   term.querySelector('[name=download-log]').onclick = e => e.stopPropagation();
   const outputDialog = term.querySelector('dialog');
   term.querySelector('[name=close-output]').onclick = () => outputDialog.close();
+  term.querySelector('[name=copy-output]').onclick = () => {
+    const text = term.querySelector('.term-body').innerText.trim();
+    if (!text) { toast('暂无可复制的输出'); return; }
+    copyWithToast(text, '实时输出');
+  };
+  term.querySelector('[name=scroll-output]').onclick = () => {
+    const box = term.querySelector('.term-body');
+    ensureTerm(c).follow = true;
+    box.scrollTop = box.scrollHeight;
+  };
   outputDialog.onclose = () => {
     if (outputDialog.open) return;
     const t = ensureTerm(c); t.open = false;
@@ -186,12 +196,17 @@ function buildCard(c) {
   const dropzone = detail.querySelector('.dropzone');
   dropzone.tabIndex = 0; dropzone.setAttribute('role', 'button'); dropzone.setAttribute('aria-label', '选择本题附件');
   dropzone.onkeydown = e => { if ((e.key === 'Enter' || e.key === ' ') && !e.ctrlKey && !e.metaKey && !e.altKey) { e.preventDefault(); dropzone.click(); } };
-  edit.onclick = () => { detail.style.display = detail.style.display === 'none' ? '' : 'none'; };
+  edit.onclick = () => {
+    const open = detail.style.display === 'none';
+    detail.style.display = open ? '' : 'none';
+    edit.setAttribute('aria-expanded', String(open));
+    edit.classList.toggle('on', open);
+  };
   archive.onclick = () => runAction(archive, () => archiveChallenges({ id: c.id }, !c.archived)).finally(() => refreshCardShell(c));
   del.onclick = () => runAction(del, async () => {
     if (!confirm(`删除题目「${c.title}」？`)) return;
-    // 第二个确认决定是否连同磁盘目录一起删除；取消则保留目录（保留后无法用同名题名重新进入）
-    const purgeDir = confirm(`是否同时删除磁盘目录 tasks/${c.dir}/？\n该目录包含附件、会话日志与 Agent 工件，删除后不可恢复。\n选择「取消」则保留该目录，但保留后无法再用同名题名重新进入该题。`);
+    // 第二个确认决定是否连同磁盘目录一起删除；取消则保留目录
+    const purgeDir = confirm(`是否同时删除磁盘目录 ${c.projectPath || ('tasks/' + c.dir)}？\n该目录包含附件、会话日志与 Agent 工件，删除后不可恢复。\n选择「取消」将保留该目录。`);
     await api('DELETE', '/api/challenges/' + c.id + (purgeDir ? '?purgeDir=1' : '')); await fetchState(true);
   });
   disp.querySelector('[name=go]').onclick = () => doDispatch(c);
@@ -310,7 +325,7 @@ function saveModelOverride(c, card) {
     if (demoModelIndex(selection) >= 0) demoModelSelections.set(c.id, selection); else demoModelSelections.delete(c.id);
     syncCards(); return;
   }
-  saveField(c, { model: value ? { ...JSON.parse(value), reasoningLevel } : null });
+  saveField(c, { model: value ? modelWithReasoning(JSON.parse(value), reasoningLevel) : null });
 }
 async function uploadFiles(c, files) {
   const batch = Array.from(files).filter(Boolean); if (!batch.length) return;
@@ -553,7 +568,7 @@ function refreshCardShell(c) {
   const exCfgs = ST.config.executors || [];
   const curEx = editedValue(c, 'executor', c.executor || 'local');
   const unavailable = curEx !== 'local' && !exCfgs.some(e => e.id === curEx);
-  const exOptions = JSON.stringify([curEx, ...exCfgs.map(e => [e.id, e.engines])]);
+  const exOptions = JSON.stringify([workspaceLabel(), curEx, ...exCfgs.map(e => [e.id, e.engines])]);
   if (exSel.dataset.options !== exOptions) {
     exSel.dataset.options = exOptions;
     exSel.innerHTML = projectOptions() + (unavailable ? `<option value="${esc(curEx)}" disabled>${esc(curEx)}（已暂停或不可用）</option>` : '');
@@ -577,6 +592,10 @@ function refreshCardShell(c) {
   });
   const projectPath = card.querySelector('.project-path');
   projectPath.textContent = [c.projectPath ? '题目录：' + c.projectPath : '', continuationBlocked(c)].filter(Boolean).join(' · ');
+  if (c.projectPath) {
+    projectPath.title = '点击复制题目录路径：' + c.projectPath;
+    projectPath.onclick = () => copyWithToast(c.projectPath, '题目录路径');
+  } else { projectPath.title = ''; projectPath.onclick = null; }
   // 自定义字段
   const b = ST.boards.find(x => x.id === c.boardId);
   const xf = detail.querySelector('.xflds');
@@ -731,6 +750,8 @@ function refreshCardShell(c) {
   const send = card.querySelector('[name=send]');
   send.title = shortcuts().feed;
   send.disabled = feedInp.disabled || !!card._feeding; send.textContent = card._feeding ? '发送中…' : running ? '中断并发送' : '发送';
+  const pivot = card.querySelector('[name=pivot]');
+  if (pivot) pivot.disabled = feedInp.disabled || !!card._feeding;
 
   // 终端摘要行
   const t = terms.get(c.id);
@@ -876,6 +897,10 @@ async function submitFollowupAction(c, action, card) {
 }
 
 const modelKey = m => m ? JSON.stringify({ providerId: m.providerId, modelId: m.modelId }) : '';
+function modelWithReasoning(model, preferred = 'high') {
+  const levels = MODELS.find(p => p.providerId === model.providerId)?.reasoningLevels?.[model.modelId];
+  return { ...model, reasoningLevel: levels?.length && !levels.includes(preferred) ? levels[0] : preferred };
+}
 function fillReasoningSelect(select, model) {
   const level = model?.reasoningLevel || 'high';
   const supported = MODELS.find(p => p.providerId === model?.providerId)?.reasoningLevels?.[model?.modelId];

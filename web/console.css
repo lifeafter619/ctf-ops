@@ -17,7 +17,7 @@
   :root:not([data-theme="light"]){
     --bg0:#09090b; --bg1:#121214; --bg2:#0c0c0e; --bg3:#1c1c1f;
     --line:#26262a; --line2:#3a3a40;
-    --tx:#fafafa; --dim:#a1a1aa; --faint:#8e8e98;
+    --tx:#fafafa; --dim:#b4b4be; --faint:#9a9aa6;
     --acc:#fafafa; --acc-ink:#09090b; --focus:#60a5fa; --ring:rgba(96,165,250,.28);
     --c-draft:#71717a; --c-queued:#f59e0b; --c-running:#3b82f6; --c-idle:#a1a1aa; --c-review:#fb923c;
     --c-solved:#22c55e; --c-failed:#f87171; --c-interrupted:#f87171;
@@ -29,7 +29,7 @@
 :root[data-theme="dark"]{
   --bg0:#09090b; --bg1:#121214; --bg2:#0c0c0e; --bg3:#1c1c1f;
   --line:#26262a; --line2:#3a3a40;
-  --tx:#fafafa; --dim:#a1a1aa; --faint:#8e8e98;
+  --tx:#fafafa; --dim:#b4b4be; --faint:#9a9aa6;
   --acc:#fafafa; --acc-ink:#09090b; --focus:#60a5fa; --ring:rgba(96,165,250,.28);
   --c-draft:#71717a; --c-queued:#f59e0b; --c-running:#3b82f6; --c-idle:#a1a1aa; --c-review:#fb923c;
   --c-solved:#22c55e; --c-failed:#f87171; --c-interrupted:#f87171;
@@ -45,9 +45,12 @@ body{background:var(--bg0);color:var(--tx);font:14px/1.5 var(--sans);overflow:hi
 button{font:inherit;color:inherit;background:none;border:0;cursor:pointer}
 input,textarea,select{font:inherit;color:var(--tx);background:var(--bg2);border:1px solid var(--line2);border-radius:6px;padding:6px 10px;outline:0;width:100%;min-width:0;min-height:34px}
 /* 所有下拉统一外观:去掉系统原生箭头,换成同一个自绘箭头(配合 #combo-pop 弹层) */
-select,.combo-input{appearance:none;-webkit-appearance:none;padding-right:30px;background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='11' height='11' viewBox='0 0 11 11'%3E%3Cpath d='M2 4l3.5 3.5L9 4' fill='none' stroke='%2371717a' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");background-repeat:no-repeat;background-position:right 9px center;background-size:11px 11px;cursor:pointer;text-overflow:ellipsis}
+select,.combo-input{appearance:none;-webkit-appearance:none;padding-right:28px;background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='11' height='11' viewBox='0 0 11 11'%3E%3Cpath d='M2 4l3.5 3.5L9 4' fill='none' stroke='%238e8e98' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");background-repeat:no-repeat;background-position:right 9px center;background-size:11px 11px;cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+select{height:34px;line-height:1.2}
+#composer .q-config select,#composer .q-config input,#task-tools select{font-size:14px}
+select::picker-icon{display:none}
 select:disabled,.combo-input:disabled{cursor:not-allowed;opacity:.6}
-select[multiple]{appearance:auto;-webkit-appearance:auto;background-image:none;padding-right:10px}
+select[multiple]{appearance:auto;-webkit-appearance:auto;height:auto;background-image:none;padding-right:10px}
 input:focus,textarea:focus,select:focus{border-color:var(--focus);box-shadow:0 0 0 3px var(--ring)}
 input[type="checkbox"]{width:16px;min-height:16px;accent-color:var(--tx);flex:none}
 .checkrow{display:flex;align-items:center;gap:8px;cursor:pointer}
@@ -71,9 +74,14 @@ code{font:11px var(--mono);background:var(--bg3);border:1px solid var(--line);bo
 #conn{display:flex;align-items:center;gap:7px;font-size:12px;color:var(--dim);white-space:nowrap}
 #srv-dot{width:8px;height:8px;border-radius:50%;background:var(--c-failed);flex:none}
 #srv-dot.ok{background:var(--c-solved)}
-#stats{display:flex;align-items:center;gap:16px;margin-left:auto;font-size:12px;color:var(--dim);white-space:nowrap}
-#stats b{font:600 13px var(--mono);color:var(--tx);margin-left:5px}
+#stats{display:flex;align-items:center;gap:8px;margin-left:auto;font-size:12px;color:var(--dim);white-space:nowrap}
+#stats .stat-pill{display:inline-flex;align-items:center;gap:4px;padding:3px 9px;min-height:30px;border-radius:999px;border:1px solid transparent;color:var(--dim);transition:background .15s,border-color .15s,color .15s}
+#stats .stat-pill:hover{background:var(--bg3);border-color:var(--line);color:var(--tx)}
+#stats .stat-pill.on{background:var(--bg3);border-color:var(--line2);color:var(--tx);font-weight:600}
+#stats b{font:600 13px var(--mono);color:var(--tx);margin-left:2px}
 #stats .s-run b{color:var(--c-running)} #stats .s-flag b{color:var(--c-solved)}
+#stats .s-attn{background:color-mix(in srgb,var(--c-review) 10%,var(--bg1));border-color:color-mix(in srgb,var(--c-review) 35%,transparent);color:var(--c-review);font-weight:600}
+#stats .s-attn b{color:var(--c-review)}
 .top-actions{display:flex;gap:6px;align-items:center}
 .tbtn{display:inline-flex;align-items:center;justify-content:center;gap:6px;border:1px solid var(--line);border-radius:6px;padding:4px 10px;min-height:32px;min-width:32px;color:var(--dim);background:var(--bg1);font-size:12.5px;white-space:nowrap}
 .tbtn:hover{color:var(--tx);border-color:var(--line2);background:var(--bg3)}
@@ -103,6 +111,7 @@ body.resizing{cursor:col-resize;user-select:none}
 #task-contest{width:180px;max-width:100%}
 #filter-count{font-size:12px;color:var(--faint);margin-left:auto;white-space:nowrap}
 #filter-empty,#tasks-empty{padding:48px 20px;color:var(--faint);text-align:center}
+.project-destination{font-size:12px;color:var(--dim);line-height:1.6;overflow-wrap:anywhere;white-space:pre-line}
 #boards{flex:1;min-height:0;overflow:auto;padding:16px 20px 28px;display:flex;flex-direction:column;gap:22px}
 
 /* ---------- 模式切换 · 理论题 ---------- */
@@ -146,28 +155,30 @@ body[data-mode="quiz"] .top-actions{margin-left:auto}
 }
 
 /* ---------- 录入台 ---------- */
-#composer{padding:18px 20px 28px;display:flex;flex-direction:column;gap:12px;margin:0 auto}
+#composer{padding:14px 18px 20px;display:flex;flex-direction:column;gap:10px;margin:0 auto}
 .cmp-h{display:flex;align-items:center;gap:10px}
 .cmp-h h2{font-size:15px;font-weight:700}
 .cmp-h .checkrow{margin-left:auto;font-size:12px;color:var(--dim)}
 .cat-chips{display:flex;flex-wrap:wrap;gap:6px}
 .cat-chips:empty::before{content:"没有可用题型，请在设置 → 题型中添加或显示";font-size:12px;color:var(--c-failed)}
-.cat-chips button,.contest-choices button{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--line2);border-radius:999px;padding:3px 10px 3px 12px;min-height:30px;font-size:13px;font-weight:600;color:var(--dim);background:var(--bg1)}
+.cat-chips button,.contest-choices button{display:inline-flex;align-items:center;gap:5px;border:1px solid var(--line2);border-radius:999px;padding:3px 8px 3px 10px;min-height:28px;font-size:12.5px;font-weight:600;color:var(--dim);background:var(--bg1)}
 .cat-chips button:hover,.contest-choices button:hover{color:var(--tx);border-color:var(--tx)}
 .cat-chips button[aria-checked="true"],.contest-choices button[aria-pressed="true"]{background:var(--acc);border-color:var(--acc);color:var(--acc-ink)}
 .cat-chips button[aria-checked="true"] kbd{color:inherit;border-color:currentColor;opacity:.6}
 .fld{display:flex;flex-direction:column;gap:4px;min-width:0}
 .fld>label{font-size:12px;font-weight:600;color:var(--dim);display:flex;align-items:baseline;gap:6px}
-#composer [name=title]{font-size:15px;font-weight:600;min-height:38px}
-#composer [name=desc]{min-height:118px}
-.q-row{display:flex;flex-direction:column;gap:12px}
+#composer [name=title]{font-size:15px;font-weight:600;min-height:36px}
+#composer [name=desc]{min-height:84px}
+#composer [name=hint]{min-height:34px}
+.q-row{display:flex;flex-direction:column;gap:10px}
 .q-row:empty{display:none}
-.dropzone{border:1.5px dashed var(--line2);border-radius:8px;color:var(--dim);font-size:13px;text-align:center;padding:16px 12px;cursor:pointer;background:var(--bg0)}
+.dropzone{border:1.5px dashed var(--line2);border-radius:8px;color:var(--dim);font-size:12.5px;text-align:center;padding:12px 10px;cursor:pointer;background:var(--bg0);transition:border-color .15s,color .15s,background .15s}
 .dropzone:hover{border-color:var(--tx);color:var(--tx)}
 .qcard.drag .dropzone,body.file-drag #composer .dropzone{border-style:solid;border-color:var(--focus);color:var(--focus);background:var(--ring)}
-.q-config{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px 10px;padding-top:12px;border-top:1px solid var(--line)}
+.q-config{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px 10px;padding-top:10px;border-top:1px solid var(--line)}
 .q-config .fld>label{font-weight:500}
-.q-actions{display:flex;gap:8px;position:sticky;bottom:0;z-index:1;margin:0 -20px;padding:10px 20px;background:var(--bg1);border-top:1px solid var(--line)}
+.q-config select,.q-config input{font-size:12.5px}
+.q-actions{display:flex;gap:8px;position:sticky;bottom:0;z-index:1;margin:0 -18px;padding:10px 18px;background:var(--bg1);border-top:1px solid var(--line)}
 .q-actions .btn{min-height:42px}
 .q-actions [name=start]{flex:1}
 .entry-tip{font-size:11.5px;color:var(--faint);line-height:1.7}
@@ -197,14 +208,17 @@ details.bulk[open] summary{margin-bottom:8px}
 .btn.red{border-color:color-mix(in srgb,var(--c-failed) 45%,transparent);background:var(--bg1);color:var(--c-failed);font-weight:500}
 .btn.red:hover:not(:disabled){background:color-mix(in srgb,var(--c-failed) 8%,var(--bg1))}
 .btn:disabled{opacity:.4;cursor:not-allowed}
-.iconbtn{color:var(--dim);font-size:12px;padding:3px 8px;border-radius:6px;min-height:28px;flex:none}
-.iconbtn:hover{color:var(--tx);background:var(--bg3)}
+.iconbtn{color:var(--dim);font-size:12px;padding:3px 8px;border-radius:6px;min-height:28px;flex:none;transition:background .12s,color .12s}
+.iconbtn:hover,.iconbtn.on{color:var(--tx);background:var(--bg3)}
+.iconbtn.on{font-weight:600}
 .iconbtn.danger:hover{color:var(--c-failed)}
 .x{color:var(--faint);padding:2px 6px;border-radius:4px;line-height:1.2}
 .x:hover{color:var(--c-failed);background:var(--bg3)}
 
 /* ---------- 题目卡片 ---------- */
-.card{position:relative;background:var(--bg1);border:1px solid var(--line);border-radius:10px;overflow:hidden;min-width:0;box-shadow:0 1px 2px rgba(0,0,0,.04)}
+.card{position:relative;background:var(--bg1);border:1px solid var(--line);border-radius:10px;overflow:hidden;min-width:0;box-shadow:0 1px 2px rgba(0,0,0,.04);transition:border-color .15s,box-shadow .15s}
+.card:hover{border-color:var(--line2);box-shadow:0 3px 10px rgba(0,0,0,.06)}
+.card[data-status="solved"]{border-color:color-mix(in srgb,var(--c-solved) 38%,var(--line))}
 /* 屏幕外的卡片跳过排版与绘制:题目多时刷新/滚动开销只随可见卡片数增长 */
 .card{content-visibility:auto;contain-intrinsic-size:auto 220px}
 .card::before{content:"";position:absolute;inset:0 auto 0 0;width:3px;background:var(--st,transparent)}
@@ -230,13 +244,14 @@ details.bulk[open] summary{margin-bottom:8px}
 .card-h .ttl input:hover{border-color:var(--line)}
 .card-h .ttl input:focus{background:var(--bg2);border-color:var(--focus)}
 .contest-label{display:block;color:var(--faint);font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.chip{display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--dim);white-space:nowrap}
-.chip .dot{width:8px;height:8px;border-radius:50%;background:var(--c-draft);flex:none}
-.chip.queued .dot{background:var(--c-queued)} .chip.idle .dot{background:var(--c-idle)}
-.chip.running .dot{background:var(--c-running);animation:pulse 1.6s ease-in-out infinite}
-.chip.review{color:var(--c-review);font-weight:700} .chip.review .dot{background:var(--c-review)}
-.chip.solved .dot{background:var(--c-solved)}
-.chip.failed .dot,.chip.interrupted .dot{background:var(--c-failed)}
+.chip{display:inline-flex;align-items:center;gap:5px;font-size:11.5px;font-weight:600;color:var(--dim);background:var(--bg3);border-radius:999px;padding:2px 8px;white-space:nowrap}
+.chip .dot{width:7px;height:7px;border-radius:50%;background:var(--c-draft);flex:none}
+.chip.queued{color:var(--c-queued);background:color-mix(in srgb,var(--c-queued) 11%,var(--bg1))} .chip.queued .dot{background:var(--c-queued)}
+.chip.idle .dot{background:var(--c-idle)}
+.chip.running{color:var(--c-running);background:color-mix(in srgb,var(--c-running) 11%,var(--bg1))} .chip.running .dot{background:var(--c-running);animation:pulse 1.6s ease-in-out infinite}
+.chip.review{color:var(--c-review);background:color-mix(in srgb,var(--c-review) 12%,var(--bg1));font-weight:700} .chip.review .dot{background:var(--c-review)}
+.chip.solved{color:var(--c-solved);background:color-mix(in srgb,var(--c-solved) 11%,var(--bg1))} .chip.solved .dot{background:var(--c-solved)}
+.chip.failed,.chip.interrupted{color:var(--c-failed);background:color-mix(in srgb,var(--c-failed) 10%,var(--bg1))} .chip.failed .dot,.chip.interrupted .dot{background:var(--c-failed)}
 @keyframes pulse{50%{opacity:.25}}
 .solve-timer{font:12px var(--mono);color:var(--faint);font-variant-numeric:tabular-nums;white-space:nowrap}
 .flagbar{margin:10px 12px 0 14px;background:var(--flag);color:var(--flag-ink);border-radius:6px;padding:7px 10px;font:600 13px var(--mono);cursor:copy;display:flex;gap:10px;align-items:center;word-break:break-all}
@@ -253,12 +268,13 @@ details.bulk[open] summary{margin-bottom:8px}
 .action-status{display:flex;flex-wrap:wrap;gap:6px;align-items:center;font-size:12px;color:var(--dim);margin:8px 12px 0 14px;overflow-wrap:anywhere}
 .action-status:empty{display:none}
 .action-status .btn{min-height:28px;padding:2px 10px;font-size:12px}
-.card-b{padding:10px 12px 12px 14px;display:flex;flex-direction:column;gap:10px}
-.proj{display:grid;grid-template-columns:auto minmax(0,1fr);gap:4px 8px;align-items:center}
-.proj>label{font-size:12px;color:var(--faint);font-weight:500}
-.proj .project-path{grid-column:1/-1;font:11px var(--mono);color:var(--faint);overflow-wrap:anywhere}
+.card-b{padding:8px 12px 12px 14px;display:flex;flex-direction:column;gap:8px}
+.proj{display:grid;grid-template-columns:auto minmax(0,1fr);gap:3px 8px;align-items:center}
+.proj>label{font-size:12px;color:var(--dim);font-weight:500}
+.proj .project-path{grid-column:1/-1;font:11px var(--mono);color:var(--faint);overflow-wrap:anywhere;cursor:copy;border-radius:4px;padding:1px 4px;margin:0 -4px;transition:background .12s,color .12s}
+.proj .project-path:hover{background:var(--bg3);color:var(--dim)}
 .proj .project-path:empty{display:none}
-.proj select{min-height:30px;padding:3px 8px;font-size:12.5px}
+.proj select{height:30px;min-height:30px;padding:3px 28px 3px 8px;font-size:12.5px}
 .row3{display:flex;gap:6px;align-items:center}
 .row3>*{min-width:0;flex:1}
 .row3>.btn{flex:none}
@@ -362,7 +378,7 @@ details.adv summary:hover,details.tline summary:hover{color:var(--tx)}
 #drawer .d-tabs button.on{background:var(--bg3);color:var(--tx);font-weight:700}
 #drawer .d-b{flex:1;overflow-y:auto;padding:16px 18px;display:flex;flex-direction:column;gap:14px}
 .d-content{display:flex;flex-direction:column;gap:14px}
-#drawer-backdrop{position:fixed;inset:0;background:rgba(0,0,0,.3);z-index:39}
+#drawer-backdrop{position:fixed;inset:0;background:rgba(0,0,0,.45);backdrop-filter:blur(2px);z-index:39}
 
 /* ---------- 统一下拉弹层(#combo-pop) ---------- */
 .combo-pop{position:fixed;z-index:45;background:var(--bg1);border:1px solid var(--line2);border-radius:10px;box-shadow:0 12px 32px #0003;padding:6px;display:flex;flex-direction:column;gap:5px;max-height:min(380px,62vh)}
@@ -449,7 +465,7 @@ details.adv summary:hover,details.tline summary:hover{color:var(--tx)}
   #boards{padding:12px}
   #task-tools{padding:10px 12px}
   #task-search{max-width:none;flex-basis:100%}
-  input,textarea,select{font-size:16px}
+  input,textarea,select,#composer .q-config select,#composer .q-config input,#task-tools select{font-size:16px}
   .btn,.tbtn,.iconbtn,.x,.cat-chips button,.contest-choices button,.proj select{min-height:44px}
   .tbtn,.x{min-width:44px}
   .q-config{grid-template-columns:minmax(0,1fr)}
@@ -458,7 +474,7 @@ details.adv summary:hover,details.tline summary:hover{color:var(--tx)}
 }
 @media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
 /* Linux assignments use checkboxes so multiple hosts remain accessible without a custom multiselect. */
-.linux-selection { margin: 8px 0; min-width: 0; font-size: 12px; }
+.linux-selection { margin: 2px 0; min-width: 0; font-size: 12px; color: var(--dim); }
 .linux-selection summary { cursor: pointer; overflow-wrap: anywhere; }
 .linux-options { display: grid; gap: 8px; padding: 10px 0; }
 .linux-options label { display: flex; align-items: center; gap: 8px; overflow-wrap: anywhere; }

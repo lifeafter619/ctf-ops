@@ -7,6 +7,10 @@ output/
 .playwright-mcp/
 .zcode-share/
 .zcode/
+.launch/
+*.local.cmd
+*.local.ps1
+start-local.*
 __pycache__/
 exports/
 node_modules/

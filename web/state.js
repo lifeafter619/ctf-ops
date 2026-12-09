@@ -67,6 +67,7 @@ async function loadState(revision) {
     const position = new Map((ST?.challenges || []).map((c, i) => [c.id, i]));
     next.challenges.sort((a, b) => (position.get(a.id) ?? 1e9) - (position.get(b.id) ?? 1e9));
   }
+  if (ST && settingsRevision > revision) next.config = ST.config;
   const quizConfigChanged = JSON.stringify(ST?.config.demo) !== JSON.stringify(next.config.demo)
     || next.config.demo?.enabled && JSON.stringify(ST?.config.defaultModel) !== JSON.stringify(next.config.defaultModel);
   if (JSON.stringify(ST?.config.demo) !== JSON.stringify(next.config.demo)) {
@@ -112,6 +113,8 @@ function updateStats() {
   $('#st-total').textContent = total;
   $('#st-run').textContent = running;
   $('#st-solved').textContent = solved;
+  const attnBtn = $('#st-attn-btn');
+  if (attnBtn) { $('#st-attn').textContent = attention; attnBtn.hidden = !attention; }
   $('#workspace-count').textContent = total;
   // 操作者多在 CTF 平台标签页:待确认、意外中断、等待权限的题数挂到标签标题,切走也能看到
   const title = ST.config.demo?.enabled ? ST.config.demo.title : '';
@@ -226,8 +229,12 @@ function applyTaskFilters() {
   $('#filter-count').textContent = '显示 ' + shown + ' / ' + totalInView;
   $('#filter-empty').hidden = !filtering || shown > 0;
   $('#tasks-empty').hidden = filtering || shown > 0;
-  $('#tasks-empty').textContent = archived ? '还没有归档题目' : '还没有当前题目 · 在左侧粘贴题名开始';
+  $('#tasks-empty').textContent = archived ? '还没有归档题目' : '还没有当前题目 · 在「新建题目」中粘贴题名开始';
   $('#filter-clear').disabled = !filtering;
+  document.querySelectorAll('#stats [data-stat-filter]').forEach(button => {
+    const want = button.dataset.statFilter;
+    button.classList.toggle('on', !archived && (want ? status === want : !status && !filtering));
+  });
   const group = $('#contest-archive'), contest = selectedContest();
   group.hidden = !contest;
   group.textContent = archived ? '恢复整场比赛' : '归档整场比赛';
@@ -238,6 +245,15 @@ function applyTaskFilters() {
 $('#task-search').oninput = $('#task-status').onchange = applyTaskFilters;
 $('#task-view').onchange = $('#task-contest').onchange = applyTaskFilters;
 $('#filter-clear').onclick = () => { $('#task-search').value = ''; $('#task-status').value = ''; $('#task-contest').value = ''; applyTaskFilters(); };
+document.querySelectorAll('#stats [data-stat-filter]').forEach(button => {
+  button.onclick = () => {
+    const want = button.dataset.statFilter;
+    $('#task-view').value = 'active';
+    $('#task-status').value = $('#task-status').value === want ? '' : want;
+    setWorkspace('work');
+    applyTaskFilters();
+  };
+});
 $('#contest-archive').onclick = () => runAction($('#contest-archive'), async () => {
   const contest = selectedContest(); if (!contest) return;
   await archiveChallenges({ contest }, $('#task-view').value !== 'archived');
@@ -281,8 +297,12 @@ function droppedFiles(transfer) {
   }
   return Array.from(transfer?.files || []);
 }
+function workspaceLabel() {
+  const raw = String(ST?.config?.workspace || '').replace(/[\\/]+$/, '');
+  return raw.split(/[\\/]/).pop() || '本机项目';
+}
 function projectOptions() {
-  return '<option value="local">local-ctf（本机 zcode）</option>' + (ST.config.executors || []).map(e =>
+  return `<option value="local">${esc(workspaceLabel())}（本机 zcode）</option>` + (ST.config.executors || []).map(e =>
     `<option value="${esc(e.id)}">${esc(e.id)}（远程 ${esc(e.engines.join('/'))}）</option>`).join('');
 }
 

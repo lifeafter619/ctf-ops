@@ -1400,6 +1400,53 @@ function indexFixture(app) {
   return db;
 }
 
+test('HEAD event stream ends without registering a subscriber', async t => {
+  const app = harness(t);
+  await new Promise(resolve => app.server.listen(0, '127.0.0.1', resolve));
+  await new Promise((resolve, reject) => {
+    const req = http.request({ host: '127.0.0.1', port: app.server.address().port, method: 'HEAD', path: '/api/stream',
+      headers: { Authorization: 'Bearer ' + app.store.config.token } }, res => {
+      assert.equal(res.statusCode, 200);
+      res.on('end', resolve); res.resume();
+    });
+    req.on('error', reject);
+    req.setTimeout(500, () => req.destroy(new Error('HEAD stream did not end')));
+    req.end();
+  });
+  assert.equal(app.sseClients.size, 0);
+});
+
+test('output retries short reads without padding text or skipping bytes', async t => {
+  let reads = 0;
+  const app = harness(t, { fs: { ...fs, readSync(fd, buffer, offset, length, position) {
+    reads++;
+    return fs.readSync(fd, buffer, offset, Math.min(2, length), position);
+  } } });
+  const c = app.add('short-output'), text = 'alpha🙂omega';
+  fs.writeFileSync(path.join(app.root, 'tasks', c.dir, 'session.log'), text);
+  const response = await api(app, 'GET', `/api/challenges/${c.id}/output?offset=0`);
+  assert.equal(response.status, 200);
+  assert.equal(response.body.text, text);
+  assert.equal(response.body.next, Buffer.byteLength(text));
+  assert.ok(reads > 1);
+});
+
+test('output handles a file truncated after stat without inventing bytes', async t => {
+  let truncate;
+  const app = harness(t, { fs: { ...fs, readSync(fd, buffer, offset, length, position) {
+    if (truncate) { fs.truncateSync(truncate, 2); truncate = null; }
+    return fs.readSync(fd, buffer, offset, length, position);
+  } } });
+  const c = app.add('truncated-output'), file = path.join(app.root, 'tasks', c.dir, 'session.log');
+  for (const offset of [0, 8]) {
+    fs.writeFileSync(file, 'abcdefghijkl'); truncate = file;
+    const response = await api(app, 'GET', `/api/challenges/${c.id}/output?offset=${offset}`);
+    assert.equal(response.status, 200);
+    assert.equal(response.body.text, offset ? '' : 'ab');
+    assert.equal(response.body.size, 2); assert.equal(response.body.next, 2); assert.equal(response.body.eof, true);
+  }
+});
+
 async function api(app, method, pathname, body, token = app.store.config.token) {
   if (!app.server.listening) await new Promise(resolve => app.server.listen(0, '127.0.0.1', resolve));
   const port = app.server.address().port;
@@ -1414,7 +1461,8 @@ async function api(app, method, pathname, body, token = app.store.config.token) 
       if (res.headers['content-type']?.startsWith('text/event-stream')) { resolve({ status: res.statusCode }); req.destroy(); }
     });
     req.on('error', reject);
-    req.setTimeout(1500, () => req.destroy(new Error('request timed out')));
+    // Bound functional checks without treating hosted-runner startup or fixture I/O as a latency assertion.
+    req.setTimeout(10000, () => req.destroy(new Error(`${method} ${pathname} request timed out`)));
     req.end(typeof body === 'string' || Buffer.isBuffer(body) ? body : body === undefined ? undefined : JSON.stringify(body));
   });
 }
@@ -2617,6 +2665,17 @@ test('stream snapshots and deltas carry matching offsets and stream identity', a
   assert.equal(after.streamId, before.streamId);
 });
 
+test('saturated ring buffer compaction stays proportional to input', t => {
+  const app = harness(t), ring = new app.RingBuf(128 * 1024);
+  let flat = ring.flat, copied = 0;
+  Object.defineProperty(ring, 'flat', { get: () => flat, set: value => { flat = value; copied += value.length; } });
+  const chunk = 'x'.repeat(1024);
+  for (let i = 0; i < 4096; i++) ring.push(chunk);
+  assert.ok(copied <= ring.total * 3, `compacted ${copied} characters for ${ring.total} input characters`);
+  assert.ok(flat.length + ring.chunkLen <= ring.cap * 3, 'retained data stays bounded');
+  assert.equal(ring.tail(ring.cap * 2), 'x'.repeat(ring.cap * 2));
+});
+
 test('ring buffer offsets count discarded characters as well as retained characters', t => {
   const app = harness(t), ring = new app.RingBuf(4096);
   ring.push('x'.repeat(10000)); ring.push('tail');
@@ -3507,6 +3566,23 @@ test('task index metadata records the model actually dispatched in demo mode', t
     const row = db.prepare('SELECT meta_json FROM tasks WHERE task_id=?').get(c.sessionId);
     assert.equal(JSON.parse(row.meta_json).thoughtLevel, 'low');
   } finally { db.close(); }
+});
+
+test('config changes are durable before success and reject failed writes without changing runtime settings', async t => {
+  let fail = false;
+  const app = harness(t, { fs: { ...fs, writeFileSync(file, ...args) {
+    if (fail && path.basename(String(file)) === 'config.json.tmp') throw Object.assign(new Error('disk full'), { code: 'ENOSPC' });
+    return fs.writeFileSync(file, ...args);
+  } } });
+  const original = app.store.config.maxConcurrent;
+  fail = true;
+  const rejected = await api(app, 'PUT', '/api/config', { maxConcurrent: 7 });
+  assert.equal(rejected.status, 507);
+  assert.equal(app.store.config.maxConcurrent, original);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(app.root, 'data/config.json'), 'utf8')).maxConcurrent, original);
+  fail = false;
+  assert.equal((await api(app, 'PUT', '/api/config', { maxConcurrent: 7 })).status, 200);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(app.root, 'data/config.json'), 'utf8')).maxConcurrent, 7);
 });
 
 test('project workspace owns new challenge files and remains pinned across settings changes', async t => {
@@ -4932,7 +5008,8 @@ for (const ending of ['solved', 'stopped', 'process-death']) test(`periodic log 
 
 test('suspect channel catches flags split across streaming deltas', t => {
   const app = harness(t);
-  const win = app.makeFlagWindow('flag\\{[^}]+\\}');
+  // Test stream boundaries with the built-in rule; regex-check covers timed custom rules.
+  const win = app.makeFlagWindow(app.store.config.flagRegex);
   const flat = hits => [...hits].map(hit => hit.kind + ':' + hit.value);
   // 完整匹配恰好结束于增量末尾,再跨界拼接出新的 flag:两个都必须检出且只报一次
   // (vm 沙箱返回的对象原型与主 realm 不同,只能比较标量,不能对返回数组 deepEqual)
@@ -6649,9 +6726,11 @@ test('a flag window trimmed inside a token never reports the tail of that token 
   const filler = 'lorem ipsum dolor sit amet '.repeat(60); // > 1024 chars after each token
   const text = 'FLAG: flag{abcd_1234_real}\n' + filler + ' DASCTF{second_real_one} ' + filler + ' x.custom{third_value_ok} ' + filler;
   for (const size of [1, 2, 3, 5, 7, 4096]) {
-    const window = app.makeFlagWindow('flag\\{[^}\\s]{1,64}\\}', ['[a-z]+\\{[a-z_]+\\}'], true), values = [];
+    // Exercise thousands of stream boundaries with safe templates; regex-check covers timed custom-rule trimming.
+    const window = app.makeFlagWindow(app.store.config.flagRegex, ['custom{...}'], true), values = [];
     for (let i = 0; i < text.length; i += size) values.push(...window.feed(text.slice(i, i + size)).map(hit => hit.value));
-    assert.deepEqual([...new Set(values)].sort(), ['DASCTF{second_real_one}', 'custom{third_value_ok}', 'flag{abcd_1234_real}'], 'delta size ' + size);
+    const warnings = (await api(app, 'GET', '/api/state')).body.flagRegexWarnings;
+    assert.deepEqual([...new Set(values)].sort(), ['DASCTF{second_real_one}', 'custom{third_value_ok}', 'flag{abcd_1234_real}'], 'delta size ' + size + '; regex warnings: ' + JSON.stringify(warnings));
   }
   // A token that only completes after the window was trimmed is still found, and reset() forgets the trim.
   const window = app.makeFlagWindow('', [], true);

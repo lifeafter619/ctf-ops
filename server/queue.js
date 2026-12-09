@@ -215,8 +215,9 @@ function pump() {
       continue;
     }
     if (desktopBusy) continue;
-    if (exId === 'local' ? zc.down : (remoteExecutors.get(exId)?.down ?? true)) continue;
-    if (exId !== 'local' && ['unauthenticated', 'missing'].includes(remoteExecutors.get(exId).engineStatus[remoteExecutors.get(exId).engineOf(c)])) continue;
+    const remoteEx = exId === 'local' ? null : remoteExecutors.get(exId);
+    if (exId === 'local' ? zc.down : (remoteEx?.down ?? true) || (remoteEx.engineOf(c) === 'zcode' && zc.down)) continue;
+    if (remoteEx && ['unauthenticated', 'missing'].includes(remoteEx.engineStatus[remoteEx.engineOf(c)])) continue;
     if (starting.has(id)) continue; // Keep initialization entries in FIFO order until creation succeeds.
     if ((active.get(exId) || 0) >= slotsOf(c)) continue;
     startSession(c).catch(e => {

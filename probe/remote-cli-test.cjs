@@ -9,6 +9,25 @@ const { PassThrough } = require('node:stream');
 const root = path.resolve(__dirname, '..');
 const file = path.join(__dirname, 'remote-cli-probe.cjs');
 
+test('upload load probe requires an explicit configured remote executor', async () => {
+  const source = fs.readFileSync(path.join(__dirname, 'upload-load-check.cjs'), 'utf8');
+  const run = source.slice(source.indexOf('async function run()'), source.lastIndexOf('\nrun().catch'));
+  const executors = ['first', 'second'].map(id => ({ id, host: id + '.invalid', remoteRoot: '/fixture/' + id }));
+  for (const id of [undefined, '--max-size', 'missing', 'first', 'second']) {
+    let selected;
+    const expected = executors.find(ex => ex.id === id)?.id;
+    const app = { store: { config: {}, challenges: [] }, RemoteCliExecutor: class {
+      constructor(cfg) { selected = cfg.id; throw new Error('selection verified'); }
+    } };
+    await assert.rejects(vm.runInNewContext(run + '\nrun()', {
+      remote: true, process: { argv: ['node', 'upload-load-check.cjs', '--remote', ...(id ? [id] : [])] },
+      fs: { readFileSync: () => JSON.stringify({ executors }) }, path, root, assert, app,
+      lag: { disable() {} }, cleanup: [], owned: [], browser: null, ex: null, timer: null, clearInterval,
+    }), expected ? /selection verified/ : /--remote <executorId>|executor not found/);
+    assert.equal(selected, expected);
+  }
+});
+
 for (const mode of ['claude', 'codex', 'both', 'check']) test(`remote diagnostic checks the requested engines: ${mode}`, async () => {
   const engines = ['claude', 'codex', 'zcode'], commands = [], errors = [];
   const config = { executors: [{ id: 'fixture', user: 'fixture', host: 'fixture.invalid', engines, remoteRoot: '~/fixture' }] };

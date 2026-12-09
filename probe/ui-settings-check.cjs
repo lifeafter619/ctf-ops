@@ -146,6 +146,92 @@ module.exports = async page => {
     await current.locator('#d-body [name=shortcut-search]').click(); await current.keyboard.press('Control+Shift+f');
     check(await until(() => puts.at(-1)?.shortcuts?.search === 'Ctrl+Shift+F'), 'a recorded shortcut must save at once');
 
+    const overlapping = await current.evaluate(async () => {
+      const original = window.fetch, before = { ...ST.config };
+      let active = 0, maxActive = 0;
+      window.fetch = async (url, options) => {
+        if (url === '/api/state') return new Response(JSON.stringify(ST));
+        if (url !== '/api/config' || options?.method !== 'PUT') return original(url, options);
+        active++; maxActive = Math.max(maxActive, active);
+        const patch = JSON.parse(options.body);
+        await new Promise(resolve => setTimeout(resolve, patch.maxConcurrent === 7 ? 40 : 5));
+        active--;
+        return new Response('{"ok":true}');
+      };
+      try {
+        await Promise.all([saveSetting({ maxConcurrent: 7 }), saveSetting({ maxConcurrent: 8 })]);
+        const finalValue = ST.config.maxConcurrent;
+        ST.config.flagFormats = ['AAA{...}', 'BBB{...}'];
+        const section = renderFlagSection();
+        section.querySelector('[aria-label="删除格式 AAA{...}"]').click();
+        section.querySelector('[aria-label="删除格式 BBB{...}"]').click();
+        await new Promise(resolve => setTimeout(resolve, 80));
+        return { finalValue, maxActive, formats: ST.config.flagFormats };
+      } finally { window.fetch = original; ST.config = before; }
+    });
+    check(overlapping.maxActive === 1 && overlapping.finalValue === 8, 'overlapping setting saves must retain edit order');
+    check(overlapping.formats.length === 0, 'overlapping flag deletions must not restore a deleted format: ' + JSON.stringify(overlapping.formats));
+    await current.evaluate(() => fetchState(true));
+
+    const failedDelete = await current.evaluate(async () => {
+      const original = window.fetch, before = ST.config, confirmBefore = window.confirm;
+      const machine = { id: 'keep', host: 'fixture', user: 'ctf', engines: ['zcode'], remoteRoot: '/ctf', port: 22, maxSlots: 1 };
+      const body = document.createElement('div');
+      window.confirm = () => true;
+      window.fetch = (url, options) => url === '/api/config' && options?.method === 'PUT'
+        ? Promise.resolve(new Response('{"error":"disk full"}', { status: 507 })) : original(url, options);
+      try {
+        ST.config = { ...before, executors: [machine, { ...machine, id: 'second' }] };
+        renderConnTab(body);
+        body.querySelector('[name=del]').click();
+        await new Promise(resolve => setTimeout(resolve, 30));
+        return [...body.querySelectorAll('.exrow [name=id]')].map(input => input.value);
+      } finally { window.fetch = original; window.confirm = confirmBefore; ST.config = before; }
+    });
+    check(JSON.stringify(failedDelete) === '["keep","second"]', 'failed remote deletion must restore its row in place');
+    const deletionEdges = await current.evaluate(async () => {
+      const original = window.fetch, refresh = fetchState, before = ST.config, ask = window.confirm;
+      const body = document.createElement('div');
+      let committed = false, release;
+      const gate = new Promise(resolve => { release = resolve; });
+      window.confirm = () => true;
+      try {
+        ST.config = { ...before, executors: [] };
+        renderConnTab(body);
+        body.querySelector('[name=addex]').click(); body.querySelector('[name=addex]').click();
+        body.querySelector('[name=del]').click();
+        await new Promise(resolve => setTimeout(resolve, 20));
+        const blankRows = body.querySelectorAll('.exrow').length;
+        const machine = { id: 'saved', host: 'fixture', user: 'ctf', engines: ['zcode'], remoteRoot: '/ctf', port: 22, maxSlots: 1 };
+        ST.config = { ...before, executors: [machine, { ...machine, id: 'remaining' }] };
+        body.replaceChildren(); renderConnTab(body);
+        let invalidSaves = 0;
+        window.fetch = (url, options) => {
+          if (url !== '/api/config' || options?.method !== 'PUT') return original(url, options);
+          invalidSaves++; return Promise.resolve(new Response('{"error":"invalid port"}', { status: 400 }));
+        };
+        body.querySelectorAll('[name=port]')[1].value = '';
+        body.querySelector('[name=del]').click();
+        await new Promise(resolve => setTimeout(resolve, 20));
+        const invalidBlocked = invalidSaves === 0 && body.querySelector('[name=exnote]').textContent.includes('没填完');
+        body.querySelectorAll('[name=port]')[1].value = '22';
+        window.fetch = async (url, options) => {
+          if (url !== '/api/config' || options?.method !== 'PUT') return original(url, options);
+          await gate; committed = true; return new Response('{"ok":true}');
+        };
+        fetchState = async () => { throw new Error('refresh unavailable'); };
+        body.querySelector('[name=del]').click();
+        await new Promise(resolve => setTimeout(resolve, 10));
+        const locked = [...body.querySelectorAll('.exrow input')].every(input => input.disabled);
+        release(); await new Promise(resolve => setTimeout(resolve, 20));
+        return { blankRows, invalidBlocked, locked, committed, remaining: [...body.querySelectorAll('.exrow [name=id]')].map(input => input.value) };
+      } finally { release(); window.fetch = original; fetchState = refresh; ST.config = before; window.confirm = ask; }
+    });
+    check(deletionEdges.blankRows === 1, 'an unsaved blank remote row can be removed while another is incomplete');
+    check(deletionEdges.invalidBlocked, 'remote deletion must validate the remaining ports while controls are disabled');
+    check(deletionEdges.locked, 'remote controls pause during deletion so a later save cannot bypass rollback');
+    check(deletionEdges.committed && JSON.stringify(deletionEdges.remaining) === '["remaining"]', 'refresh failure must not reverse a committed remote deletion');
+
     // ---- 每页一句说明,且没有任何保存按钮 ----
     const out = path.join(__dirname, '..', 'output', 'playwright'); fs.mkdirSync(out, { recursive: true });
     const intros = [], saveButtons = [];
