@@ -35,6 +35,42 @@ test('verified chunks survive restart, retry acknowledgement and interrupted tai
   await store.install(s, final); // Lost response after rename must remain recoverable.
   store.finish(s); assert.equal(store.pending('c_fixture').length, 0);
 });
+test('install verifies chunk boundaries independently of disk read sizes', async t => {
+  const f = fixture(t), store = f.make(), first = Buffer.alloc(f.chunk, 11), last = Buffer.from('tail');
+  const s = store.init('c_fixture', f.input('input.bin', [first, last]), f.dir, 2 ** 32);
+  await store.chunk(s, 0, Readable.from(first));
+  await store.chunk(s, first.length, Readable.from(last));
+  const read = fs.createReadStream;
+  t.mock.method(fs, 'createReadStream', (file, options) => read(file, { ...options, highWaterMark: 1024 * 1024 - 1 }));
+  const final = path.join(f.dir, s.name);
+  await store.install(s, final);
+  assert.equal(s.sha256, hash(Buffer.concat([first, last])));
+  assert.equal(hash(fs.readFileSync(final)), s.sha256);
+});
+
+test('invalid checksum types do not create an unfinished upload', t => {
+  const f = fixture(t), store = f.make(), input = f.input('input.bin', [Buffer.from('one')]);
+  input.hashes = [input.hashes];
+  assert.throws(() => store.init('c_fixture', input, f.dir, 100), error => error.status === 400);
+  assert.deepEqual(store.pending('c_fixture'), []);
+});
+
+test('an older receipt with a wrapped checksum can still be resumed after restart', async t => {
+  const f = fixture(t), store = f.make(), data = Buffer.from('one');
+  const input = f.input('input.bin', [data]), owner = 'c_fixture', hashes = [input.hashes];
+  const id = hash(JSON.stringify([owner, input.name, input.size, hashes]));
+  store.load();
+  const receipt = { ...input, owner, dir: f.dir, id, hashes, offset: 0 };
+  store.persist(receipt);
+  fs.writeFileSync(store.part(receipt), '');
+  const reopened = f.make(), s = reopened.init(owner, input, f.dir, 100);
+  assert.equal(s.id, id, 'reselecting the original file reuses its staged bytes');
+  await reopened.chunk(s, 0, Readable.from(data));
+  await reopened.install(s, path.join(f.dir, s.name));
+  reopened.finish(s);
+  assert.deepEqual(reopened.pending(owner), []);
+});
+
 test('corrupt chunks preserve old bytes and same-name content requires explicit cancel', async t => {
   const f = fixture(t), store = f.make(), final = path.join(f.dir, 'input.bin'); fs.writeFileSync(final, 'old');
   const s = store.init('c_fixture', f.input('input.bin', [Buffer.from('new')]), f.dir, 2 ** 32);

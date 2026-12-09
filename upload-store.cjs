@@ -27,6 +27,8 @@ class UploadStore {
       const file = path.join(this.root, name); regular(file);
       const s = JSON.parse(fs.readFileSync(file, 'utf8'));
       if (s.id + '.json' !== name || !/^c_[a-z0-9_]+$/.test(s.owner) || !path.isAbsolute(s.dir)) throw error(500, 'Invalid saved upload');
+      // Older clients could persist a digest wrapped in a singleton array.
+      if (Array.isArray(s.hashes) && s.hashes.some(Array.isArray)) s.hashes = s.hashes.map(h => Array.isArray(h) ? String(h) : h);
       this.validate(s, Number.MAX_SAFE_INTEGER);
       if (!Number.isSafeInteger(s.offset) || s.offset < 0 || s.offset > s.size || (s.offset !== s.size && s.offset % CHUNK_SIZE)) throw error(500, 'Invalid upload offset');
       sessions.set(s.id, s);
@@ -36,7 +38,7 @@ class UploadStore {
   validate(input, limit) {
     if (!input || typeof input.name !== 'string' || !input.name || input.name.length > 120 || /[\\/\x00]/.test(input.name) || ['.', '..'].includes(input.name)) throw error(400, 'Invalid upload name');
     if (!Number.isSafeInteger(input.size) || input.size < 0 || input.size > limit) throw error(413, 'Attachment exceeds size limit');
-    if (!Array.isArray(input.hashes) || input.hashes.length !== Math.ceil(input.size / CHUNK_SIZE) || input.hashes.length > 8192 || input.hashes.some(h => !/^[a-f0-9]{64}$/.test(h))) throw error(400, 'Invalid chunk checksums');
+    if (!Array.isArray(input.hashes) || input.hashes.length !== Math.ceil(input.size / CHUNK_SIZE) || input.hashes.length > 8192 || input.hashes.some(h => typeof h !== 'string' || !/^[a-f0-9]{64}$/.test(h))) throw error(400, 'Invalid chunk checksums');
   }
   part(s) { return path.join(s.dir, '.upload-' + s.id + '.part'); }
   persist(s) {
@@ -57,9 +59,11 @@ class UploadStore {
   }
   init(owner, input, dir, limit) {
     this.load(); this.validate(input, limit);
-    if ([...this.sessions.values()].some(s => s.owner === owner && s.name.toLowerCase() === input.name.toLowerCase() && this.active(s.id))) throw error(409, 'Same filename has an active upload');
+    const sameName = [...this.sessions.values()].filter(s => s.owner === owner && s.name.toLowerCase() === input.name.toLowerCase());
+    if (sameName.some(s => this.active(s.id))) throw error(409, 'Same filename has an active upload');
     const id = digest(JSON.stringify([owner, input.name.toLowerCase(), input.size, input.hashes]));
-    const prior = this.sessions.get(id);
+    // After normalizing legacy hashes, keep the ID used by the existing staging file.
+    const prior = this.sessions.get(id) || sameName.find(s => !s.cancelled && s.size === input.size && s.hashes.every((h, i) => h === input.hashes[i]));
     if (prior) {
       if (!prior.done && prior.dir !== dir) throw error(409, 'Upload directory changed');
       if (!prior.done) {
@@ -140,10 +144,15 @@ class UploadStore {
       let index = 0, chunkHash = crypto.createHash('sha256'), bytes = 0;
       for await (const data of fs.createReadStream(source, { highWaterMark: 1024 * 1024 })) {
         if (hash) hash.update(data);
-        chunkHash.update(data); bytes += data.length;
-        if (bytes % CHUNK_SIZE === 0 || bytes === s.size) {
-          if (chunkHash.digest('hex') !== s.hashes[index++]) throw error(422, 'Stored upload checksum mismatch');
-          chunkHash = crypto.createHash('sha256');
+        for (let start = 0; start < data.length;) {
+          const length = Math.min(data.length - start, CHUNK_SIZE - bytes % CHUNK_SIZE);
+          chunkHash.update(data.subarray(start, start + length));
+          start += length;
+          bytes += length;
+          if (bytes % CHUNK_SIZE === 0 || bytes === s.size) {
+            if (chunkHash.digest('hex') !== s.hashes[index++]) throw error(422, 'Stored upload checksum mismatch');
+            chunkHash = crypto.createHash('sha256');
+          }
         }
       }
       if (bytes !== s.size || index !== s.hashes.length) throw error(422, 'Stored upload incomplete during checksum verification');
