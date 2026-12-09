@@ -237,19 +237,23 @@ function renderBoardTab(body) {
 /* ---- 设置通用 ---- */
 const tabIntro = html => el('div', 'tab-intro', html);
 // 设置项一律改完即存,不用找保存按钮;反馈放在抽屉标题旁:连改几项不会叠出一排 toast 挡住设置
-let savedNoteTimer = 0;
+let savedNoteTimer = 0, settingsRevision = 0, settingsSaves = Promise.resolve();
 function savedNote(message = '已保存') {
   $('#drawer-saved').textContent = '✓ ' + message;
   clearTimeout(savedNoteTimer); savedNoteTimer = setTimeout(() => { $('#drawer-saved').textContent = ''; }, 2500);
 }
-async function saveSetting(patch, message = '已保存') {
-  try {
-    await api('PUT', '/api/config', patch); Object.assign(ST.config, patch); fetchStateSoon();
-    if (quizMode() && (patch.demo || ST.config.demo?.enabled && patch.defaultModel)) loadQuiz();
-    savedNote(message);
-    return true;
-  }
-  catch (error) { toast(error.message, 'err'); return false; }
+function saveSetting(change, message = '已保存') {
+  return settingsSaves = settingsSaves.then(async () => {
+    try {
+      const patch = typeof change === 'function' ? change(ST.config) : change;
+      await api('PUT', '/api/config', patch);
+      Object.assign(ST.config, patch); settingsRevision = ++liveRevision; fetchStateSoon();
+      if (quizMode() && (patch.demo || ST.config.demo?.enabled && patch.defaultModel)) loadQuiz();
+      savedNote(message);
+      return true;
+    }
+    catch (error) { toast(error.message, 'err'); return false; }
+  });
 }
 
 /* ---- 常用 tab ---- */
@@ -291,7 +295,7 @@ function renderFlagSection() {
       ...(cfg.flagRegex ? [chip(cfg.flagRegex === LEGACY_FLAG_REGEX ? 'flag{...}' : cfg.flagRegex, '', { title: cfg.flagRegex,
         onRemove: async () => { if (await saveSetting({ flagRegex: '' }, '已删除')) render(); } })] : []),
       ...formats.map(format => chip(format, '', { title: format,
-        onRemove: async () => { if (await saveSetting({ flagFormats: formats.filter(x => x !== format) }, '已删除 ' + format)) render(); } })));
+        onRemove: async () => { if (await saveSetting(cfg => ({ flagFormats: (cfg.flagFormats || []).filter(x => x !== format) }), '已删除 ' + format)) render(); } })));
     s.querySelector('[name=flag-cover]').textContent = auto
       ? '以上都会自动识别。「任意前缀{...}」已覆盖 flag{…}、ctf{…}、DASCTF{…}、NSSCTF{…}、HGAME{…}、0xGame{…} 等所有花括号写法；不带花括号的 flag 靠「FLAG: 行」上报，或在下面加一条格式。'
       : '自动识别已关闭：现在只认上面列出的格式和「FLAG: 行」。本场比赛的 flag 头不在列表里就在下面添加。';
@@ -319,7 +323,7 @@ function renderFlagSection() {
     if (!format) return;
     if (formats.includes(format)) { toast(format + ' 已在列表中', 'ok'); input.value = ''; check(); return; }
     runAction(form.querySelector('button'), async () => {
-      if (!await saveSetting({ flagFormats: [...formats, format] }, '已添加并保存：' + format)) return;
+      if (!await saveSetting(cfg => ({ flagFormats: [...new Set([...(cfg.flagFormats || []), format])] }), '已添加并保存：' + format)) return;
       input.value = ''; render(); check(); input.focus();
     });
   };
@@ -401,7 +405,7 @@ async function renderDispTab(body) {
   if (![...dm.options].some(option => option.value === current)) dm.add(new Option(cfg.defaultModel.modelId + '（不在模型列表中）', current));
   dm.value = current; fillReasoningSelect(dr, cfg.defaultModel);
   const saveModel = () => saveSetting({ defaultModel: { ...JSON.parse(dm.value), reasoningLevel: dr.value } }, '默认模型已保存');
-  dm.onchange = () => { fillReasoningSelect(dr, { ...JSON.parse(dm.value), reasoningLevel: dr.value }); saveModel(); };
+  dm.onchange = () => { fillReasoningSelect(dr, modelWithReasoning(JSON.parse(dm.value), dr.value)); saveModel(); };
   dr.onchange = saveModel;
 
   const s2 = el('div', 'sec');
@@ -465,9 +469,16 @@ function renderConnTab(body) {
       + mk('remoteRoot', '远程项目绝对目录', data.remoteRoot || '/opt/ctf', 'class="mono"', true)
       + `</div><div class="ex-status hint" name="status" role="status" aria-live="polite"></div><div class="ex-actions"><button class="btn ghost" name="probe">重新检查</button><span class="hint" name="probeHint"></span></div>`;
     // 删除立刻保存:已保存过的机器先确认,还没填完的新行直接去掉
-    r.querySelector('[name=del]').onclick = () => {
-      if (data.id && !confirm(`删除远程机器「${data.id}」？`)) return;
-      r.remove(); saveExecutors();
+    r.querySelector('[name=del]').onclick = async () => {
+      const controls = [...s3.querySelectorAll('input,select,button')].map(control => [control, control.disabled]);
+      controls.forEach(([control]) => { control.disabled = true; });
+      try {
+        await executorSaves;
+        if (data.id && !confirm(`删除远程机器「${data.id}」？`)) return;
+        const next = r.nextSibling;
+        r.remove();
+        if (data.id && !await saveExecutors()) rows.insertBefore(r, next?.parentNode === rows ? next : null);
+      } finally { controls.forEach(([control, disabled]) => { control.disabled = disabled; }); }
     };
     const dot = r.querySelector('[name=hth]');
     const probe = r.querySelector('[name=probe]');
@@ -515,17 +526,23 @@ function renderConnTab(body) {
     remoteRoot: r.querySelector('[name=remoteRoot]').value.trim() || '/opt/ctf',
   });
   // 任意一栏改完(失焦或回车)就整表保存;还没填完的新行先不存,免得半截配置报错
-  const saveExecutors = async () => {
+  let executorSaves = Promise.resolve();
+  const saveExecutors = () => {
     const list = [...rows.querySelectorAll('.exrow')], note = s3.querySelector('[name=exnote]');
-    const unfinished = list.some(r => !r.querySelector('[name=port]').checkValidity()
-      || ['id', 'user', 'host'].some(name => !r.querySelector(`[name=${name}]`).value.trim()));
+    const snapshot = list.map(rowExecutor);
+    const unfinished = snapshot.some(ex => !ex.id || !ex.user || !ex.host || !Number.isInteger(ex.port) || ex.port < 1 || ex.port > 65535);
     note.textContent = unfinished ? '还有远程机器没填完：填好 ID、用户、主机和端口后自动保存。' : '';
-    if (unfinished) return;
-    try {
-      await api('PUT', '/api/config', { executors: [...pausedExecutors, ...list.map(rowExecutor)] });
-      for (const r of list) Object.assign(r._data, rowExecutor(r));
-      await fetchState(true); savedNote('远程机器已保存，重启控制台后生效');
-    } catch (error) { toast(error.message, 'err'); }
+    if (unfinished) return Promise.resolve(false);
+    return executorSaves = executorSaves.then(async () => {
+      try {
+        await api('PUT', '/api/config', { executors: [...pausedExecutors, ...snapshot] });
+        list.forEach((r, index) => Object.assign(r._data, snapshot[index]));
+        savedNote('远程机器已保存，重启控制台后生效');
+        try { await fetchState(true); }
+        catch (error) { toast('配置已保存，但状态刷新失败：' + error.message, 'err'); }
+        return true;
+      } catch (error) { toast(error.message, 'err'); return false; }
+    });
   };
   rows.addEventListener('change', saveExecutors);
   body.append(tabIntro('题目派不出去时先来这里：<b>派发检查</b>会说明卡在哪。只在本机解题的话，下面的远程机器不用填；填了会<b>自动保存</b>。'), diagnostics, s3);
@@ -598,13 +615,13 @@ function renderSysTab(body) {
     <div class="fld" style="flex:1"><label>输出缓存 KB</label><input name="rb" type="number" min="16" max="4096" value="${cfg.ringBufferKB}"><span class="hint">每题留在内存里的输出量</span></div></div>`;
   // 每一栏改完(失焦或回车)单独保存;服务端不接受的值(空路径、目录不存在)退回原值并提示原因
   for (const [name, key, read, message] of [['pt', 'port', Number, '端口已保存，重启控制台后生效'], ['zc', 'zcodeCli', String, 'zcode 程序路径已保存，重启控制台后生效'],
-    ['ws', 'workspace', String, '题目存放目录已保存，重启控制台后生效'], ['mu', 'maxUploadMB', Number, '附件上限已保存'], ['rb', 'ringBufferKB', Number, '输出缓存已保存']]) {
+    ['ws', 'workspace', String, '题目存放目录已保存，对新题立即生效'], ['mu', 'maxUploadMB', Number, '附件上限已保存'], ['rb', 'ringBufferKB', Number, '输出缓存已保存']]) {
     const input = s2.querySelector(`[name=${name}]`);
     input.onchange = async () => {
       if (input.reportValidity() && !await saveSetting({ [key]: read(input.value) }, message)) input.value = ST.config[key] ?? '';
     };
   }
-  body.append(tabIntro('令牌、快捷键和运行参数。<b>改动自动保存</b>；端口与路径在重启控制台后生效。'), s1, keyboard, s2);
+  body.append(tabIntro('令牌、快捷键和运行参数。<b>改动自动保存</b>；端口与 zcode 程序路径重启生效，题目存放目录对新题立即生效。'), s1, keyboard, s2);
   body.append(el('div', 'hint', `⚠ 不要将 ${cfg.port} 暴露到公网 —— 本服务无 HTTPS，令牌为唯一防线，仅供内网 CTF 场景使用。`));
 }
 

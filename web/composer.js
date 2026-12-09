@@ -7,6 +7,17 @@ const entryFields = () => [...composer.querySelectorAll('[name=title],[name=desc
 const pasteAdvance = $('#paste-advance');
 pasteAdvance.checked = localStorage.getItem('ops-paste-advance') !== '0';
 pasteAdvance.onchange = () => localStorage.setItem('ops-paste-advance', pasteAdvance.checked ? '1' : '0');
+function syncProjectDestination() {
+  const id = composer.querySelector('[name=executor]').value;
+  const remote = (ST.config.executors || []).find(ex => ex.id === id);
+  const localRoot = String(ST.config.workspace || '').replace(/[\\/]+$/, '');
+  const localTasks = localRoot + (localRoot.includes('\\') ? '\\tasks' : '/tasks');
+  const destination = composer.querySelector('.project-destination');
+  destination.textContent = remote
+    ? `远程解题目录：${remote.remoteRoot.replace(/\/+$/, '')}/tasks\n附件本机留存：${localTasks}`
+    : `本机题目目录：${localTasks}`;
+}
+composer.querySelector('[name=executor]').onchange = syncProjectDestination;
 // 粘贴推进到下一个空栏;回车推进到紧邻下一栏;最后一栏之后落到附件区
 function nextEntryTarget(from, emptyOnly) {
   const list = entryFields(), rest = list.slice(list.indexOf(from) + 1);
@@ -37,6 +48,7 @@ function syncComposer() {
     select.innerHTML = options; select.dataset.options = options;
     if ([...select.options].some(option => option.value === selected)) select.value = selected;
   }
+  syncProjectDestination();
   if (composer._submitting) setFormBusy(composer, true);
 }
 function selectComposerBoard(bid) {
@@ -73,8 +85,10 @@ function syncQuickConfig(f, b) {
     variant: variants.length ? variants.map(v => `<option value="${esc(v.id)}">${esc(v.name)}</option>`).join('') : '<option value="">默认解题</option>',
     qmodel: `<option value="">跟随默认${demo ? '' : ' · ' + esc(ST.config.defaultModel?.modelId || '未配置')}</option>` + (demo
       ? displayModels.map((item, i) => `<option value="${esc(JSON.stringify(demoModelSelection(item, i)))}">${esc(demoModelLabel(item))}</option>`).join('')
-      : MODELS.flatMap(p => p.models.map(m =>
-        `<option value="${esc(JSON.stringify({ providerId: p.providerId, modelId: m, reasoningLevel: ST.config.defaultModel?.reasoningLevel || 'high' }))}">${esc(p.providerName || p.providerId)} · ${esc(p.modelNames?.[m] || m)}</option>`)).join('')),
+      : MODELS.flatMap(p => p.models.map(m => {
+        const model = modelWithReasoning({ providerId: p.providerId, modelId: m }, ST.config.defaultModel?.reasoningLevel || 'high');
+        return `<option value="${esc(JSON.stringify(model))}">${esc(p.providerName || p.providerId)} · ${esc(p.modelNames?.[m] || m)}</option>`;
+      })).join('')),
   };
   for (const [name, html] of Object.entries(options)) {
     const select = f.querySelector(`[name=${name}]`);

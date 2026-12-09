@@ -1,5 +1,6 @@
 'use strict';
 // Real streaming HTTP and SSH; isolated fixtures, no model prompts or existing task reads.
+// Usage: node probe/upload-load-check.cjs [--remote <executorId>] [--max-size]
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -173,9 +174,11 @@ async function interruptedRemote() {
 async function run() {
   try {
     if (remote) {
+      const executorId = process.argv[process.argv.indexOf('--remote') + 1];
+      assert.ok(executorId && !executorId.startsWith('--'), 'Usage: --remote <executorId>');
       const config = JSON.parse(fs.readFileSync(path.join(root, 'data/config.json'), 'utf8'));
-      const cfg = config.executors.find(e => e.host === '222.22.49.180' && e.remoteRoot === '/opt/remote-ctf');
-      assert.ok(cfg, 'authorized remote executor must exist');
+      const cfg = (config.executors || []).find(e => e.id === executorId);
+      assert.ok(cfg, 'Configured remote executor not found');
       app.store.config.executors = [cfg]; ex = new app.RemoteCliExecutor(cfg); ex.down = false; app.remoteExecutors.set(ex.id, ex);
       const transfer = ex.transfer.bind(ex);
       ex.transfer = async (command, args, ...rest) => {

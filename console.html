@@ -58,9 +58,10 @@
       <div class="q-config">
         <div class="fld contest-field"><label>所属比赛</label><input class="combo-input" name="contest" maxlength="120" placeholder="未分组" autocomplete="off" title="选择已有比赛，或直接输入新比赛名称"></div>
         <div class="fld model-field"><label>模型</label><select name="qmodel"></select></div>
-        <div class="fld"><label>解题项目</label><select name="executor"></select></div>
+        <div class="fld"><label>解题项目</label><select name="executor" aria-describedby="project-destination"></select></div>
         <div class="fld"><label>解题方式</label><select name="variant"></select></div>
       </div>
+      <div class="project-destination" id="project-destination" role="status" aria-live="polite"></div>
       <details class="linux-selection"></details>
       <div class="q-actions"><button class="btn ghost" name="go" title="Ctrl+S">仅保存</button><button class="btn acc" name="start" title="Enter">创建并开跑</button></div>
       <div class="entry-tip"></div>

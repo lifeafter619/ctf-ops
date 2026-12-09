@@ -325,7 +325,7 @@ function saveModelOverride(c, card) {
     if (demoModelIndex(selection) >= 0) demoModelSelections.set(c.id, selection); else demoModelSelections.delete(c.id);
     syncCards(); return;
   }
-  saveField(c, { model: value ? { ...JSON.parse(value), reasoningLevel } : null });
+  saveField(c, { model: value ? modelWithReasoning(JSON.parse(value), reasoningLevel) : null });
 }
 async function uploadFiles(c, files) {
   const batch = Array.from(files).filter(Boolean); if (!batch.length) return;
@@ -897,6 +897,10 @@ async function submitFollowupAction(c, action, card) {
 }
 
 const modelKey = m => m ? JSON.stringify({ providerId: m.providerId, modelId: m.modelId }) : '';
+function modelWithReasoning(model, preferred = 'high') {
+  const levels = MODELS.find(p => p.providerId === model.providerId)?.reasoningLevels?.[model.modelId];
+  return { ...model, reasoningLevel: levels?.length && !levels.includes(preferred) ? levels[0] : preferred };
+}
 function fillReasoningSelect(select, model) {
   const level = model?.reasoningLevel || 'high';
   const supported = MODELS.find(p => p.providerId === model?.providerId)?.reasoningLevels?.[model?.modelId];
