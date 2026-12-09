@@ -9,6 +9,7 @@ const playwright = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homedir
   const fixture = http.createServer((req, res) => {
     if (req.url === '/file.bin') { res.writeHead(200, { 'Content-Type': 'application/octet-stream' }); return res.end(Buffer.from('browser attachment bytes')); }
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    if (req.url === '/plain') return res.end('<h1>Plain fixture</h1><main>Text only.</main>');
     const id = req.url.match(/^\/challenge\/(\d+)$/)?.[1] || '1';
     res.end(`<h1>Browser fixture ${id}</h1><main>Analyze the file. <a download="source.bin" href="/file.bin">source.bin</a></main><button id="start" onclick="document.body.dataset.clicked='yes'">Create container</button><a class="challenge" href="/challenge/2">Second</a><a class="challenge" href="/challenge/3">Third</a>`);
   });
@@ -72,6 +73,15 @@ const playwright = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homedir
     assert.match(await browserCommand({ action: 'read', url: origin + '/challenge/1' }), /页面已变化/);
     assert.match(await browserCommand({ action: 'open', url: origin + '/challenge/2' }), /Navigation requested/);
     await platform.waitForURL(origin + '/challenge/2');
+    await panel.locator('#agent').uncheck();
+    await platform.goto(origin + '/plain');
+    await panel.locator('#collect').click();
+    await panel.waitForFunction(() => document.getElementById('preview').value.includes('Plain fixture'));
+    for (const id of ['materials', 'targetKind', 'targetState']) assert.equal(await panel.locator('#' + id).inputValue(), 'unknown', id);
+    await panel.locator('#materials').selectOption('none');
+    await panel.locator('#collect').click();
+    await panel.waitForFunction(() => !document.getElementById('collect').disabled);
+    assert.equal(await panel.locator('#materials').inputValue(), 'none', 'rereading the same page preserves manual choices');
     assert.deepEqual(errors, []);
     console.log('Browser extension E2E passed: MV3 extraction, prefill batch, binary upload, cleanup, analysis/full continuation, scoped read/open, click consent and stale-page rejection.');
   } finally {

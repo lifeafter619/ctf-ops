@@ -1,9 +1,10 @@
 'use strict';
 const path = require('node:path');
 module.exports = async page => {
-  const context = await page.context().browser().newContext(), failures = [], errors = [], approvals = [];
+  const context = await page.context().browser().newContext({ timezoneId: 'America/New_York' }), failures = [], errors = [], approvals = [];
   let checks = 0; const check = (ok, message) => { checks++; if (!ok) failures.push(message); };
-  const p = { materials: 'ready', target: { kind: 'dynamic', state: 'stopped' } };
+  const expiresAt = Date.parse('2026-11-01T06:30:37.421Z');
+  const p = { materials: 'ready', target: { kind: 'dynamic', state: 'stopped', expiresAt } };
   const card = (id, title, attachments, phases) => ({ id, title, boardId: 'web', desc: '', extra: {}, dir: title, attachments, status: 'draft', timeline: [], preparation: p, preparationState: { phases, reasons: ['等待靶机'] } });
   const state = { boards: [{ id: 'web', name: 'Web', fields: [{ key: 'target', label: '靶机' }] }], variants: { web: [] }, contests: [], serverOk: true,
     config: { workspace: 'fixture', executors: [], maxConcurrent: 2, defaultMode: 'yolo', dispatchRouting: { default: 'local', byBoard: {}, contests: {} } },
@@ -26,9 +27,18 @@ module.exports = async page => {
     check(await one.locator('[name=approve-full]').isDisabled(), 'full phase waits for target');
     check(await two.locator('[name=approve-analysis]').isDisabled() && await two.locator('[name=approve-full]').isDisabled(), 'black box consumes no solver');
     check(await one.locator('[name=go]').isHidden(), 'managed card uses phase approval');
+    const save = current.waitForRequest(req => req.method() === 'PUT' && req.url().endsWith('/api/challenges/c_01'));
+    await one.locator('[name=save-preparation]').click();
+    check((await save).postDataJSON().preparation.target.expiresAt === expiresAt, 'saving other fields preserves the exact imported expiry');
     await one.locator('[name=approve-analysis]').click(); await current.waitForFunction(() => ST.challenges[0].status === 'running');
     check(approvals.length === 1 && approvals[0].phase === 'analysis' && approvals[0].start, 'approval sends selected phase exactly once');
     check(await one.locator('[name=approve-full]').isDisabled(), 'running task cannot approve another phase');
+    await current.evaluate(() => {
+      const card = challengesById.get('c_02');
+      card.preparation.target.expiresAt = Number.MAX_SAFE_INTEGER;
+      refreshCardShell(card);
+    });
+    check(await two.locator('[name=expires]').inputValue() === '', 'old out-of-range expiry can be corrected in the form');
     check(errors.length === 0, errors.join('; ')); return { checks, failures };
   } finally { await context.close(); }
 };

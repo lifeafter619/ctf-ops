@@ -2,7 +2,7 @@
 const $ = id => document.getElementById(id), tabId = Number(new URL(location.href).searchParams.get('tab'));
 const selectorIds = ['titleSelector', 'descSelector', 'targetSelector', 'fileSelector', 'listSelector', 'idSelector'];
 const drives = new Set(['pan.baidu.com','yun.baidu.com','pan.quark.cn','www.alipan.com','www.aliyundrive.com','pan.xunlei.com','cloud.189.cn','www.123pan.com','www.123684.com']);
-let pairing, snapshot, busy = false, polling = false;
+let pairing, snapshot, previewSource, busy = false, polling = false;
 const profile = () => Object.fromEntries(selectorIds.map(id => [id, $(id).value]));
 const message = value => $('status').textContent = String(value);
 async function api(method, route, body, raw) {
@@ -40,6 +40,11 @@ $('connect').onclick = () => run(async () => {
 });
 $('collect').onclick = () => run(async () => {
   const collected = await extract();
+  const source = JSON.stringify([pairing.origin, pairing.contest, collected.sourceId]);
+  if (source !== previewSource) {
+    for (const id of ['materials', 'targetKind', 'targetState']) $(id).value = 'unknown';
+    previewSource = source;
+  }
   $('preview').value = JSON.stringify(collected, null, 2);
   if (collected.detectedDynamic) { $('targetKind').value = 'dynamic'; $('targetState').value = collected.target ? 'running' : 'stopped'; }
   if (collected.attachments.length) $('materials').value = 'required';

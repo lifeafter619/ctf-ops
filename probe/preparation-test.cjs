@@ -36,7 +36,7 @@ test('partial materials require explicit analysis consent and invalid inputs fai
   assert.deepEqual(p.readiness(c).phases, []);
   c.preparation.allowPartial = true;
   assert.deepEqual(p.readiness(c).phases, ['analysis']);
-  for (const value of [null, [], { materials: 'done' }, { target: { kind: 'dynamic', expiresAt: -1 } }, { allowPartial: 'true' }]) assert.throws(() => p.validate(value));
+  for (const value of [null, [], { materials: 'done' }, { target: { kind: 'dynamic', expiresAt: -1 } }, { target: { kind: 'dynamic', expiresAt: Number.MAX_SAFE_INTEGER } }, { allowPartial: 'true' }]) assert.throws(() => p.validate(value));
 });
 test('approval fingerprint binds input content, attachment hashes, phase and resolved route', () => {
   const c = { title: 't', desc: 'd', boardId: 'web', extra: {}, attachments: [{ name: 'a', size: 1, sha256: 'a' }], preparation: p.validate({ materials: 'ready' }) };

@@ -35,7 +35,7 @@ function validate(value) {
   if (!object(target) || !['unknown', 'none', 'static', 'dynamic'].includes(target.kind)) fail('靶机类型非法');
   const state = target.state ?? 'unknown';
   if (!['unknown', 'stopped', 'starting', 'running', 'expired'].includes(state)) fail('靶机状态非法');
-  if (target.expiresAt != null && (!Number.isSafeInteger(target.expiresAt) || target.expiresAt < 0)) fail('到期时间需为毫秒时间戳');
+  if (target.expiresAt != null && (!Number.isSafeInteger(target.expiresAt) || target.expiresAt < 0 || Number.isNaN(new Date(target.expiresAt).getTime()))) fail('到期时间需为有效的毫秒时间戳');
   if (target.instanceId !== undefined && (typeof target.instanceId !== 'string' || target.instanceId.length > 200 || /[\x00-\x1f\x7f]/.test(target.instanceId))) fail('实例标识需为至多 200 字符的单行文本');
   if (value.allowPartial !== undefined && typeof value.allowPartial !== 'boolean') fail('allowPartial 必须为布尔值');
   return { materials, target: { kind: target.kind, state, ...(target.expiresAt ? { expiresAt: target.expiresAt } : {}), ...(target.instanceId ? { instanceId: target.instanceId } : {}) },

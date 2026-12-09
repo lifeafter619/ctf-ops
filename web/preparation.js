@@ -11,25 +11,30 @@ function refreshPreparation(c, card) {
   form.innerHTML = `<div class="row3"><label>附件要求<select name="materials"><option value="unknown">待确认</option><option value="none">无需附件</option><option value="required">待补齐</option><option value="ready">已齐全</option></select></label>
     <label>靶机类型<select name="kind"><option value="unknown">待确认</option><option value="none">无需靶机</option><option value="static">固定靶机</option><option value="dynamic">动态靶机</option></select></label>
     <label>实例状态<select name="state"><option value="unknown">待确认</option><option value="stopped">未创建</option><option value="starting">启动中</option><option value="running">运行中</option><option value="expired">已过期</option></select></label></div>
-    <label>到期时间（可选）<input name="expires" type="datetime-local"></label>
+    <label>到期时间（可选）<input name="expires" type="datetime-local" step="any"></label>
     <label>实例标识（重建靶机后更换，可选）<input name="instanceId" maxlength="200"></label>
     <label class="checkrow"><input name="partial" type="checkbox">允许先分析现有附件</label>
     <label class="checkrow"><input name="automatic" type="checkbox">按比赛和题型规则选择执行位置</label>
     <button class="btn" name="save-preparation">确认并保存材料要求</button><div class="preparation-actions"></div>`;
   for (const [name, value] of [['materials', p.materials], ['kind', p.target.kind], ['state', p.target.state]]) form.querySelector(`[name=${name}]`).value = value;
-  if (p.target.expiresAt) {
-    const d = new Date(p.target.expiresAt); form.querySelector('[name=expires]').value = new Date(d - d.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
+  const expiry = form.querySelector('[name=expires]');
+  if (p.target.expiresAt != null) {
+    const date = new Date(p.target.expiresAt);
+    expiry.valueAsNumber = date.getTime() - date.getTimezoneOffset() * 60000;
   }
+  const displayedExpiry = expiry.value;
   form.querySelector('[name=partial]').checked = p.allowPartial;
   form.querySelector('[name=instanceId]').value = p.target.instanceId || '';
   form.querySelector('[name=automatic]').checked = !c.routeManual;
   form.querySelector('[name=save-preparation]').onclick = async () => {
     try {
       await waitForEdits(c);
-      const expiry = form.querySelector('[name=expires]').value;
+      if (!expiry.reportValidity()) return;
+      // Keep the original instant for an unchanged wall time during a daylight-saving overlap.
+      const expiresAt = expiry.value === displayedExpiry ? p.target.expiresAt : Date.parse(expiry.value);
       await api('PUT', `/api/challenges/${c.id}`, { confirmMaterials: true, routeManual: !form.querySelector('[name=automatic]').checked,
         preparation: { ...p, materials: form.querySelector('[name=materials]').value, allowPartial: form.querySelector('[name=partial]').checked,
-          target: { kind: form.querySelector('[name=kind]').value, state: form.querySelector('[name=state]').value, instanceId: form.querySelector('[name=instanceId]').value, ...(expiry ? { expiresAt: new Date(expiry).getTime() } : {}) } } });
+          target: { kind: form.querySelector('[name=kind]').value, state: form.querySelector('[name=state]').value, instanceId: form.querySelector('[name=instanceId]').value, ...(expiry.value ? { expiresAt } : {}) } } });
       form.querySelector('[name=save-preparation]').blur(); panel._signature = null;
       await fetchState(true); toast('材料要求已保存');
     } catch (e) { toast(e.message, 'err'); }
