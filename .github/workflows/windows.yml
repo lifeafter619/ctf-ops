@@ -19,7 +19,7 @@ jobs:
           node-version: '24'
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.12'
+          python-version: '3.15'
       - name: Offline tests and fresh installation smoke check
         run: node probe/run-tests.cjs
       - name: Python bridge syntax
