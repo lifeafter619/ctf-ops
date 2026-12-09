@@ -179,7 +179,11 @@ function buildCard(c) {
   detail.querySelector('[name=desc]').onchange = e => saveField(c, { desc: e.target.value });
   detail.querySelector('[name=contest]').onchange = e => saveField(c, { contest: e.target.value.trim() });
   detail.querySelector('[name=mode]').onchange = e => saveField(c, { mode: e.target.value });
-  project.querySelector('[name=ex]').onchange = e => saveField(c, { executor: e.target.value });
+  project.querySelector('[name=ex]').onchange = e => {
+    const executor = e.target.value;
+    const sameName = c.historyDesktop && executor === c.executor && ST.config.executors.find(cfg => cfg.id === executor);
+    return saveField(c, sameName ? { executor, engine: sameName.engines[0] } : { executor });
+  };
   project.querySelector('[name=eng]').onchange = e => saveField(c, { engine: e.target.value });
   // 模型下拉懒加载:点开/聚焦时才填完整列表,平时只有当前项
   const cmodel = disp.querySelector('[name=cmodel]');
@@ -308,7 +312,7 @@ async function writeField(c, patch, submitted) {
     if (keys.has('title')) { keys.add('dir'); keys.add('sessionDir'); keys.add('attachments'); keys.add('projectPath'); }
     if (keys.has('boardId')) keys.add('variantId');
     if (keys.has('executor') || keys.has('engine'))
-      for (const key of ['engine', 'status', 'sessionId', 'remoteSession', 'flag', 'wpFed', 'executionPaused', 'projectPath']) keys.add(key);
+      for (const key of ['engine', 'model', 'status', 'sessionId', 'remoteSession', 'flag', 'wpFed', 'executionPaused', 'historyDesktop', 'projectPath']) keys.add(key);
     for (const key of keys) edits.set(key, { revision, value: c[key] });
     savedEdits.set(c.id, edits);
     const drafts = unsavedEdits.get(c.id);
@@ -567,14 +571,18 @@ function refreshCardShell(c) {
   const exSel = card.querySelector('[name=ex]'), engSel = card.querySelector('[name=eng]');
   const exCfgs = ST.config.executors || [];
   const curEx = editedValue(c, 'executor', c.executor || 'local');
+  const historyDesktop = curEx === c.executor && c.historyDesktop;
   const unavailable = curEx !== 'local' && !exCfgs.some(e => e.id === curEx);
-  const exOptions = JSON.stringify([workspaceLabel(), curEx, ...exCfgs.map(e => [e.id, e.engines])]);
+  const exOptions = JSON.stringify([workspaceLabel(), curEx, historyDesktop, ...exCfgs.map(e => [e.id, e.engines])]);
   if (exSel.dataset.options !== exOptions) {
     exSel.dataset.options = exOptions;
-    exSel.innerHTML = projectOptions() + (unavailable ? `<option value="${esc(curEx)}" disabled>${esc(curEx)}（已暂停或不可用）</option>` : '');
+    exSel.innerHTML = projectOptions();
+    if (historyDesktop) exSel.add(new Option(historyDesktop + '（本机会话记录）', ''));
+    else if (unavailable) exSel.add(new Option(curEx + '（已暂停或不可用）', curEx));
+    if (historyDesktop || unavailable) exSel.lastElementChild.disabled = true;
   }
-  if (document.activeElement !== exSel) exSel.value = curEx;
-  const exCfg = exCfgs.find(e => e.id === (exSel.value || 'local'));
+  if (document.activeElement !== exSel) exSel.value = historyDesktop ? '' : curEx;
+  const exCfg = exCfgs.find(e => e.id === exSel.value);
   const curEngine = editedValue(c, 'engine', c.engine || c.remoteSession?.engine);
   const unavailableEngine = curEngine && !exCfg?.engines.includes(curEngine);
   const engOptions = JSON.stringify([exCfg?.engines || [], unavailableEngine ? curEngine : null]);
@@ -739,7 +747,7 @@ function refreshCardShell(c) {
   go.style.display = (running || queued) ? 'none' : '';
   go.disabled = !!c.archived || !!c.executionPaused || !!card._dispatching || attachmentsPending(c);
   const stopBtn = ensureStopBtn(card);
-  stopBtn.style.display = (running || queued) ? '' : 'none';
+  stopBtn.style.display = (running || queued) && !c.historyDesktop ? '' : 'none';
   stopBtn.textContent = queued ? '取消排队' : '中断';
   stopBtn.title = queued ? '移出队列，恢复排队前状态' : '中断当前回合；会话保留，可继续续喂';
   const interrupted = c.status === 'interrupted' && !(c.executor && c.executor !== 'local' && c.remoteSession?.id);

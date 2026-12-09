@@ -672,6 +672,7 @@ async function feedChallenge(c, text, options = {}) {
 }
 
 async function stopChallenge(c, note) {
+  if (isAntigravityHistory(c)) throw httpError(409, ANTIGRAVITY_HISTORY_NOTICE);
   if (dispatches.has(c.id) || stopping.has(c.id)) throw httpError(409, '会话正在初始化或停止，请稍后重试');
   const noteText = clipText(String(note || '').trim(), 160);
   if (c.status === 'queued') { // 取消排队
@@ -736,8 +737,8 @@ async function stopChallenge(c, note) {
 }
 
 // Remote recovery must also run when the local app-server is unavailable.
-function reconcileRemote() {
-  for (const c of store.challenges) {
+function reconcileRemote(cards = managedChallenges()) {
+  for (const c of cards) {
     if (c.remoteSession?.native) continue;
     if (executorIdOf(c) === 'local' || remoteExecutors.get(executorIdOf(c))?.runs.has(c.id) || starting.has(c.id)) continue;
     if (c.status === 'queued' && executionPauseReason(c)) {

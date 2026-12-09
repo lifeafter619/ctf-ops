@@ -2,20 +2,21 @@
 // 启动对账、断线恢复、卡住回合校正
 // --- 启动对账与自愈 ---
 async function reconcile() {
-  log('[reconcile] 开始对账', store.challenges.filter(c => c.sessionId).length, '张有会话的卡片');
-  for (const c of store.challenges) {
+  const cards = managedChallenges();
+  log('[reconcile] 开始对账', cards.filter(c => c.sessionId).length, '张有会话的卡片');
+  for (const c of cards) {
     if (c.status === 'running' && !c.sessionId && !starting.has(c.id)) setStatus(c, 'draft', 'dispatch-failed', '启动时会话初始化未完成，请重新派发');
   }
   // 设计§5.4:只对账 running/idle。solved/failed/interrupted 是终态,重启后死会话不应把它们改写
   // (重启必杀孤儿 app-server,全会话皆死,若纳入对账会把已解出的题回退成「已中断」)
   // 远程执行器的回合进程随控制台退出而死亡(ssh 子进程被杀,远程 CLI 收 SIGHUP):
   // 重启时运行中的回合标 interrupted(已验旗保留 solved);远程引擎支持 resume,续喂即可带着上下文恢复
-  reconcileRemote();
+  reconcileRemote(cards);
   if (zc.desktop) {
     nativeRecoveries++;
     try {
-    for (const c of store.challenges) if (c.status === 'queued' && !queue.includes(c.id)) queue.push(c.id);
-    const jobs = store.challenges.filter(c => c.sessionId && (executorIdOf(c) === 'local' || c.remoteSession?.native)
+    for (const c of cards) if (c.status === 'queued' && !queue.includes(c.id)) queue.push(c.id);
+    const jobs = cards.filter(c => c.sessionId && (executorIdOf(c) === 'local' || c.remoteSession?.native)
       && c.status !== 'draft' && !starting.has(c.id));
     // 在跑、排队和有后续指令在途的卡片先对账:历史题再多,也不让活着的回合排在它们后面等恢复跟踪
     const urgent = c => c.status === 'running' || c.status === 'queued' || ['sending', 'sent', 'uncertain'].includes(c.pendingAction?.status);
@@ -88,12 +89,12 @@ async function reconcile() {
     } finally { nativeRecoveries--; pump(); }
     return;
   }
-  const jobs = store.challenges.filter(c => (c.status === 'running' || c.status === 'idle') && c.sessionId && executorIdOf(c) === 'local');
+  const jobs = cards.filter(c => (c.status === 'running' || c.status === 'idle') && c.sessionId && executorIdOf(c) === 'local');
   // 对账开始即计时:死会话最坏 3×15s 重试,任务多时单卡对账开始可能晚于 correctStaleRunning
   // 的 30s 首轮;不先盖章会被它按"对账后 120s 无事件"提前降级
   for (const c of jobs) c._reconciledAt = now();
   // 队列恢复
-  for (const c of store.challenges) if (c.status === 'queued' && !queue.includes(c.id)) { queue.push(c.id); sseSend({ type: 'status', challengeId: c.id, data: 'queued' }); }
+  for (const c of cards) if (c.status === 'queued' && !queue.includes(c.id)) { queue.push(c.id); sseSend({ type: 'status', challengeId: c.id, data: 'queued' }); }
   // 4 路并发对账:死会话最坏 3 次重试×15s 超时+间隔,串行时 N 张卡能把恢复拖到分钟级;
   // zc.req 按 id 路由,subscribe 天然并发安全
   let job = 0;

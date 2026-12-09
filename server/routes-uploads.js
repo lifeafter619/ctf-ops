@@ -150,7 +150,7 @@ route('DELETE', /^\/api\/challenges\/(c_[0-9a-f]+)\/uploads\/([0-9a-f]{64})$/, a
   const s = uploadStore.get(c.id, m[2]);
   await withResumableUpload(c, s, async () => {
     // 取消永远放行:执行器不可用时没有远端可清,只释放本机题卡
-    const ex = remoteExecutors.get(executorIdOf(c));
+    const ex = isAntigravityHistory(c) ? null : remoteExecutors.get(executorIdOf(c));
     let remoteCleanupPending = false;
     if (s.sha256 && !s.done && ex?.cancelUpload) {
       try { await ex.cancelUpload(c, s); }

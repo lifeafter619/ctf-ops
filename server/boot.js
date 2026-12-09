@@ -54,7 +54,7 @@ server.listen(store.config.port, '0.0.0.0', () => {
   zc.start();
 });
 function flushState() {
-  for (const c of store.challenges) pauseSolve(c);
+  for (const c of managedChallenges()) pauseSolve(c);
   store._save('challenges.json', store.challenges);
   store._save('boards.json', store.boards);
   store._save('templates.json', store.templates);

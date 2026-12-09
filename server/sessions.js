@@ -148,7 +148,7 @@ function captureTurnGuard(c) {
 // Only a persisted operator verdict can schedule a continuation.
 function autoWriteup(c) {
   const action = c.pendingAction;
-  if (c.archived || !action || action.status !== 'pending' || action.sessionId !== c.sessionId || action.revision !== c.verdictRevision
+  if (c.archived || !action || action.status !== 'pending' || isAntigravityHistory(c) || action.sessionId !== c.sessionId || action.revision !== c.verdictRevision
     || !c.sessionId || ['failed', 'interrupted', 'draft', 'queued'].includes(c.status)
     || ((executorIdOf(c) === 'local' || c.remoteSession?.native) && zc.down) || turnActive(c) || dispatches.has(c.id) || hasPendingUploads(c)) return;
   if (action.kind === 'writeup' && !store.config.autoWriteup) return;
@@ -409,7 +409,7 @@ function flushAllLogs(final = false) {
 setInterval(flushAllLogs, 200);
 setInterval(() => {
   let changed = false;
-  for (const c of store.challenges) if (c.solveStartedAt != null) {
+  for (const c of store.challenges) if (c.solveStartedAt != null && !isAntigravityHistory(c)) {
     pauseSolve(c); c.solveStartedAt = now(); changed = true;
   }
   if (changed) saveChallenges();

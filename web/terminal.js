@@ -131,7 +131,7 @@ function toggleTerm(c) {
   if (!isRunning(c) && (c.nativeSession || c.remoteSession?.native) && t.items.some(item => item.k === 'text' && !item.message)) loadTermHistory(c, t);
 }
 async function loadTermHistory(c, t) {
-  if (t.historyLoading || isRunning(c)) return;
+  if (t.historyLoading || isRunning(c) || c.historyDesktop) return;
   const sid = c.sessionId, stream = t.streamId, offset = t.offset;
   t.historyLoading = true;
   try {

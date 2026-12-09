@@ -5455,6 +5455,106 @@ test('restart folds stale executor ids back to local', t => {
   assert.equal(app.store.challenges.find(x => x.id === c.id)?.executor, 'local');
 });
 
+test('Antigravity history round-trips through ZCode startup, recovery and shutdown', async t => {
+  const app = harness(t), statuses = ['draft', 'idle', 'running', 'queued', 'running'];
+  const cards = statuses.map((status, i) => {
+    const c = app.add('Desktop history ' + i);
+    Object.assign(c, { executor: 'antigravity', status, archived: i === 1 });
+    if (i === 4) c.pendingNativeCreate = 'ag:pending';
+    else if (i) Object.assign(c, { nativeSession: true, sessionId: 'ag:fixture-' + i });
+    if (i === 2) Object.assign(c, { solveStartedAt: 1000, nativeCursor: { offset: 7 },
+      pendingAction: { kind: 'writeup', status: 'sending', sessionId: c.sessionId } });
+    return c;
+  });
+  const file = path.join(app.root, 'data', 'challenges.json');
+  const attached = path.join(app.root, 'tasks', cards[1].dir, 'sample.txt');
+  fs.writeFileSync(attached, 'abc');
+  cards[1].attachments = [{ origName: 'sample.txt', diskPath: path.relative(app.root, attached), size: 3 }];
+  assert.ok(app.store._save('challenges.json', cards));
+  const before = JSON.parse(fs.readFileSync(file));
+  app.store.load();
+  await app.reconcile();
+  app.zc.desktop = {};
+  await app.reconcile();
+  app.intervals.get(15000)();
+  app.flushState();
+  assert.deepEqual(JSON.parse(fs.readFileSync(file)), before);
+  assert.equal(fs.readFileSync(attached, 'utf8'), 'abc');
+  assert.equal(app.queue.length, 0);
+});
+
+test('Antigravity history reads the saved log without looking up the session in ZCode', async t => {
+  const app = harness(t), c = app.add('Desktop log');
+  Object.assign(c, { executor: 'antigravity', nativeSession: true, sessionId: 'ag:history', status: 'idle' });
+  fs.writeFileSync(path.join(app.root, 'tasks', c.dir, 'session.log'), 'Saved text');
+  app.store._save('challenges.json', app.store.challenges);
+  app.store.load();
+  const calls = [];
+  app.zc.req = async method => { calls.push(method); return { result: { messages: [] } }; };
+  const base = '/api/challenges/' + c.id;
+  const output = await api(app, 'GET', base + '/output?offset=0');
+  assert.equal(output.status, 200);
+  assert.equal(output.body.text, 'Saved text');
+  const messages = await api(app, 'GET', base + '/messages');
+  assert.equal(messages.status, 409);
+  assert.match(messages.body.error, /Antigravity/);
+  assert.deepEqual(calls, []);
+});
+
+test('Antigravity history retains its desktop identity on edits and releases it on an explicit workspace change', async t => {
+  const app = harness(t), c = app.add('Desktop edit'), base = '/api/challenges/' + c.id;
+  Object.assign(c, { executor: 'antigravity', nativeSession: true, sessionId: 'ag:edit', status: 'idle',
+    model: { providerId: 'antigravity', modelId: 'desktop' }, nativeCursor: { offset: 2 } });
+  const calls = [];
+  app.zc.desktop = { forget: async sid => { calls.push(sid); } };
+  assert.equal((await api(app, 'PUT', base, { desc: 'Edited' })).status, 200);
+  assert.equal(c.sessionId, 'ag:edit');
+  assert.equal(c.executor, 'antigravity');
+  assert.deepEqual(c.nativeCursor, { offset: 2 });
+  assert.equal((await api(app, 'PUT', base, { executor: 'local' })).status, 200);
+  assert.equal(c.executor, 'local');
+  assert.equal(c.sessionId, null);
+  assert.equal(c.model, null);
+  assert.ok(!c.nativeCursor);
+  assert.deepEqual(calls, []);
+});
+
+test('Antigravity history remains local alongside a ZCode SSH workspace with the same name', async t => {
+  const app = harness(t);
+  const cfg = { ...EXEC_CFG, id: 'antigravity', engines: ['zcode'], remoteRoot: '/opt/fixture' };
+  app.store.config.executors = [cfg];
+  const ssh = app.add('Remote record'), desktop = app.add('Desktop record'), draft = app.add('Remote draft');
+  const localDraft = app.add('Local desktop draft');
+  Object.assign(ssh, { executor: cfg.id, engine: 'zcode', sessionId: 'sess_workspace', status: 'idle',
+    remoteSession: { id: 'sess_workspace', native: true, engine: 'zcode', root: cfg.remoteRoot } });
+  Object.assign(desktop, { executor: 'antigravity', sessionId: 'ag:desktop', status: 'running' });
+  draft.executor = cfg.id;
+  Object.assign(localDraft, { executor: 'antigravity', model: { providerId: 'antigravity', modelId: 'default' } });
+  app.store._save('config.json', app.store.config);
+  app.store._save('challenges.json', app.store.challenges);
+  app.store.load();
+  const snapshot = await api(app, 'GET', '/api/state?logs=0');
+  assert.equal(snapshot.status, 200);
+  const [remoteCard, desktopCard, remoteDraft, desktopDraft] = snapshot.body.challenges;
+  assert.equal(remoteCard.sessionId, ssh.sessionId);
+  for (const card of [remoteCard, remoteDraft]) {
+    assert.equal(card.executionPaused, '');
+    assert.equal(card.projectPath, path.posix.join(cfg.remoteRoot, 'tasks', card.dir));
+  }
+  assert.match(desktopCard.executionPaused, /Antigravity/);
+  assert.equal(desktopCard.historyDesktop, 'Antigravity');
+  assert.equal(desktopDraft.historyDesktop, 'Antigravity');
+  assert.equal(desktopCard.projectPath, path.join(app.root, 'tasks', desktop.dir));
+  assert.equal((await api(app, 'POST', '/api/challenges/' + desktop.id + '/stop', {})).status, 409);
+  assert.equal(app.store.challenges[1].status, 'running');
+  app.store.challenges[1].status = 'idle';
+  const switched = await api(app, 'PUT', '/api/challenges/' + desktop.id, { executor: cfg.id, engine: 'zcode' });
+  assert.equal(switched.status, 200);
+  assert.equal(switched.body.challenge.historyDesktop, null);
+  assert.equal(switched.body.challenge.sessionId, null);
+  assert.equal(switched.body.challenge.projectPath, path.posix.join(cfg.remoteRoot, 'tasks', desktop.dir));
+});
+
 test('removing an executor leaves its saved cards editable and locally dispatchable', async t => {
   const app = harness(t), c = app.add('removed-executor');
   c.executor = 'removed'; c.engine = 'claude'; c.sessionId = 'r_previous'; c.status = 'solved';
