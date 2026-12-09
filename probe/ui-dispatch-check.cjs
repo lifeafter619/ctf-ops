@@ -53,9 +53,12 @@ module.exports = async page => {
     await current.evaluate(async () => { await fetchState(true); await renderDrawer('disp'); });
     check(await current.locator('#d-body [name=dr]').inputValue() === 'medium', 'saved reasoning values outside the old fixed list must not be cleared');
     check((await current.locator('#d-body [name=dr] option').allTextContents()).includes('xhigh'), 'reasoning choices must include model-supported values');
+    await current.locator('#d-body [name=dr]').selectOption('high');
+    await current.waitForFunction(() => ST.config.defaultModel.reasoningLevel === 'high');
     await current.locator('#d-body [name=dm]').selectOption(JSON.stringify({ providerId: 'other', modelId: 'alt' }));
     await current.waitForFunction(() => ST.config.defaultModel?.providerId === 'other');
     check(state.config.defaultModel.providerId === 'other' && state.config.defaultModel.modelId === 'alt', 'changing the default model must save immediately (no save button)');
+    check(['low', 'medium'].includes(state.config.defaultModel.reasoningLevel), 'changing the default model must replace an unsupported reasoning level');
     check((await current.locator('#d-body [name=dr] option').allTextContents()).join() === 'low,medium', 'reasoning choices must follow the newly picked model');
     await current.evaluate(async () => { await renderDrawer('sys'); });
     const recorder = current.locator('[name=shortcut-dispatch]');

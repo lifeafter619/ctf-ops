@@ -3509,6 +3509,23 @@ test('task index metadata records the model actually dispatched in demo mode', t
   } finally { db.close(); }
 });
 
+test('config changes are durable before success and reject failed writes without changing runtime settings', async t => {
+  let fail = false;
+  const app = harness(t, { fs: { ...fs, writeFileSync(file, ...args) {
+    if (fail && path.basename(String(file)) === 'config.json.tmp') throw Object.assign(new Error('disk full'), { code: 'ENOSPC' });
+    return fs.writeFileSync(file, ...args);
+  } } });
+  const original = app.store.config.maxConcurrent;
+  fail = true;
+  const rejected = await api(app, 'PUT', '/api/config', { maxConcurrent: 7 });
+  assert.equal(rejected.status, 507);
+  assert.equal(app.store.config.maxConcurrent, original);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(app.root, 'data/config.json'), 'utf8')).maxConcurrent, original);
+  fail = false;
+  assert.equal((await api(app, 'PUT', '/api/config', { maxConcurrent: 7 })).status, 200);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(app.root, 'data/config.json'), 'utf8')).maxConcurrent, 7);
+});
+
 test('project workspace owns new challenge files and remains pinned across settings changes', async t => {
   const app = harness(t), workspace = path.join(app.root, 'local-ctf');
   fs.mkdirSync(workspace);

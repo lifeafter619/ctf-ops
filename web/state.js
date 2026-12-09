@@ -67,6 +67,7 @@ async function loadState(revision) {
     const position = new Map((ST?.challenges || []).map((c, i) => [c.id, i]));
     next.challenges.sort((a, b) => (position.get(a.id) ?? 1e9) - (position.get(b.id) ?? 1e9));
   }
+  if (ST && settingsRevision > revision) next.config = ST.config;
   const quizConfigChanged = JSON.stringify(ST?.config.demo) !== JSON.stringify(next.config.demo)
     || next.config.demo?.enabled && JSON.stringify(ST?.config.defaultModel) !== JSON.stringify(next.config.defaultModel);
   if (JSON.stringify(ST?.config.demo) !== JSON.stringify(next.config.demo)) {
@@ -226,7 +227,7 @@ function applyTaskFilters() {
   $('#filter-count').textContent = '显示 ' + shown + ' / ' + totalInView;
   $('#filter-empty').hidden = !filtering || shown > 0;
   $('#tasks-empty').hidden = filtering || shown > 0;
-  $('#tasks-empty').textContent = archived ? '还没有归档题目' : '还没有当前题目 · 在左侧粘贴题名开始';
+  $('#tasks-empty').textContent = archived ? '还没有归档题目' : '还没有当前题目 · 在「新建题目」中粘贴题名开始';
   $('#filter-clear').disabled = !filtering;
   const group = $('#contest-archive'), contest = selectedContest();
   group.hidden = !contest;

@@ -45,9 +45,12 @@ body{background:var(--bg0);color:var(--tx);font:14px/1.5 var(--sans);overflow:hi
 button{font:inherit;color:inherit;background:none;border:0;cursor:pointer}
 input,textarea,select{font:inherit;color:var(--tx);background:var(--bg2);border:1px solid var(--line2);border-radius:6px;padding:6px 10px;outline:0;width:100%;min-width:0;min-height:34px}
 /* 所有下拉统一外观:去掉系统原生箭头,换成同一个自绘箭头(配合 #combo-pop 弹层) */
-select,.combo-input{appearance:none;-webkit-appearance:none;padding-right:30px;background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='11' height='11' viewBox='0 0 11 11'%3E%3Cpath d='M2 4l3.5 3.5L9 4' fill='none' stroke='%2371717a' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");background-repeat:no-repeat;background-position:right 9px center;background-size:11px 11px;cursor:pointer;text-overflow:ellipsis}
+select,.combo-input{appearance:none;-webkit-appearance:none;padding-right:28px;background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='11' height='11' viewBox='0 0 11 11'%3E%3Cpath d='M2 4l3.5 3.5L9 4' fill='none' stroke='%238e8e98' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");background-repeat:no-repeat;background-position:right 9px center;background-size:11px 11px;cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+select{height:34px;line-height:1.2}
+#composer .q-config select,#composer .q-config input,#task-tools select{font-size:14px}
+select::picker-icon{display:none}
 select:disabled,.combo-input:disabled{cursor:not-allowed;opacity:.6}
-select[multiple]{appearance:auto;-webkit-appearance:auto;background-image:none;padding-right:10px}
+select[multiple]{appearance:auto;-webkit-appearance:auto;height:auto;background-image:none;padding-right:10px}
 input:focus,textarea:focus,select:focus{border-color:var(--focus);box-shadow:0 0 0 3px var(--ring)}
 input[type="checkbox"]{width:16px;min-height:16px;accent-color:var(--tx);flex:none}
 .checkrow{display:flex;align-items:center;gap:8px;cursor:pointer}
@@ -103,6 +106,7 @@ body.resizing{cursor:col-resize;user-select:none}
 #task-contest{width:180px;max-width:100%}
 #filter-count{font-size:12px;color:var(--faint);margin-left:auto;white-space:nowrap}
 #filter-empty,#tasks-empty{padding:48px 20px;color:var(--faint);text-align:center}
+.project-destination{font-size:12px;color:var(--dim);line-height:1.6;overflow-wrap:anywhere;white-space:pre-line}
 #boards{flex:1;min-height:0;overflow:auto;padding:16px 20px 28px;display:flex;flex-direction:column;gap:22px}
 
 /* ---------- 模式切换 · 理论题 ---------- */
@@ -449,7 +453,7 @@ details.adv summary:hover,details.tline summary:hover{color:var(--tx)}
   #boards{padding:12px}
   #task-tools{padding:10px 12px}
   #task-search{max-width:none;flex-basis:100%}
-  input,textarea,select{font-size:16px}
+  input,textarea,select,#composer .q-config select,#composer .q-config input,#task-tools select{font-size:16px}
   .btn,.tbtn,.iconbtn,.x,.cat-chips button,.contest-choices button,.proj select{min-height:44px}
   .tbtn,.x{min-width:44px}
   .q-config{grid-template-columns:minmax(0,1fr)}

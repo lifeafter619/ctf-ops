@@ -182,13 +182,13 @@ route('PUT', /^\/api\/config$/, async (req, res) => {
     if (new Set(shared).size !== shared.length || cfg.shortcuts.feed === cfg.shortcuts.search || cfg.shortcuts.bulk === cfg.shortcuts.search)
       throw httpError(400, '同一区域的快捷键不能重复，请重新录制');
   }
+  if (!store._save('config.json', cfg)) throw httpError(507, '配置保存失败，请检查磁盘；本次修改未生效');
   if (['defaultModel', 'executors', 'workspace'].some(key => JSON.stringify(cfg[key]) !== JSON.stringify(store.config[key]))) {
     zc.readiness = null;
     for (const ex of remoteExecutors.values()) ex.readiness = null;
   }
   const flagRegexChanged = cfg.flagRegex !== store.config.flagRegex || cfg.flagAuto !== store.config.flagAuto || JSON.stringify(cfg.flagFormats) !== JSON.stringify(store.config.flagFormats);
   if (body.linux !== undefined) {
-    if (!store._save('config.json', cfg)) throw httpError(507, 'Linux 配置保存失败，请检查磁盘');
     for (const id of new Set([...store.config.linux.hosts, ...cfg.linux.hosts].map(host => host.id))) {
       const before = store.config.linux.hosts.find(host => host.id === id), after = cfg.linux.hosts.find(host => host.id === id);
       if (!before || !after || linuxHosts.connectionKey(before) !== linuxHosts.connectionKey(after)) linuxVersions.set(id, (linuxVersions.get(id) || 0) + 1);
@@ -199,9 +199,9 @@ route('PUT', /^\/api\/config$/, async (req, res) => {
     flagRegexWarnings.clear();
     for (const s of sessions.values()) s.flagwin = makeFlagWindow(cfg.flagRegex, cfg.flagFormats, cfg.flagAuto);
   }
-  saveConfig(); sseSend({ type: 'refresh' });
+  sseSend({ type: 'refresh' });
   pump();
-  json(res, 200, { ok: true, note: 'port/zcodeCli/workspace/executors 变更后需重启 console.js 生效' });
+  json(res, 200, { ok: true, note: 'port/zcodeCli/executors 变更后需重启；workspace 对新题立即生效，已有题保留原目录' });
 });
 // 格式自检:用当前生效的识别规则扫一段文本,返回会被报为候选的值(设置页与 MCP 共用,规则只有服务端这一份)
 route('POST', /^\/api\/flags\/test$/, async (req, res) => {
