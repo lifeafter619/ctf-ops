@@ -547,8 +547,10 @@ function refreshCardShell(c) {
   const desc = detail.querySelector('[name=desc]');
   if (document.activeElement !== desc) desc.value = editedValue(c, 'desc', c.desc || '');
   const modeSelect = card.querySelector('[name=mode]'), antigravity = editedValue(c, 'executor', c.executor) === 'antigravity';
-  if (antigravity && !modeSelect.querySelector('[value=desktop]')) modeSelect.add(new Option('跟随 Antigravity 桌面权限', 'desktop'));
-  if (document.activeElement !== modeSelect) modeSelect.value = antigravity ? 'desktop' : editedValue(c, 'mode', c.mode || 'yolo');
+  const desktopOption = modeSelect.querySelector('[value=desktop]');
+  if (antigravity && !desktopOption) modeSelect.add(new Option('跟随 Antigravity 桌面权限', 'desktop'));
+  if (!antigravity) desktopOption?.remove();
+  if (antigravity || document.activeElement !== modeSelect) modeSelect.value = antigravity ? 'desktop' : editedValue(c, 'mode', c.mode || 'yolo');
   modeSelect.disabled = antigravity;
   // 执行器/引擎选择(远程执行器配置变化时重建选项;回合/排队中禁用)
   const exSel = card.querySelector('[name=ex]'), engSel = card.querySelector('[name=eng]');

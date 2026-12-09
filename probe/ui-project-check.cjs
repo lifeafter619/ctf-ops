@@ -154,6 +154,12 @@ module.exports = async page => {
     await quick.locator('[name=go]').click();
     await current.waitForFunction(() => ST.challenges.length === 5);
     check(created.at(-1).executor === 'antigravity' && created.at(-1).model?.modelId === 'ag-model', 'demo mode submits the selected Antigravity model unchanged');
+    const switched = state.challenges.at(-1);
+    switched.executor = 'local';
+    await current.evaluate(() => fetchState(true));
+    const switchedMode = current.locator('.card[data-cid="' + switched.id + '"] [name=mode]');
+    check(await switchedMode.isEnabled() && await switchedMode.inputValue() === 'yolo' && await switchedMode.locator('option[value=desktop]').count() === 0,
+      'a card switched back to ZCode offers only its supported modes');
     check(errors.length === 0, 'project flow has no page errors: ' + errors.join('; '));
   } finally { await context.close(); }
   return { checks, failures };
