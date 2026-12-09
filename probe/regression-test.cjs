@@ -1400,6 +1400,53 @@ function indexFixture(app) {
   return db;
 }
 
+test('HEAD event stream ends without registering a subscriber', async t => {
+  const app = harness(t);
+  await new Promise(resolve => app.server.listen(0, '127.0.0.1', resolve));
+  await new Promise((resolve, reject) => {
+    const req = http.request({ host: '127.0.0.1', port: app.server.address().port, method: 'HEAD', path: '/api/stream',
+      headers: { Authorization: 'Bearer ' + app.store.config.token } }, res => {
+      assert.equal(res.statusCode, 200);
+      res.on('end', resolve); res.resume();
+    });
+    req.on('error', reject);
+    req.setTimeout(500, () => req.destroy(new Error('HEAD stream did not end')));
+    req.end();
+  });
+  assert.equal(app.sseClients.size, 0);
+});
+
+test('output retries short reads without padding text or skipping bytes', async t => {
+  let reads = 0;
+  const app = harness(t, { fs: { ...fs, readSync(fd, buffer, offset, length, position) {
+    reads++;
+    return fs.readSync(fd, buffer, offset, Math.min(2, length), position);
+  } } });
+  const c = app.add('short-output'), text = 'alpha🙂omega';
+  fs.writeFileSync(path.join(app.root, 'tasks', c.dir, 'session.log'), text);
+  const response = await api(app, 'GET', `/api/challenges/${c.id}/output?offset=0`);
+  assert.equal(response.status, 200);
+  assert.equal(response.body.text, text);
+  assert.equal(response.body.next, Buffer.byteLength(text));
+  assert.ok(reads > 1);
+});
+
+test('output handles a file truncated after stat without inventing bytes', async t => {
+  let truncate;
+  const app = harness(t, { fs: { ...fs, readSync(fd, buffer, offset, length, position) {
+    if (truncate) { fs.truncateSync(truncate, 2); truncate = null; }
+    return fs.readSync(fd, buffer, offset, length, position);
+  } } });
+  const c = app.add('truncated-output'), file = path.join(app.root, 'tasks', c.dir, 'session.log');
+  for (const offset of [0, 8]) {
+    fs.writeFileSync(file, 'abcdefghijkl'); truncate = file;
+    const response = await api(app, 'GET', `/api/challenges/${c.id}/output?offset=${offset}`);
+    assert.equal(response.status, 200);
+    assert.equal(response.body.text, offset ? '' : 'ab');
+    assert.equal(response.body.size, 2); assert.equal(response.body.next, 2); assert.equal(response.body.eof, true);
+  }
+});
+
 async function api(app, method, pathname, body, token = app.store.config.token) {
   if (!app.server.listening) await new Promise(resolve => app.server.listen(0, '127.0.0.1', resolve));
   const port = app.server.address().port;
@@ -2616,6 +2663,17 @@ test('stream snapshots and deltas carry matching offsets and stream identity', a
   assert.equal(after.logOffset, before.logOffset + 9);
   assert.ok(after.logTail.endsWith('alphabeta'));
   assert.equal(after.streamId, before.streamId);
+});
+
+test('saturated ring buffer compaction stays proportional to input', t => {
+  const app = harness(t), ring = new app.RingBuf(128 * 1024);
+  let flat = ring.flat, copied = 0;
+  Object.defineProperty(ring, 'flat', { get: () => flat, set: value => { flat = value; copied += value.length; } });
+  const chunk = 'x'.repeat(1024);
+  for (let i = 0; i < 4096; i++) ring.push(chunk);
+  assert.ok(copied <= ring.total * 3, `compacted ${copied} characters for ${ring.total} input characters`);
+  assert.ok(flat.length + ring.chunkLen <= ring.cap * 3, 'retained data stays bounded');
+  assert.equal(ring.tail(ring.cap * 2), 'x'.repeat(ring.cap * 2));
 });
 
 test('ring buffer offsets count discarded characters as well as retained characters', t => {

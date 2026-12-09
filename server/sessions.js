@@ -266,13 +266,13 @@ async function reconcileActionDelivery(c) {
 
 class RingBuf {
   // flat + chunks 两段攒批:流式热路径 push 只做数组 append(均摊 O(1)),
-  // 总长超 2*cap 才 join+裁剪一次;原实现每条 delta 都 buf+x,O(cap) 拷贝随会话变长线性放大
+  // Leave one cap of headroom before retaining two caps, so saturated streams still amortize copying.
   constructor(cap) { this.cap = Math.max(4096, cap); this.flat = ''; this.chunks = []; this.chunkLen = 0; this.total = 0; }
   push(x) {
     if (!x) return;
     this.total += x.length;
     this.chunks.push(x); this.chunkLen += x.length;
-    if (this.flat.length + this.chunkLen > this.cap * 2) {
+    if (this.flat.length + this.chunkLen > this.cap * 3) {
       this.flat = copyText((this.flat + this.chunks.join('')).slice(-this.cap * 2));
       this.chunks = []; this.chunkLen = 0;
     }
