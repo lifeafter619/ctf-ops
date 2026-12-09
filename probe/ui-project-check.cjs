@@ -137,6 +137,17 @@ module.exports = async page => {
     check(paused.preserved, 'saving active settings preserves dormant hosts and mixed engine configuration');
     check(paused.switched, 'switching paused history to local immediately unlocks dispatch and refreshes its directory');
     check(paused.renamed, 'a renamed local session requires redispatch before continuation');
+    const desktop = await current.evaluate(() => {
+      const c = ST.challenges[0];
+      ST.config.executors.push({ ...ST.config.executors[0], id: 'antigravity' });
+      Object.assign(c, { executor: 'antigravity', sessionId: 'ag:history', historyDesktop: 'Antigravity',
+        status: 'idle', turnActive: false, executionPaused: 'Antigravity', remoteSession: null });
+      refreshCardShell(c);
+      const select = els.get(c.id).querySelector('[name=ex]');
+      return { label: select.selectedOptions[0]?.textContent, disabled: select.selectedOptions[0]?.disabled,
+        ssh: [...select.options].find(o => o.value === 'antigravity')?.textContent };
+    });
+    check(desktop.disabled && desktop.label?.includes('Antigravity') && desktop.ssh?.includes('远程'), 'desktop history and a same-name SSH workspace have separate project labels');
     check(errors.length === 0, 'project flow has no page errors: ' + errors.join('; '));
   } finally { await context.close(); }
   return { checks, failures };

@@ -300,6 +300,7 @@ route('POST', /^\/api\/challenges\/reorder$/, async (req, res) => {
 
 route('GET', /^\/api\/challenges\/(c_[0-9a-f]+)\/messages$/, async (req, res, m) => {
   const c = challengeById(m[1]); if (!c) throw httpError(404, '题目不存在');
+  if (isAntigravityHistory(c)) throw httpError(409, ANTIGRAVITY_HISTORY_NOTICE);
   if (!c.sessionId) throw httpError(409, '题目尚未建立会话');
   if (turnActive(c)) throw httpError(409, '回合运行中，保留实时内容');
   const sid = c.sessionId, stream = sessions.get(sid);
@@ -335,6 +336,7 @@ route('POST', /^\/api\/challenges\/(c_[0-9a-f]+)\/verdict$/, async (req, res, m)
 route('POST', /^\/api\/challenges\/(c_[0-9a-f]+)\/action$/, async (req, res, m) => {
   const body = await readJsonBody(req);
   const c = challengeById(m[1]); if (!c) throw httpError(404, '题目不存在');
+  if (isAntigravityHistory(c)) throw httpError(409, ANTIGRAVITY_HISTORY_NOTICE);
   const action = c.pendingAction;
   if (!action || body.sessionId !== c.sessionId || body.revision !== c.verdictRevision || action.revision !== body.revision)
     throw httpError(409, '会话或判定已改变，请刷新');
@@ -528,7 +530,7 @@ route('DELETE', /^\/api\/challenges\/(c_[0-9a-f]+)$/, async (req, res, m, urlObj
   if (!store._save('challenges.json', remaining)) throw httpError(507, '删除状态保存失败，题目与目录均已保留；请检查磁盘后重试');
   const qi = queue.indexOf(c.id); if (qi >= 0) queue.splice(qi, 1);
   indexer.deleteTask(c);
-  zc.desktop?.forget?.(c.sessionId)?.catch(error => log('[zc] 订阅清理失败:', error.message));
+  if (!isAntigravityHistory(c)) zc.desktop?.forget?.(c.sessionId)?.catch(error => log('[zc] 订阅清理失败:', error.message));
   for (const [sid, s] of sessions) if (s.challengeId === c.id) sessions.delete(sid);
   deleteLogTailCache(c.id);
   store.challenges = remaining;

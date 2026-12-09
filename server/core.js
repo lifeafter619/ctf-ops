@@ -174,6 +174,16 @@ function defaultConfig() {
 // ---------------------------------------------------------------------------
 // store:JSON 持久化(防抖+原子写)
 // ---------------------------------------------------------------------------
+const ANTIGRAVITY_HISTORY_NOTICE = '可在此查看已保存的日志。原生会话请在 Antigravity 桌面打开。';
+function isAntigravityHistory(c) {
+  if (c.executor !== 'antigravity' || c.remoteSession) return false;
+  // Older ZCode configurations can also use "antigravity" as an SSH workspace ID.
+  return String(c.sessionId || c.pendingNativeCreate || '').startsWith('ag:')
+    || (!c.sessionId && !c.engine && (c.model?.providerId === 'antigravity' || !store.config.executors.some(e => e.id === c.executor)));
+}
+function managedChallenges() {
+  return store.challenges.filter(c => !isAntigravityHistory(c));
+}
 const store = {
   config: null, boards: [], challenges: [], contests: [], templates: null,
   _timers: {}, _errors: {},
@@ -203,8 +213,9 @@ const store = {
     this._reconciledAt = 0; // 对账闸:重启后必须重新计时,correctStaleRunning 据此准入
     // `_` 前缀是运行时内部字段(如 _reconciledAt):跨重启残留会让 correctStaleRunning
     // 在 reconcile 完成前按上次运行的时间戳误判卡片停滞(重启后必须重新对账计时)
-    for (const c of this.challenges) for (const k of Object.keys(c)) if (k.startsWith('_')) delete c[k];
-    const legacy = this.challenges.filter(c => !c.workspace && c.sessionId && (!c.executor || c.executor === 'local'));
+    const managed = managedChallenges();
+    for (const c of managed) for (const k of Object.keys(c)) if (k.startsWith('_')) delete c[k];
+    const legacy = managed.filter(c => !c.workspace && c.sessionId && (!c.executor || c.executor === 'local'));
     if (legacy.length) {
       let db;
       try {
@@ -217,7 +228,7 @@ const store = {
       } catch (e) { console.error('[idx] 无法恢复旧题工作区，保留原题目录所属项目:', e.message); }
       finally { db?.close(); }
     }
-    for (const c of this.challenges) {
+    for (const c of managed) {
       c.archived = c.archived === true;
       c.contest ||= '';
       c.tasksRoot ||= TASKS_DIR;
@@ -227,7 +238,7 @@ const store = {
       restoreWorkflow(c);
     }
     // 老数据回填执行器归属:未标或指向已删除执行器配置的统一回落 local(派发时会再校验)
-    for (const c of this.challenges) if (c.executor !== 'local' && !this.config.executors.some(e => e.id === c.executor)) {
+    for (const c of managed) if (c.executor !== 'local' && !this.config.executors.some(e => e.id === c.executor)) {
       if (c.executor) {
         c.engine = null; c.sessionId = null; c.remoteSession = null; c.nativeSession = false;
         c.status = c.flag ? 'solved' : 'draft';

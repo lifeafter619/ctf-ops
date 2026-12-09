@@ -47,8 +47,9 @@ function executorRestartRequired(id) {
   return !saved || !live || key(saved) !== key(live);
 }
 function challengeLocation(c) {
+  if (isAntigravityHistory(c)) return { historyDesktop: 'Antigravity', executionPaused: ANTIGRAVITY_HISTORY_NOTICE, projectPath: challengeDir(c) };
   const remote = executorConfig(executorIdOf(c));
-  return { executionPaused: executionPauseReason(c), projectPath: remote
+  return { historyDesktop: null, executionPaused: executionPauseReason(c), projectPath: remote
     ? path.posix.join(c.remoteSession?.root || remote.remoteRoot, selectedRemoteEngine(c, remote) === 'zcode' ? 'tasks' : '', c.dir)
     : challengeDir(c) };
 }
@@ -58,7 +59,7 @@ function assertExecutor(id) {
 }
 function validateExecutorSelection(c, body) {
   const executor = body.executor === undefined ? executorIdOf(c) : String(body.executor);
-  assertExecutor(executor);
+  if (executor !== c.executor || !isAntigravityHistory(c)) assertExecutor(executor);
   const changedExecutor = executor !== executorIdOf(c);
   const engine = body.engine === undefined ? (changedExecutor ? null : c.engine || null)
     : body.engine == null || body.engine === '' ? null : String(body.engine);
@@ -72,6 +73,11 @@ function validateExecutorSelection(c, body) {
 }
 function applyExecutorSelection(c, selection) {
   let sid;
+  if (selection.changed && isAntigravityHistory(c)) {
+    if (c.model?.providerId === 'antigravity') c.model = null;
+    delete c.nativeCursor;
+    delete c.pendingNativeCreate;
+  }
   if (selection.changed && c.sessionId) {
     sid = c.sessionId;
     resetWorkflow(c);
@@ -86,11 +92,12 @@ function releaseExecutorSession(c, sid) {
   flushLogBuf(c, sid, true);
   if (!sessions.get(sid)?.logBuf) sessions.delete(sid);
   sidIndex.delete(sid); indexer.forgetNativeTitle(sid);
-  zc.desktop?.forget?.(sid)?.catch(error => log('[zc] 订阅清理失败:', error.message));
+  if (!sid.startsWith('ag:')) zc.desktop?.forget?.(sid)?.catch(error => log('[zc] 订阅清理失败:', error.message));
 }
 const remoteExecutors = new Map(); // id → RemoteCliExecutor(M2 起)
 function resolveExecutor(c) {
   const id = executorIdOf(c);
+  if (isAntigravityHistory(c)) throw httpError(409, ANTIGRAVITY_HISTORY_NOTICE);
   if (id === 'local') return zc;
   const paused = executionPauseReason(c);
   if (paused) throw httpError(503, paused);
@@ -176,7 +183,7 @@ function validateExecutors(list) {
   return out;
 }
 // 并发闸按执行器分池:一台远程服务器满载不影响本机与其他服务器出队
-const runningCount = exId => store.challenges.filter(c => executorIdOf(c) === exId && turnActive(c)).length;
+const runningCount = exId => store.challenges.filter(c => executorIdOf(c) === exId && turnActive(c) && !isAntigravityHistory(c)).length;
 const poolFull = c => runningCount(executorIdOf(c)) >= slotsOf(c);
 const queuedReturnStatus = c => c.queuedFrom || (c.sessionId ? idleStatus(c) : 'draft');
 
@@ -199,7 +206,7 @@ function pump() {
   for (const id of [...slotWaiters]) { slotWaiters.delete(id); const c = challengeById(id); if (c) autoWriteup(c); }
   if (!queue.length) return;
   const byId = new Map(), active = new Map();
-  for (const c of store.challenges) {
+  for (const c of managedChallenges()) {
     byId.set(c.id, c);
     if (turnActive(c)) { const id = executorIdOf(c); active.set(id, (active.get(id) || 0) + 1); }
   }
