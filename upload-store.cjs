@@ -76,8 +76,8 @@ class UploadStore {
       if (prior.dir === dir && prior.signature === signature(path.join(dir, prior.name))) return prior;
       this.cancel(prior);
     }
-    const all = [...this.sessions.values()], pending = all.filter(s => !s.done);
-    if (pending.some(s => !s.cancelled && s.owner === owner && s.name.toLowerCase() === input.name.toLowerCase())) throw error(409, 'Same filename has an unfinished upload; resume or cancel it first');
+    const all = [...this.sessions.values()], pending = all.filter(s => !s.done && !s.cancelled);
+    if (pending.some(s => s.owner === owner && s.name.toLowerCase() === input.name.toLowerCase())) throw error(409, 'Same filename has an unfinished upload; resume or cancel it first');
     if (pending.length >= 128 || pending.filter(s => s.owner === owner).length >= 16 || pending.reduce((n, s) => n + s.size, input.size) > 64 * 1024 ** 3) throw error(503, 'Pending uploads are full; finish or cancel existing uploads');
     // Completed receipts contain no partial bytes and are bounded independently.
     const receipts = all.filter(s => s.done);
@@ -171,6 +171,12 @@ class UploadStore {
     try { this.persist(s); } catch (e) { delete s.done; throw e; }
   }
   deferCancel(s, cleanup) {
+    // Remote cleanup has its own durable backlog. Never evict an unprocessed remote deletion.
+    const backlog = [...this.sessions.values()].filter(item => item.cancelled);
+    if (backlog.some(item => item.owner === s.owner && item.name === s.name && item.size === s.size
+      && item.sha256 === s.sha256 && item.cleanup?.executor === cleanup.executor
+      && item.cleanup?.dir === cleanup.dir && item.cleanup?.route === cleanup.route)) return this.cancel(s);
+    if (backlog.length >= 256) throw error(503, 'Remote cleanup queue is full; retry cancellation after remote recovery');
     const queued = { ...s, id: crypto.randomBytes(32).toString('hex'), cancelled: true, done: false, cleanup };
     this.persist(queued);
     try { this.cancel(s); }

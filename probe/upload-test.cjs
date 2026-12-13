@@ -94,6 +94,32 @@ test('case-only replacement keeps the canonical remote attachment path', async t
   assert.equal((await request('POST', '/uploads/' + id + '/complete', '{}')).status, 200);
   assert.equal(c.attachments.length, 1); assert.equal(c.attachments[0].origName, 'Original.bin');
 });
+test('deferred cancellations use a separate bounded backlog and deduplicate after restart', t => {
+  const { UploadStore, CHUNK_SIZE } = require('../upload-store.cjs');
+  const { root } = harness(t), receipts = path.join(root, 'receipts'), owner = 'c_test';
+  const cleanup = { executor: 'fixture', route: 'offline', dir: 'task' };
+  let store = new UploadStore(receipts);
+  const start = (name, size = 0) => {
+    const hashes = Array(Math.ceil(size / CHUNK_SIZE)).fill(checksum('chunk'));
+    const session = store.init(owner, { name, size, hashes }, root, Number.MAX_SAFE_INTEGER);
+    session.sha256 = checksum(name);
+    return session;
+  };
+  store.deferCancel(start('large', 64 * 1024 ** 3), cleanup);
+  for (let i = 1; i < 256; i++) store.deferCancel(start('part-' + i), cleanup);
+  store = new UploadStore(receipts);
+  assert.deepEqual(store.pending(owner), []);
+  store.deferCancel(start('part-1'), cleanup);
+  assert.equal(store.sessions.size, 256);
+  const live = start('live', 1);
+  assert.throws(() => store.deferCancel(live, cleanup), e => e.status === 503);
+  assert.equal(store.get(owner, live.id), live, 'overflow preserves the retryable upload');
+  assert.equal(store.pending(owner).length, 1);
+  store.cancel(store.sessions.values().next().value);
+  store.deferCancel(live, cleanup);
+  assert.deepEqual(store.pending(owner), []);
+});
+
 test('offline remote cancellation releases the card and records deferred remote cleanup', async t => {
   const { app, c, ex, request } = await setup(t), input = descriptor('input.bin', Buffer.from('one'));
   ex.prepareWorkspace = async () => { throw new Error('offline'); };
