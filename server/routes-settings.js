@@ -144,6 +144,7 @@ route('PUT', /^\/api\/config$/, async (req, res) => {
     cfg.demo = { enabled: demo.enabled, title: demo.title.trim(), models };
   }
   if (body.defaultMode !== undefined) { if (!['yolo', 'build', 'plan'].includes(body.defaultMode)) throw httpError(400, 'defaultMode 非法'); cfg.defaultMode = body.defaultMode; }
+  if (body.retryConnection !== undefined) { if (typeof body.retryConnection !== 'boolean') throw httpError(400, 'retryConnection 必须为布尔值'); cfg.retryConnection = body.retryConnection; }
   if (body.autoWriteup !== undefined) { if (typeof body.autoWriteup !== 'boolean') throw httpError(400, 'autoWriteup 必须为布尔值'); cfg.autoWriteup = body.autoWriteup; }
   if (body.executors !== undefined) cfg.executors = validateExecutors(body.executors);
   if (body.linux !== undefined) {

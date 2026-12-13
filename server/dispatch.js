@@ -187,7 +187,7 @@ async function startSession(c) {
     resetWorkflow(c);
     c.sessionId = sid; c.sessionDir = c.dir; c.nativeSession = native;
     if (ex !== zc) c.remoteSession = { id: sid, executor: ex.id, engine: 'zcode', dir: c.dir, root: ex.cfg.remoteRoot, native: true,
-      workspace: { ...workspace, ...r.result.workspace } };
+      workspace: { remoteTarget: { host: ex.cfg.host, username: ex.cfg.user, port: ex.cfg.port || 22 }, ...workspace, ...r.result.workspace } };
     const s = trackSession(sid, c);
     s.unpersisted = true;
     if (native) s.nativeSettings = applied;
@@ -380,9 +380,20 @@ function pullRemoteArtifacts(c, ex) {
   if (!ex || artifactPulls.has(c.id)) return artifactPulls.get(c.id);
   const sid = c.sessionId;
   const current = () => challengeById(c.id) === c && c.sessionId === sid;
-  const pulling = Promise.resolve(uploads.get(c.id)).then(() => { assertRemoteSessionRoute(c, ex.cfg); return ex.pullArtifacts(c); })
-    .then(note => { if (current()) { addTimeline(c, 'artifacts-pulled', note ? clipText(`${ex.id}，${note}`, 160) : ex.id); saveChallenges(); } })
-    .catch(e => { if (current()) { addTimeline(c, 'artifacts-pull-failed', clipText(String(e.message || e.code || e), 160)); saveChallenges(); } })
+  // 等待锁的后续回合不能因传输失败而中断；手动请求需拿到原始错误。
+  const pulling = Promise.resolve(uploads.get(c.id)).then(() => {
+    if (!current()) throw httpError(409, '会话已改变，请刷新');
+    assertRemoteSessionRoute(c, ex.cfg);
+    return ex.pullArtifacts(c);
+  }).then(note => ({ note }), error => ({ error: error || new Error('产物回收失败') }))
+    .then(result => {
+      if (!current()) return { error: httpError(409, '会话已改变，请刷新') };
+      const { error, note } = result;
+      if (error) addTimeline(c, 'artifacts-pull-failed', clipText(String(error.message || error.code || error), 160));
+      else addTimeline(c, 'artifacts-pulled', note ? clipText(`${ex.id}，${note}`, 160) : ex.id);
+      saveChallenges(); sseSend({ type: 'refresh' });
+      return result;
+    })
     .finally(() => { if (artifactPulls.get(c.id) === pulling) artifactPulls.delete(c.id); });
   artifactPulls.set(c.id, pulling);
   return pulling;
@@ -415,7 +426,8 @@ async function startRemoteSession(c, ex) {
     const prompt = renderPrompt(c, remotePromptCtx(ex, c)) + REMOTE_PROMPT_APPENDIX;
     resetWorkflow(c);
     c.sessionId = sid; c.engine = engine; c.nativeSession = false;
-    c.remoteSession = { id: null, executor: ex.id, engine, dir: c.dir, root: ex.cfg.remoteRoot };
+    c.remoteSession = { id: null, executor: ex.id, engine, dir: c.dir, root: ex.cfg.remoteRoot,
+      remoteTarget: { host: ex.cfg.host, username: ex.cfg.user, port: ex.cfg.port || 22 } };
     const s = trackSession(sid, c);
     s.remoteSid = null; s.executorId = ex.id;
     s.turnGeneration = (s.turnGeneration || 0) + 1;

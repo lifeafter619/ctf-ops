@@ -16,6 +16,7 @@ function syncProjectDestination() {
   destination.textContent = remote
     ? `远程解题目录：${remote.remoteRoot.replace(/\/+$/, '')}/tasks\n附件本机留存：${localTasks}`
     : `本机题目目录：${localTasks}`;
+  if (dispatchBlock(id)) destination.textContent += `\n${dispatchBlock(id)}，可先保存草稿。`;
 }
 composer.querySelector('[name=executor]').onchange = syncProjectDestination;
 // 粘贴推进到下一个空栏;回车推进到紧邻下一栏;最后一栏之后落到附件区

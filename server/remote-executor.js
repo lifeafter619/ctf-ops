@@ -124,6 +124,11 @@ class RemoteCliExecutor {
     clearTimeout(this.probeTimer);
     this.probing = Promise.resolve().then(async () => {
       try {
+        if (!fs.existsSync(path.join(__dirname, 'server', 'untar.cjs'))) {
+          this.down = true; this.error = '本机缺少 server/untar.cjs，请修复安装后再派发';
+          this.readiness = { ok: false, checkedAt: now(), msg: this.error };
+          return;
+        }
         const script = fs.readFileSync(path.join(__dirname, 'remote', 'health.py'), 'utf8');
         const output = await this.exec('python3 -c ' + shellQuote(script) + ' ' + engines.map(shellQuote).join(' '), 30000);
         this.down = false; this.error = '';
@@ -185,10 +190,10 @@ class RemoteCliExecutor {
   transfer(sourceCmd, sourceArgs, destCmd, destArgs, progress) {
     return new Promise((resolve, reject) => {
       const children = [];
-      let err = '', output = '', closed = 0, settled = false;
+      let output = '', closed = 0, settled = false, pipeError, pipeTimer;
       const fail = e => {
         if (settled) return;
-        settled = true; clearTimeout(timer);
+        settled = true; clearTimeout(timer); clearTimeout(pipeTimer);
         for (const p of children) try { p.kill(); } catch {}
         reject(e);
       };
@@ -198,12 +203,21 @@ class RemoteCliExecutor {
           const p = this.spawn(cmd, args);
           children.push(p);
           p.on('error', fail);
-          for (const stream of [p.stdin, p.stdout, p.stderr]) stream.on('error', fail);
-          p.stderr.setEncoding('utf8'); p.stderr.on('data', d => { err = (err + d).slice(-4000); });
+          let err = '';
+          for (const stream of [p.stdin, p.stdout, p.stderr]) stream.on('error', e => {
+            // 解包进程异常退出时，管道错误可能先于 stderr 和 close 到达。
+            if (settled) return;
+            if (stream !== children[1]?.stdin || !['EPIPE', 'ECONNRESET', 'EOF', 'ERR_STREAM_DESTROYED'].includes(e.code)) return fail(e);
+            if (!pipeError) { pipeError = e; pipeTimer = setTimeout(() => fail(e), 500); }
+          });
+          p.stderr.setEncoding('utf8'); p.stderr.on('data', d => { err = (err + d).slice(0, 4000); });
           p.on('close', code => {
             if (settled) return;
-            if (code !== 0) return fail(new Error(`${path.basename(cmd)} 传输失败(退出码 ${code}): ${err.trim().slice(-500)}`));
-            if (++closed === 2) { settled = true; clearTimeout(timer); resolve(output); }
+            if (code !== 0) return fail(new Error(`${path.basename(cmd)} 传输失败(退出码 ${code}): ${err.trim().slice(0, 500)}`));
+            if (++closed === 2) {
+              if (pipeError) return fail(pipeError);
+              settled = true; clearTimeout(timer); resolve(output);
+            }
           });
         }
         children[0].stdin.end();
@@ -337,7 +351,7 @@ class RemoteCliExecutor {
     // ssh tar -cf - | 本机解包:拉回流必须双进程管道(exec 只看退出码拿不到 stdout)。
     // 本机一侧不用系统 tar:Windows 自带的 bsdtar 把中文文件名解成乱码,表情、韩文等代码页之外的名字直接失败(见 untar.cjs)
     const report = await this.transfer('ssh', this.sshArgs(`tar -C ${dir} ${excludes} -cf - .`),
-      process.execPath, [path.join(__dirname, 'untar.cjs'), target]);
+      process.execPath, [path.join(__dirname, 'server', 'untar.cjs'), target]);
     // 返回给时间线的附注:有条目没落到本机(链接、Windows 不能用的名字)时说明数量和例子
     try {
       const { skipped, examples } = JSON.parse(String(report).trim().split('\n').pop());

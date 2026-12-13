@@ -79,7 +79,13 @@ async function stateResponse(req, res, m, urlObj) {
   const wantLogs = urlObj.searchParams.get('logs') !== '0';
   const snapshot = c => {
     // timeline 只发 UI 实际消费的尾 8 条(console.html 的变更签名也按尾 8 条算),整场大题能省上千条 JSON 序列化
+    const history = c.timeline || [];
+    const artifact = c.remoteSession && history.findLast(e => ['artifacts-pulled', 'artifacts-pull-failed', 'dispatched', 'executor-changed'].includes(e.event));
     const o = { ...c, ...challengeLocation(c),
+      artifactFailure: artifact?.event === 'artifacts-pull-failed' ? artifact : null,
+      failureCounts: { turn: history.filter(e => e.event === 'turn-failed').length,
+        dispatch: history.filter(e => e.event === 'dispatch-failed').length,
+        pull: history.filter(e => e.event === 'artifacts-pull-failed').length },
       uploadProgress: uploadProgress.get(c.id)?.data || null,
       pendingUploads: uploadStore.pending(c.id),
       _reconciledAt: undefined, turnActive: turnActive(c),
@@ -128,7 +134,7 @@ async function stateResponse(req, res, m, urlObj) {
     boards: store.boards, variants, contests: store.contests,
     config: { port: cfg.port, zcodeCli: cfg.zcodeCli, workspace: cfg.workspace, defaultModel: cfg.defaultModel,
       demo: cfg.demo, defaultMode: cfg.defaultMode, maxConcurrent: cfg.maxConcurrent, flagRegex: cfg.flagRegex, flagFormats: cfg.flagFormats, flagAuto: cfg.flagAuto !== false, ringBufferKB: cfg.ringBufferKB,
-      autoWriteup: cfg.autoWriteup, maxUploadMB: cfg.maxUploadMB, resumableUploads: true, shortcuts: cfg.shortcuts, executors: executorConfigs(), savedExecutors: cfg.executors || [],
+      autoWriteup: cfg.autoWriteup, retryConnection: cfg.retryConnection === true, maxUploadMB: cfg.maxUploadMB, resumableUploads: true, shortcuts: cfg.shortcuts, executors: executorConfigs(), savedExecutors: cfg.executors || [],
       linux: cfg.linux, mcp: { node: process.execPath, server: MCP_SERVER },
       tokenMasked: cfg.token.slice(0, 4) + '…' + cfg.token.slice(-4) },
     executors: [
@@ -324,6 +330,31 @@ route('GET', /^\/api\/challenges\/(c_[0-9a-f]+)\/messages$/, async (req, res, m)
     if (!remaining) break;
   }
   json(res, 200, { sessionId: sid, streamId: log.streamId, logOffset: log.logOffset ?? log.tail.length, messages });
+});
+
+route('POST', /^\/api\/challenges\/(c_[0-9a-f]+)\/pull-artifacts$/, async (req, res, m) => {
+  const body = await readJsonBody(req);
+  const c = challengeById(m[1]); if (!c) throw httpError(404, '题目不存在');
+  if (typeof body?.sessionId !== 'string' || !body.sessionId) throw httpError(400, '请提供 sessionId');
+  if (body.sessionId !== c.sessionId) throw httpError(409, '会话已改变，请刷新');
+  if (c.archived) throw httpError(409, '题目已归档，请恢复后再回收');
+  if (turnActive(c) || c.status === 'queued' || dispatches.has(c.id) || hasPendingUploads(c) || artifactPulls.has(c.id))
+    throw httpError(409, '回合、派发、上传或产物回收进行中，请稍后重试');
+  const saved = c.remoteSession;
+  if (!saved || executorIdOf(c) === 'local' || c.status === 'draft') throw httpError(409, '当前题目没有远程会话');
+  const ex = resolveExecutor(c);
+  if (ex.stopped || ex.down || executorRestartRequired(ex.id)) throw httpError(503, '远程执行器不可用或配置待重启');
+  // 同名执行器可能已被重新配置；旧记录缺少主机快照时不猜测目标。
+  const target = saved.native ? saved.workspace?.remoteTarget : saved.remoteTarget;
+  if (ex.runs?.has(c.id) || saved.executor !== ex.id || saved.engine !== ex.engineOf(c) || saved.dir !== c.dir
+      || (c.sessionDir && c.sessionDir !== c.dir) || typeof saved.root !== 'string' || !saved.root
+      || saved.root.replace(/\/+$/, '') !== ex.cfg.remoteRoot.replace(/\/+$/, '') || (saved.native && saved.id !== c.sessionId)
+      || typeof target?.host !== 'string' || target.host.toLowerCase() !== ex.cfg.host.toLowerCase()
+      || target.username !== ex.cfg.user || Number(target.port || 22) !== Number(ex.cfg.port || 22))
+    throw httpError(409, '远程会话、执行器或项目路径不匹配，无法安全回收');
+  const { error, note } = await pullRemoteArtifacts(c, ex);
+  if (error) throw error.status ? error : httpError(502, String(error.message || error.code || error));
+  json(res, 200, { ok: true, sessionId: c.sessionId, note: note || '', timeline: c.timeline.slice(-8) });
 });
 
 route('POST', /^\/api\/challenges\/(c_[0-9a-f]+)\/verdict$/, async (req, res, m) => {

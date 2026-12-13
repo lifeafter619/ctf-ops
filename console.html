@@ -86,6 +86,7 @@
       </select>
       <button class="tbtn" id="filter-clear">清除筛选</button>
       <button class="tbtn" id="contest-archive" hidden>归档整场比赛</button>
+      <button class="tbtn" id="contest-report">比赛复盘</button>
       <span id="filter-count" aria-live="polite"></span>
     </div>
     <div id="filter-empty" hidden>没有匹配的题目，可更换关键词或清除筛选。</div>
@@ -114,6 +115,10 @@
 <datalist id="contest-names"></datalist>
 
 <div id="drawer-backdrop" hidden></div>
+<dialog id="report-dialog" aria-labelledby="report-title">
+  <div class="error-dialog-head"><h2 id="report-title">比赛复盘</h2><button class="x" id="report-close" aria-label="关闭复盘" autofocus>✕</button></div>
+  <div id="report-content"></div>
+</dialog>
 <dialog id="error-dialog" aria-labelledby="error-title" aria-describedby="error-context">
   <div class="error-dialog-head"><h2 id="error-title">错误详情</h2><button class="x" id="error-close" aria-label="关闭错误详情" autofocus>✕</button></div>
   <div id="error-context"></div>

@@ -22,7 +22,8 @@ function harness(t, options = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ctf-console-test-'));
   fs.cpSync(path.join(__dirname, '..', 'remote'), path.join(root, 'remote'), { recursive: true, filter: source => !source.endsWith('__pycache__') });
   fs.copyFileSync(path.join(__dirname, '..', 'upload-hash.js'), path.join(root, 'upload-hash.js'));
-  fs.copyFileSync(path.join(__dirname, '..', 'server', 'untar.cjs'), path.join(root, 'untar.cjs'));
+  fs.mkdirSync(path.join(root, 'server'));
+  fs.copyFileSync(path.join(__dirname, '..', 'server', 'untar.cjs'), path.join(root, 'server', 'untar.cjs'));
   fs.copyFileSync(path.join(__dirname, '..', 'console.html'), path.join(root, 'console.html'));
   fs.cpSync(path.join(__dirname, '..', 'web'), path.join(root, 'web'), { recursive: true });
   const timers = new Set();
@@ -73,7 +74,7 @@ function harness(t, options = {}) {
     clearTimeout, setInterval: (fn, ms) => { intervals.set(ms, fn); return 0; }, clearInterval,
   });
   // Baseline comparisons (performance-check, load-check) evaluate older sources that predate some of these names.
-  const exported = 'store zc ZcClient RingBuf sessions queue pump indexer server INDEX_REQUIRED_COLS T_GLOBAL SEARCH_POLICY DEFAULT_TEMPLATES renderPrompt precheckModel makeFlagWindow newChallenge mirrorMeta dispatchChallenge stopChallenge feedChallenge turnStarted turnCompleted appendDelta flushAllLogs setStatus reconcile correctStaleRunning sseClients sseSend autoWriteup nativeWorkspace pauseNativeSessions killOrphanAppServer sidIndex challengeBySession RemoteCliExecutor remoteExecutors executorIdOf startupRemoteExecutors cleanupCancelledUploads parseQuizAnswers quizChannels quizLevelParams armStartupWatch verifyWriteupArtifact extractWriteupBlock sanitizeTitle remoteSafeNameOk restoreWorkflow upgradeFactoryTemplates setStall logTailCache'.split(' ');
+  const exported = 'store zc ZcClient RingBuf sessions queue pump indexer server INDEX_REQUIRED_COLS T_GLOBAL SEARCH_POLICY DEFAULT_TEMPLATES renderPrompt precheckModel makeFlagWindow newChallenge mirrorMeta dispatchChallenge stopChallenge feedChallenge turnStarted turnCompleted turnFailed appendDelta flushAllLogs setStatus reconcile correctStaleRunning sseClients sseSend autoWriteup nativeWorkspace pauseNativeSessions killOrphanAppServer sidIndex challengeBySession RemoteCliExecutor remoteExecutors executorIdOf startupRemoteExecutors cleanupCancelledUploads parseQuizAnswers quizChannels quizLevelParams armStartupWatch verifyWriteupArtifact extractWriteupBlock sanitizeTitle remoteSafeNameOk restoreWorkflow upgradeFactoryTemplates setStall logTailCache'.split(' ');
   if (!monolith) for (const name of PARTS.slice(0, -1)) vm.runInContext(readPart(name), context, { filename: partFile(repo, name) });
   const app = vm.runInContext(source.slice(0, boundary)
     + `\n({${exported.map(name => `${name}: typeof ${name} === 'undefined' ? undefined : ${name}`).join(', ')}})`, context);
@@ -6311,9 +6312,14 @@ test('artifact pull extracts into a Windows task path with whichever tar is firs
   assert.equal(packed.status, 0, String(packed.stderr));
   fs.writeFileSync(archive, packed.stdout);
   const transfer = ex.transfer.bind(ex);
-  // The real local tar receives "...\tasks\...\artifacts\remote-srv1", which GNU tar would unescape.
-  ex.transfer = (cmd, args, dest, destArgs) => transfer(process.execPath,
-    ['-e', "process.stdout.end(require('fs').readFileSync(process.argv[1]))", archive], dest, destArgs);
+  // Only replace SSH: run the actual unpacker with the same layout as console.js.
+  ex.transfer = (cmd, args, dest, destArgs) => {
+    assert.equal(dest, process.execPath);
+    assert.equal(destArgs[0], path.join(app.root, 'server', 'untar.cjs'));
+    assert.equal(fs.existsSync(path.join(app.root, 'untar.cjs')), false);
+    return transfer(process.execPath,
+      ['-e', "process.stdout.end(require('fs').readFileSync(process.argv[1]))", archive], dest, destArgs);
+  };
   await ex.pullArtifacts(c);
   assert.equal(fs.readFileSync(path.join(app.root, 'tasks', c.dir, 'artifacts', 'remote-' + ex.id, 'sub', 'keep.txt'), 'utf8'), 'remote artifact');
 });
@@ -6391,6 +6397,57 @@ for (const action of ['rename', 'delete', 'executor', 'feed', 'redispatch']) {
     pending.resolve(); await tick();
   });
 }
+
+test('manual artifact pull checks session, route and lifecycle, serializes and exposes timeline', async t => {
+  const app = harness(t), c = app.add('manual-pull');
+  const cfg = { ...EXEC_CFG, engines: ['zcode'], remoteRoot: '/srv/fixture' };
+  const ex = new app.RemoteCliExecutor(cfg); ex.down = false;
+  app.store.config.executors = [cfg]; app.remoteExecutors.set(cfg.id, ex);
+  const sessionId = 'sess_fixture', url = `/api/challenges/${c.id}/pull-artifacts`;
+  const target = { host: cfg.host, username: cfg.user, port: 22 };
+  const remote = { native: true, id: sessionId, executor: cfg.id, engine: 'zcode', root: cfg.remoteRoot, dir: c.dir, workspace: { remoteTarget: target } };
+  Object.assign(c, { executor: cfg.id, engine: 'zcode', sessionId, status: 'idle', nativeSession: true, remoteSession: remote });
+  const post = (body = { sessionId }) => api(app, 'POST', url, body);
+  let calls = 0;
+  ex.pullArtifacts = async () => { calls++; throw new Error('fixture unpack failed'); };
+  assert.equal((await post({})).status, 400);
+  assert.equal((await post({ sessionId: 'old' })).status, 409);
+  for (const patch of [{ archived: true }, { status: 'running' }, { status: 'queued' }, { executor: 'local' }, { remoteSession: null },
+    ...[{ dir: 'other' }, { root: '/other' }, { executor: 'other' }, { engine: 'other' }, { id: 'old' },
+      { workspace: {} }, { native: false, remoteTarget: { ...target, host: 'other' } },
+      ...[{ host: 'other' }, { port: 2222 }, { username: 'other' }].map(change => ({ workspace: { remoteTarget: { ...target, ...change } } }))
+    ].map(change => ({ remoteSession: { ...remote, ...change } }))]) {
+    const before = { ...c }; Object.assign(c, patch);
+    assert.equal((await post()).status, 409, JSON.stringify(patch)); Object.assign(c, before);
+  }
+  assert.equal(calls, 0);
+  const failure = await post();
+  assert.equal(failure.status, 502); assert.match(failure.body.error, /fixture unpack failed/);
+  const state = (await api(app, 'GET', '/api/state?logs=0')).body;
+  assert.equal(state.challenges[0].timeline.at(-1).event, 'artifacts-pull-failed');
+  const started = deferred(), done = deferred();
+  ex.pullArtifacts = () => { calls++; started.resolve(); return done.promise; };
+  const pulling = post(); await started.promise;
+  assert.equal((await post()).status, 409);
+  assert.equal((await api(app, 'POST', '/api/challenges/archive', { id: c.id, archived: true })).status, 409);
+  done.resolve('fixture note');
+  const success = await pulling;
+  assert.equal(success.status, 200); assert.equal(success.body.note, 'fixture note');
+  assert.equal(success.body.timeline.at(-1).event, 'artifacts-pulled');
+  const delta = await api(app, 'GET', `/api/state?timelineSince=${state.timelineAt}`);
+  assert.equal(delta.body.challenges[0].timeline.at(-1).event, 'artifacts-pulled');
+  assert.equal(calls, 2);
+});
+
+test('artifact transfer preserves unpacker stderr ahead of pipe noise and stack tail', async t => {
+  const app = remoteHarness(t);
+  const result = app.ex.transfer('ssh', [], process.execPath, []);
+  const [src, dest] = app.spawned;
+  dest.stdin.emit('error', Object.assign(new Error('write EPIPE'), { code: 'EPIPE' }));
+  dest.stderr.emit('data', 'fixture unpack root cause\n' + 'x'.repeat(5000));
+  src.stderr.emit('data', 'unrelated warning'); dest.emit('close', 2);
+  await assert.rejects(result, /fixture unpack root cause/);
+});
 
 test('remote artifact pull rejects a junction outside the task directory', async t => {
   const app = remoteHarness(t), c = app.add('remote-artifact-link');
@@ -7610,4 +7667,36 @@ test('Linux probes survive unchanged pool saves but reject connection changes ev
   await api(app, 'PUT', '/api/config', { linux: config });
   pending.resolve({ checkedAt: Date.now(), sshOk: true, systemOk: false });
   assert.equal((await again).status, 409);
+});
+
+
+test('failed turn recovery rejects stale identities and never stops a newer turn', async t => {
+  const app = harness(t), c = app.add('resume-guard');
+  await app.dispatchChallenge(c, true);
+  app.turnFailed(c, { message: 'Model request failed.' });
+  const body = { sessionId: c.sessionId, alertAt: c.alert.t, text: 'resume' };
+  const send = data => api(app, 'POST', `/api/challenges/${c.id}/message`, data);
+  assert.equal((await send({ ...body, sessionId: 'old' })).status, 409);
+  assert.equal((await send({ ...body, alertAt: 0 })).status, 409);
+  assert.equal((await send(body)).status, 200);
+  assert.equal((await send(body)).status, 409);
+  assert.equal(c.status, 'running');
+});
+
+test('connection recovery is opt-in, bounded and cancelled by desktop takeover', async t => {
+  const retries = [];
+  const app = harness(t, { setTimeout(fn, ms) {
+    if (fn.name === 'retryConnection') { retries.push(fn); return null; }
+    return setTimeout(fn, ms);
+  } });
+  const c = app.add('connection-guard');
+  await app.dispatchChallenge(c, true);
+  const fail = () => app.turnFailed(c, { message: 'Cannot connect to API:' });
+  fail(); assert.equal(retries.length, 0);
+  app.store.config.retryConnection = true;
+  app.turnStarted(c); fail(); assert.equal(retries.length, 1);
+  app.turnStarted(c); await retries.shift()(); assert.equal(c.timeline.filter(e => e.event === 'manual-message').length, 0);
+  fail(); assert.equal(retries.length, 1);
+  await retries.shift()(); assert.equal(c.status, 'running');
+  fail(); assert.equal(retries.length, 0);
 });

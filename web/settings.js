@@ -412,7 +412,14 @@ async function renderDispTab(body) {
   s2.innerHTML = `<div class="sec-t">并行与收尾</div>
     <div class="row3" style="align-items:flex-start"><div class="fld" style="flex:1"><label>同时解题数</label><input name="mc" type="number" min="1" max="16" value="${cfg.maxConcurrent}"><span class="hint">超出的题自动排队</span></div>
     <div class="fld" style="flex:1"><label>新题默认权限</label><select name="md"><option value="yolo">yolo · 全自动</option><option value="build">build · 操作前确认</option><option value="plan">plan · 只读分析</option></select><span class="hint">单题可在卡片上另选</span></div></div>
-    <label class="checkrow"><input type="checkbox" name="aw"> flag 判定正确后，自动让解题 Agent 写 writeup</label>`;
+    <label class="checkrow"><input type="checkbox" name="aw"> flag 判定正确后，自动让解题 Agent 写 writeup</label>
+    <label class="checkrow"><input type="checkbox" name="retry-connection"> 连接中断时，15–30 秒后自动续喂一次（可能消耗模型额度，关闭提醒可取消）</label>`;
+  const retry = s2.querySelector('[name=retry-connection]');
+  retry.checked = cfg.retryConnection === true;
+  retry.onchange = async () => {
+    const value = retry.checked;
+    if (!await saveSetting({ retryConnection: value }, value ? '已开启连接中断恢复' : '已关闭连接中断恢复')) retry.checked = !value;
+  };
   const mc = s2.querySelector('[name=mc]'), md = s2.querySelector('[name=md]'), aw = s2.querySelector('[name=aw]');
   md.value = cfg.defaultMode || 'yolo'; aw.checked = cfg.autoWriteup !== false;
   mc.onchange = () => { if (mc.reportValidity()) saveSetting({ maxConcurrent: Number(mc.value) }, '同时解题数已保存'); };

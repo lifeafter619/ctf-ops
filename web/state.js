@@ -215,7 +215,7 @@ function applyTaskFilters() {
     let matches = inView && visibleBoards.has(c.boardId) && matchesContest(c);
     if (filtering && matches) {
       const content = query ? [c.title, c.contest, c.platformId, c.desc, c.url, c.flag, ...Object.values(c.extra || {}), ...(c.attachments || []).map(a => a.origName)].join('\n').toLowerCase() : '';
-      matches = content.includes(query) && (!status || (status === 'running' ? isRunning(c) : status === 'attention' ? needsAttention(c) : c.status === status));
+      matches = content.includes(query) && (!status || (status === 'running' ? isRunning(c) : status === 'attention' ? needsAttention(c) : displayStatus(c) === status));
     }
     const dialog = card.querySelector('.output-dialog[open]');
     if (dialog && !inView) dialog.close();
@@ -246,6 +246,25 @@ function applyTaskFilters() {
   group.disabled = group.getAttribute('aria-busy') === 'true' || !ST.challenges.some(c => c.contest === contest && !!c.archived === archived);
 }
 // 搜索即键即滤(几十题规模下每键全量过滤无感,防抖反而引入可感的结果延迟)
+$('#report-close').onclick = () => $('#report-dialog').close();
+$('#contest-report').onclick = () => {
+  const rows = ST.challenges.filter(matchesContest);
+  const sum = key => rows.reduce((n, c) => n + (c.failureCounts?.[key] || 0), 0);
+  $('#report-title').textContent = '比赛复盘 · ' + ($('#task-contest').selectedOptions[0]?.textContent || '全部比赛');
+  const lines = [
+    `${rows.length} 道题（含归档） · 已解出 ${rows.filter(c => c.flag).length} · 待确认 ${rows.filter(c => displayStatus(c) === 'review').length}`,
+    `派发失败 ${sum('dispatch')} 次 · 回合失败 ${sum('turn')} 次 · 工件回收失败 ${sum('pull')} 次`,
+    '失败次数按每题最近 120 条事件统计，含已恢复的故障。', '',
+  ];
+  for (const c of rows) {
+    const counts = c.failureCounts;
+    const issues = [counts?.dispatch && `派发失败 ×${counts.dispatch}`, counts?.turn && `回合失败 ×${counts.turn}`,
+      counts?.pull && `回收失败 ×${counts.pull}`, c.pendingAction?.kind === 'writeup' && c.pendingAction.status === 'failed' && 'WP 失败'];
+    lines.push([c.title, CHIP_TXT[displayStatus(c)] || c.status, `${((c.solveMs || 0) / 60000).toFixed(1)} 分钟`, ...issues].filter(Boolean).join(' · '));
+  }
+  $('#report-content').textContent = lines.join('\n');
+  $('#report-dialog').showModal();
+};
 $('#task-search').oninput = $('#task-status').onchange = applyTaskFilters;
 $('#task-view').onchange = applyTaskFilters;
 $('#task-contest').onchange = e => setCurrentContest(selectedContest() || '', !e.target.value, false);
@@ -306,8 +325,15 @@ function workspaceLabel() {
   const raw = String(ST?.config?.workspace || '').replace(/[\\/]+$/, '');
   return raw.split(/[\\/]/).pop() || '本机项目';
 }
+function dispatchBlock(id) {
+  if (!id || id === 'local') return '';
+  const ex = ST.executors?.find(e => e.id === id);
+  if (ex?.restartRequired) return '配置变更待重启控制台';
+  if (ex?.ok === false) return '远程执行器尚未就绪';
+  return '';
+}
 function projectOptions() {
   return `<option value="local">${esc(workspaceLabel())}（本机 zcode）</option>` + (ST.config.executors || []).map(e =>
-    `<option value="${esc(e.id)}">${esc(e.id)}（远程 ${esc(e.engines.join('/'))}）</option>`).join('');
+    `<option value="${esc(e.id)}">${esc(e.id)}（远程 ${esc(e.engines.join('/'))}）${dispatchBlock(e.id)}</option>`).join('');
 }
 

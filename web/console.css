@@ -265,9 +265,9 @@ details.bulk[open] summary{margin-bottom:8px}
 .candidate-value{font:600 12.5px var(--mono);overflow-wrap:anywhere;flex:1 1 100%;min-width:0;user-select:all;cursor:copy}
 .candidate-confidence{font-size:12px;color:var(--dim);font-variant-numeric:tabular-nums;margin-right:auto}
 .candidate-row .btn{min-height:28px;padding:2px 10px;font-size:12px}
-.action-status{display:flex;flex-wrap:wrap;gap:6px;align-items:center;font-size:12px;color:var(--dim);margin:8px 12px 0 14px;overflow-wrap:anywhere}
-.action-status:empty{display:none}
-.action-status .btn{min-height:28px;padding:2px 10px;font-size:12px}
+.artifact-status,.action-status{display:flex;flex-wrap:wrap;gap:6px;align-items:center;font-size:12px;color:var(--dim);margin:8px 12px 0 14px;overflow-wrap:anywhere}
+.artifact-status:empty,.action-status:empty{display:none}
+.artifact-status .btn,.action-status .btn{min-height:28px;padding:2px 10px;font-size:12px}
 .card-b{padding:8px 12px 12px 14px;display:flex;flex-direction:column;gap:8px}
 .proj{display:grid;grid-template-columns:auto minmax(0,1fr);gap:3px 8px;align-items:center}
 .proj>label{font-size:12px;color:var(--dim);font-weight:500}
@@ -294,13 +294,14 @@ details.adv summary:hover,details.tline summary:hover{color:var(--tx)}
 .upload-progress{font-size:12px;color:var(--dim);line-height:1.6;overflow-wrap:anywhere}
 .dispatchrow{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr) auto;gap:8px;align-items:center}
 .dispatchrow select{font-size:12.5px;min-height:34px}
-.alertbar{margin:10px 12px 0 14px;display:flex;gap:8px;align-items:center;padding:6px 6px 6px 10px;border-radius:6px;font-size:12.5px;color:var(--c-failed);background:color-mix(in srgb,var(--c-failed) 8%,var(--bg1));border:1px solid color-mix(in srgb,var(--c-failed) 35%,transparent)}
+.alertbar{flex-wrap:wrap;margin:10px 12px 0 14px;display:flex;gap:8px;align-items:center;padding:6px 6px 6px 10px;border-radius:6px;font-size:12.5px;color:var(--c-failed);background:color-mix(in srgb,var(--c-failed) 8%,var(--bg1));border:1px solid color-mix(in srgb,var(--c-failed) 35%,transparent)}
 .alertbar.stall{color:var(--tx);background:color-mix(in srgb,var(--c-queued) 12%,var(--bg1));border-color:color-mix(in srgb,var(--c-queued) 50%,transparent)}
 .alertbar span{flex:1;min-width:0;overflow-wrap:anywhere}
 .alertbar time{font:11.5px var(--mono);opacity:.8;flex:none}
 .alertbar .x{color:inherit;flex:none}
 .alertbar [name=error-details]{flex:none;white-space:nowrap}
-#error-dialog,#contest-dialog,#wp-dialog{margin:auto;width:min(760px,calc(100vw - 32px));max-height:calc(100dvh - 32px);padding:20px;border:1px solid var(--line2);border-radius:12px;background:var(--bg1);color:var(--tx);box-shadow:0 16px 64px #0004}
+#report-content{margin-top:14px;line-height:1.8;overflow-wrap:anywhere;white-space:pre-line;font-size:14px}
+#report-dialog,#error-dialog,#contest-dialog,#wp-dialog{margin:auto;width:min(760px,calc(100vw - 32px));max-height:calc(100dvh - 32px);padding:20px;border:1px solid var(--line2);border-radius:12px;background:var(--bg1);color:var(--tx);box-shadow:0 16px 64px #0004}
 #error-dialog[open],#contest-dialog[open],#wp-dialog[open]{display:flex;flex-direction:column;gap:12px}
 #error-dialog::backdrop,#contest-dialog::backdrop,#wp-dialog::backdrop{background:#0006}
 #contest-dialog{width:min(460px,calc(100vw - 32px))}

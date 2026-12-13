@@ -54,6 +54,8 @@ function updateHealth() {
     if (executor.restartRequired) problems.push((executor.name || executor.id) + '：远程连接配置已保存，请重启控制台使其生效。');
     else if (executor.readiness?.ok === false && !executor.readiness.pending) problems.push((executor.name || executor.id) + '：' + readableError(executor.readiness.msg));
   }
+  const failures = ST?.challenges?.filter(c => !c.archived && !isRunning(c) && modelFailure(c.alert)) || [];
+  if (failures.length > 1) problems.push(`${failures.length} 道题模型请求失败，请检查服务连接，在「待处理」中继续原会话。`);
   const failedDispatch = ST?.challenges?.find(c => c.alert?.event === 'dispatch-failed');
   if (failedDispatch) problems.push(`「${failedDispatch.title}」派发失败：${readableError(failedDispatch.alert.note)}（卡片中可查看详情）`);
   problems.push(...(ST?.flagRegexWarnings || []));
@@ -115,7 +117,10 @@ function handleSSE(m) {
     if (m.data === 'running' || (!c.turnActive && c.status !== 'running')) c.stall = null; // 服务端进入 running 即清除卡住
     if (!wasRunning && isRunning(c)) beat(c.id, true); // 新回合(解题或收尾)从头计时
     refreshCardShell(c); refreshStatusSummary(); fetchStateSoon();
-    if (fresh) notify(c, alertText(m.alert));
+    if (fresh && modelFailure(m.alert)) {
+      updateHealth();
+      if (!ST.challenges.some(other => other !== c && !other.archived && !isRunning(other) && modelFailure(other.alert))) notify(c, alertText(m.alert));
+    } else if (fresh) notify(c, alertText(m.alert));
   }
   else if (m.type === 'stall' && c) {
     // 同一回合内同类卡住只提醒一次:事件间隔长于检测窗口时卡住会反复清除/重设
@@ -128,8 +133,11 @@ function handleSSE(m) {
     c.flag = m.data; c.status = 'solved'; c.turnActive = m.active ?? c.turnActive;
     refreshCardShell(c); refreshStatusSummary(); fetchStateSoon();
   }
-  else if (m.type === 'candidate' && c) { fetchStateSoon(); notify(c, '有待确认的 flag', 'ok'); }
-  else if (m.type === 'suspect' && c) { termMark(c, 'sus', m.data); toast('疑似 flag [' + c.title + ']: ' + m.data); }
+  else if (m.type === 'candidate' && c) {
+    fetchStateSoon();
+    if (!c.flag && !ignoredValues(c.id).has(m.value)) notify(c, '有待确认的 flag', 'ok');
+  }
+  else if (m.type === 'suspect' && c && !c.flag && !ignoredValues(c.id).has(m.data)) { termMark(c, 'sus', m.data); toast('疑似 flag [' + c.title + ']: ' + m.data); }
   else if (m.type === 'error' && c) toast(m.data, 'err');
   else if (m.type === 'refresh') fetchStateSoon();
 }

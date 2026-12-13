@@ -163,6 +163,7 @@ function defaultConfig() {
     ringBufferKB: 128,
     maxUploadMB: 4096,   // 单个附件上限(MB);附件流式落盘,必须单独计量
     autoWriteup: true,
+    retryConnection: false,
     // 远程执行器表(id 唯一;type 'ssh' 由 M2 的 RemoteCliExecutor 消费):
     // { id, type:'ssh', host, user, keyPath, engines:['claude','codex'], maxSlots, remoteRoot }
     // local 不在表内:由 zcodeCli/workspace/defaultModel 驱动。变更需重启生效。

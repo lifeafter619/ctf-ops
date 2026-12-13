@@ -279,6 +279,8 @@ route('POST', /^\/api\/challenges\/(c_[0-9a-f]+)\/message$/, async (req, res, m)
   if (challengeById(c.id) !== c) throw httpError(404, '题目已删除');
   const text = String(body.text || '').trim();
   if (!text) throw httpError(400, '内容为空');
+  if (body.alertAt !== undefined && (!c.alert || c.alert.event !== 'turn-failed' || c.alert.t !== body.alertAt || c.sessionId !== body.sessionId || c.flag))
+    throw httpError(409, '会话或失败记录已变化，未发送恢复指令');
   await feedChallenge(c, text);
   json(res, 200, { ok: true });
 });

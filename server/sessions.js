@@ -69,7 +69,7 @@ function recordCandidate(c, hit) {
   c.candidates.sort((a, b) => (b.confidence ?? -1) - (a.confidence ?? -1) || a.observedAt - b.observedAt);
   if (!c.flag) setStatus(c, 'review');
   else saveChallenges();
-  if (!prior) sseSend({ type: 'candidate', challengeId: c.id, sessionId: c.sessionId });
+  if (!prior) sseSend({ type: 'candidate', challengeId: c.id, sessionId: c.sessionId, value: hit.value });
   sseSend({ type: 'refresh' });
 }
 
@@ -480,6 +480,7 @@ function turnCompleted(c, payload) {
   pauseSolve(c);
   s.turnOpen = false;
   appendDelta(c, '\n');
+  delete s.connectionRetried;
   const dur = payload && payload.duration ? ` (${Math.round(payload.duration / 1000)}s)` : '';
   const line = `\n— 回合结束${dur} —\n`;
   pushLine(c, line);
@@ -546,6 +547,26 @@ function armStartupWatch(c, delayMs = STARTUP_WATCH_MS) {
   }, delayMs);
 }
 
+// 只对明确的连接中断补一次；桌面接手、改判、关闭提醒都会使定时任务失效。
+function scheduleConnectionRetry(c, s, message) {
+  if (store.config.retryConnection !== true || c.status !== 'failed' || !c.alert || s.connectionRetried
+      || !/Cannot connect to API|ECONNRESET|ETIMEDOUT/i.test(message)) return;
+  const { sessionId, alert } = c, generation = s.turnGeneration, model = JSON.stringify(requestModel(c));
+  setTimeout(async function retryConnection() {
+    if (store.config.retryConnection !== true || challengeById(c.id) !== c || c.archived || c.flag || c.status !== 'failed'
+        || c.sessionId !== sessionId || sessions.get(sessionId) !== s || s.turnOpen || s.turnGeneration !== generation
+        || c.alert !== alert || s.connectionRetried || JSON.stringify(requestModel(c)) !== model || c.pendingAction || hasPendingUploads(c)) return;
+    s.connectionRetried = true;
+    try {
+      await feedChallenge(c, '上一回合连接中断，请从已有进度继续，不重复已完成的操作。');
+    } catch (error) {
+      if (c.sessionId === sessionId && challengeById(c.id) === c) {
+        addTimeline(c, 'connection-retry-failed', clipText(error.message || '恢复失败', 160));
+        saveChallenges(); sseSend({ type: 'refresh' });
+      }
+    }
+  }, 15000 + Math.floor(Math.random() * 15000));
+}
 function turnFailed(c, payload) {
   const s = sessions.get(c.sessionId);
   if (!s?.turnOpen) return;
@@ -558,6 +579,7 @@ function turnFailed(c, payload) {
   s.turnPurpose = null;
   setStatus(c, c.flag ? 'solved' : idleStatus(c) === 'review' ? 'review' : 'failed', 'turn-failed', message);
   if (c.remoteSession?.native) pullRemoteArtifacts(c, remoteExecutors.get(executorIdOf(c)));
+  if (!action) scheduleConnectionRetry(c, s, message);
   flushLogBuf(c); sseSend({ type: 'refresh' }); autoWriteup(c); pump();
 }
 

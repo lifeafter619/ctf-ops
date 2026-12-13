@@ -27,7 +27,7 @@ function syncCards() {
     if (ordered) for (let i = 0; i < existing.length; i++) if (existing[i] !== nodes[i]) { ordered = false; break; }
     if (!ordered) nodes.forEach(n => body.append(n));
   }
-  const context = JSON.stringify([ST.boards, ST.variants, ST.config, modelsVersion, linkAuth()]);
+  const context = JSON.stringify([ST.boards, ST.variants, ST.config, ST.executors?.map(e => [e.id, e.ok, e.restartRequired]), modelsVersion, linkAuth()]);
   for (const c of ST.challenges) {
     const card = els.get(c.id); if (!card) continue;
     // Log tails share their existing string; do not duplicate large logs in the render cache.
@@ -80,6 +80,7 @@ function buildCard(c) {
   card.append(flagbar, alertbar);
   const candidates = el('div', 'candidate-list'); card.append(candidates);
   const actionStatus = el('div', 'action-status'); actionStatus.setAttribute('role', 'status'); card.append(actionStatus);
+  card.append(el('div', 'artifact-status'));
 
   const body = el('div', 'card-b');
   const project = el('div', 'fld proj');
@@ -357,6 +358,8 @@ async function uploadFiles(c, files) {
 }
 async function doDispatch(c, reveal = true) {
   const go = els.get(c.id)?.querySelector('[name=go]');
+  const blocked = dispatchBlock(editedValue(c, 'executor', c.executor));
+  if (blocked) return toast(`「${c.title}」${blocked}，未派发，题目已保留`, 'warn');
   if (go?.disabled) {
     if (!reveal && !els.get(c.id)._dispatching) toast(`「${c.title}」已保存为草稿，暂不能开跑（附件未传完或执行器暂停），请在卡片上重试`, 'err');
     return;
@@ -461,7 +464,9 @@ function renderAlert(c, card) {
   bar.hidden = !alert && !stall;
   if (bar.hidden) { bar.dataset.text = ''; return; }
   const text = alert ? alertText(alert) : stallText(stall);
-  if (bar.dataset.text === text && bar._alert === alert) return;
+  const resumable = alert && modelFailure(alert) && c.sessionId && !c.flag && canFeed(c);
+  if (bar.dataset.text === text && bar._alert === alert && bar._resumable === resumable) return;
+  bar._resumable = resumable;
   bar._alert = alert;
   bar.dataset.text = text; bar.classList.toggle('stall', !alert);
   const time = el('time'); time.textContent = hhmm(alert ? alert.t : stall.since);
@@ -479,6 +484,12 @@ function renderAlert(c, card) {
     bar.append(rego);
   }
   if (alert) {
+    if (resumable) {
+      const resume = el('button', 'btn ghost', '继续原会话'), sid = c.sessionId;
+      resume.name = 'resume-turn';
+      resume.onclick = () => runAction(resume, () => resumeFailedTurn(c, sid, alert.t));
+      bar.append(resume);
+    }
     if (alert.event !== 'turn-completed' && alert.note) {
       const details = el('button', 'btn ghost', '错误详情'); details.name = 'error-details';
       details.onclick = () => openErrorDetails(c); bar.append(details);
@@ -486,6 +497,18 @@ function renderAlert(c, card) {
     const dismiss = el('button', 'x', '知道了'); dismiss.name = 'dismiss-alert'; dismiss.onclick = () => dismissAlert(c);
     bar.append(dismiss);
   }
+}
+const modelFailure = alert => alert?.event === 'turn-failed' && /model request failed|cannot connect to api|模型回合失败|ECONNRESET|ETIMEDOUT/i.test(alert.note);
+async function resumeFailedTurn(c, sessionId, alertAt) {
+  const card = els.get(c.id);
+  if (!card || card._feeding) return;
+  await waitForEdits(c);
+  if (challengesById.get(c.id) !== c || c.sessionId !== sessionId || c.alert?.t !== alertAt || !canFeed(c) || c.flag || card._feeding || attachmentsPending(c))
+    throw new Error('会话状态已变化，未发送恢复指令');
+  card._feeding = '继续原会话'; refreshCardShell(c);
+  try {
+    await api('POST', `/api/challenges/${c.id}/message`, { sessionId, alertAt, text: '上一回合因模型请求异常中断，请从已有进度继续，不重复已完成的操作。' });
+  } finally { card._feeding = false; refreshCardShell(c); fetchStateSoon(); }
 }
 async function dismissAlert(c) {
   const alert = c.alert; if (!alert) return;
@@ -508,17 +531,78 @@ async function dismissAlert(c) {
 
 /* ---- 卡片状态刷新(仅就地更新,不重建 DOM) ---- */
 const CHIP_TXT = { draft: '草稿', queued: '排队中', running: '运行中', idle: '已停下', review: '待确认', solved: '已解出', failed: '已中断', interrupted: '会话丢失' };
-const needsAttention = c => c.status === 'review' || (!!c.alert && !isRunning(c)) || (isRunning(c) && c.stall?.kind === 'permission');
+// 跟折叠一样，只改变本浏览器的视图。不能用判错代替忽略，判错会续喂。
+const ignoredByTask = new Map();
+const ignoredKey = id => 'ops-ignored-candidates:' + id;
+function ignoredValues(id) {
+  if (!ignoredByTask.has(id)) {
+    let values;
+    try { values = JSON.parse(localStorage.getItem(ignoredKey(id))); } catch {}
+    ignoredByTask.set(id, new Set(Array.isArray(values) ? values : []));
+  }
+  return ignoredByTask.get(id);
+}
+function toggleIgnored(c, items, hide) {
+  const values = ignoredValues(c.id);
+  for (const item of items) hide ? values.add(item.value) : values.delete(item.value);
+  try {
+    if (values.size) localStorage.setItem(ignoredKey(c.id), JSON.stringify([...values]));
+    else localStorage.removeItem(ignoredKey(c.id));
+  } catch { toast('浏览器无法保存忽略记录，本次仅在当前页面生效', 'warn'); }
+  refreshCardShell(c); refreshStatusSummary();
+}
+window.addEventListener('storage', e => {
+  if (!e.key?.startsWith('ops-ignored-candidates:')) return;
+  const id = e.key.slice('ops-ignored-candidates:'.length);
+  ignoredByTask.delete(id);
+  const c = challengesById.get(id);
+  if (c) { refreshCardShell(c); refreshStatusSummary(); }
+});
+function displayStatus(c) {
+  if (c.status !== 'review') return c.status;
+  const pending = (c.candidates || []).filter(x => x.sessionId === c.sessionId && x.verdict === 'pending');
+  return pending.length && pending.every(x => ignoredValues(c.id).has(x.value)) ? (isRunning(c) ? 'running' : 'idle') : c.status;
+}
+function lastArtifactFailure(c) {
+  if (!c.remoteSession || !c.sessionId || c.executor === 'local') return null;
+  if ('artifactFailure' in c) return c.artifactFailure;
+  const last = (c.timeline || []).findLast(e => ['artifacts-pulled', 'artifacts-pull-failed', 'dispatched', 'executor-changed'].includes(e.event));
+  return last?.event === 'artifacts-pull-failed' ? last : null;
+}
+function renderArtifactStatus(c, card) {
+  const bar = card.querySelector('.artifact-status'), failure = lastArtifactFailure(c);
+  if (!failure) { bar.replaceChildren(); return; }
+  if (card._pulling) return;
+  const retry = el('button', 'btn ghost', '重新回收'), sessionId = c.sessionId;
+  retry.name = 'pull-artifacts';
+  retry.disabled = !!(c.archived || isRunning(c) || c.status === 'queued' || attachmentsPending(c) || dispatchBlock(c.executor));
+  retry.title = c.archived ? '请先恢复归档题目' : dispatchBlock(c.executor) || '只同步远程工件，不发送 AI 消息';
+  retry.onclick = () => runAction(retry, async () => {
+    if (sessionId !== c.sessionId || card._pulling) return;
+    card._pulling = true; retry.textContent = '回收中…';
+    try {
+      await api('POST', `/api/challenges/${c.id}/pull-artifacts`, { sessionId });
+      if (sessionId === c.sessionId) toast(`「${c.title}」工件已同步`, 'ok');
+    } finally {
+      card._pulling = false; fetchStateSoon(); renderArtifactStatus(c, card);
+    }
+  });
+  const label = el('span', '', '工件回收失败'); label.title = failure.note || '';
+  bar.replaceChildren(label, retry);
+}
+const needsAttention = c => displayStatus(c) === 'review' || !!lastArtifactFailure(c)
+  || ['failed', 'uncertain'].includes(c.pendingAction?.status) || (!!c.alert && !isRunning(c)) || (isRunning(c) && c.stall?.kind === 'permission');
 function refreshCardShell(c) {
   const card = els.get(c.id); if (!card) return;
   card._shellSnapshot = null; // Direct event/local rendering invalidates the last bulk snapshot.
   const chip = card.querySelector('.chip');
-  chip.className = 'chip ' + c.status; card.dataset.status = c.status;
+  const shownStatus = displayStatus(c);
+  chip.className = 'chip ' + shownStatus; card.dataset.status = shownStatus;
   const isFolded = folded.has(c.id), foldButton = card.querySelector('[name=fold]');
   card.classList.toggle('folded', isFolded);
   foldButton.textContent = isFolded ? '展开' : '折叠'; foldButton.title = isFolded ? '展开题目卡片' : '折叠成标题卡片';
   foldButton.setAttribute('aria-expanded', String(!isFolded));
-  chip.querySelector('.txt').textContent = (CHIP_TXT[c.status] || c.status) + (c.queuePos ? ' #' + c.queuePos : '');
+  chip.querySelector('.txt').textContent = (CHIP_TXT[shownStatus] || shownStatus) + (c.queuePos ? ' #' + c.queuePos : '');
 
   // 详情默认折叠(录入在左侧完成,题目区保持紧凑);用户手动展开后保持
   const detail = card.querySelector('.detail');
@@ -561,6 +645,7 @@ function refreshCardShell(c) {
   } else fb.style.display = 'none';
 
   renderCandidates(c, card);
+  renderArtifactStatus(c, card);
   renderAlert(c, card);
   updateSolveTimer(c, card);
   updateBeat(c, card);
@@ -573,7 +658,7 @@ function refreshCardShell(c) {
   const curEx = editedValue(c, 'executor', c.executor || 'local');
   const historyDesktop = curEx === c.executor && c.historyDesktop;
   const unavailable = curEx !== 'local' && !exCfgs.some(e => e.id === curEx);
-  const exOptions = JSON.stringify([workspaceLabel(), curEx, historyDesktop, ...exCfgs.map(e => [e.id, e.engines])]);
+  const exOptions = JSON.stringify([workspaceLabel(), curEx, historyDesktop, ...exCfgs.map(e => [e.id, e.engines, dispatchBlock(e.id)])]);
   if (exSel.dataset.options !== exOptions) {
     exSel.dataset.options = exOptions;
     exSel.innerHTML = projectOptions();
@@ -671,18 +756,19 @@ function refreshCardShell(c) {
   // 动态时间线(最近 8 条,新在上)
   const tld = card.querySelector('.tline');
   tld.style.display = (c.timeline || []).length ? '' : 'none';
-  tld.querySelector('.timeline-current').textContent = '当前：' + (isRunning(c) ? '运行中' : CHIP_TXT[c.status] || c.status);
+  tld.querySelector('.timeline-current').textContent = '当前：' + (isRunning(c) ? '运行中' : CHIP_TXT[shownStatus] || c.status);
   const TL_TXT = { created: '创建', dispatched: '派发成功', redispatched: '重新派发成功', queued: '排队', flag: 'flag', suspect: '疑似',
     archived: '归档', restored: '恢复归档',
     'manual-message': '续喂', stopped: '手动停止', interrupted: '中断', 'turn-completed': '回合结束', 'external-turn': '外部接手',
     'proc-dead': '进程退出', 'reconcile-dead': '会话消失', 'session-dead': '会话失效', unqueued: '取消排队', 'dispatch-failed': '派发失败', moved: '转移板块',
-    'auto-wp': '自动写 WP', 'artifacts-pulled': '工件已同步', 'artifacts-pull-failed': '工件同步失败', candidate: '已找到候选，待确认',
+    'connection-retry-failed': '连接恢复失败', 'auto-wp': '自动写 WP', 'artifacts-pulled': '工件已同步', 'artifacts-pull-failed': '工件同步失败', candidate: '已找到候选，待确认',
     'flag-correct': '已确认正确', 'flag-incorrect': '已标记错误', 'dispatch-uncertain': '派发送达待核对', 'dispatch-retry': '等待重试派发' };
   const tlb = tld.querySelector('.tl-b');
-  const tlSig = JSON.stringify([c.dispatchedAt, (c.timeline || []).slice(-8).map(e => [e.t, e.event, e.note])]);
+  const recent = (c.timeline || []).slice(-8).filter(e => e.event !== 'candidate' || !ignoredValues(c.id).has(e.note));
+  const tlSig = JSON.stringify([c.dispatchedAt, recent.map(e => [e.t, e.event, e.note])]);
   if (tld.dataset.sig !== tlSig) {
     tld.dataset.sig = tlSig;
-    tlb.innerHTML = (c.timeline || []).slice(-8).reverse().map(e => {
+    tlb.innerHTML = recent.reverse().map(e => {
       const d = new Date(e.t);
       const time = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')} ${hhmm(e.t)}`;
       const isFlag = e.event === 'flag';
@@ -745,7 +831,9 @@ function refreshCardShell(c) {
   const running = c.turnActive || c.status === 'running', queued = c.status === 'queued';
   go.textContent = card._dispatching ? '派发中…' : c.status === 'draft' ? '派发' : '重新派发';
   go.style.display = (running || queued) ? 'none' : '';
-  go.disabled = !!c.archived || !!c.executionPaused || !!card._dispatching || attachmentsPending(c);
+  go.title = dispatchBlock(curEx);
+  if (go.title && !card._dispatching) go.textContent = go.title;
+  go.disabled = !!go.title || !!c.archived || !!c.executionPaused || !!card._dispatching || attachmentsPending(c);
   const stopBtn = ensureStopBtn(card);
   stopBtn.style.display = (running || queued) && !c.historyDesktop ? '' : 'none';
   stopBtn.textContent = queued ? '取消排队' : '中断';
@@ -850,10 +938,11 @@ async function submitVerdict(c, item, correct, card) {
 function renderCandidates(c, card) {
   const container = card.querySelector('.candidate-list');
   const candidates = (c.candidates || []).filter(item => item.sessionId === c.sessionId);
-  const signature = JSON.stringify([c.sessionId, candidates, c.pendingAction]);
+  const hidden = candidates.filter(x => x.verdict === 'pending' && ignoredValues(c.id).has(x.value));
+  const signature = JSON.stringify([c.sessionId, candidates, hidden, c.pendingAction]);
   if (container.dataset.signature === signature) return;
   container.dataset.signature = signature; container.replaceChildren();
-  candidates.map((item, index) => ({ item, index })).sort((a, b) => (b.item.confidence ?? -1) - (a.item.confidence ?? -1) || a.index - b.index).forEach(({ item }) => {
+  candidates.filter(item => !hidden.includes(item)).map((item, index) => ({ item, index })).sort((a, b) => (b.item.confidence ?? -1) - (a.item.confidence ?? -1) || a.index - b.index).forEach(({ item }) => {
     const row = el('div', 'candidate-row ' + item.verdict);
     const value = el('span', 'candidate-value', esc(item.value)); value.title = '点击复制，提交到比赛平台核对';
     const confidence = el('span', 'candidate-confidence', item.confidence == null ? '未评级' : Math.round(item.confidence * 100) + '%');
@@ -864,8 +953,19 @@ function renderCandidates(c, card) {
     correct.onclick = () => submitVerdict(c, item, true, card); incorrect.onclick = () => submitVerdict(c, item, false, card);
     const copy = el('button', 'btn ghost', '复制'); copy.name = 'copy';
     copy.onclick = value.onclick = () => copyWithToast(item.value, 'flag');
-    row.append(value, confidence, copy, correct, incorrect); container.append(row);
+    row.append(value, confidence, copy, correct, incorrect);
+    if (item.verdict === 'pending') {
+      const ignore = el('button', 'btn ghost', '忽略'); ignore.name = 'ignore-candidate';
+      ignore.title = '仅在本浏览器隐藏，不判错、不通知 AI';
+      ignore.onclick = () => toggleIgnored(c, [item], true); row.append(ignore);
+    }
+    container.append(row);
   });
+  if (hidden.length) {
+    const restore = el('button', 'btn ghost', `已忽略 ${hidden.length} · 恢复显示`);
+    restore.name = 'restore-candidates'; restore.style.justifySelf = 'start';
+    restore.onclick = () => toggleIgnored(c, hidden, false); container.append(restore);
+  }
   const action = card.querySelector('.action-status'), pending = c.pendingAction;
   action.replaceChildren();
   if (pending && pending.sessionId === c.sessionId) {
