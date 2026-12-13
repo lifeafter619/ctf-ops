@@ -237,7 +237,6 @@ function verifyWriteupArtifact(c, action, reply) {
     const text = extractWriteupBlock(reply);
     if (!text) {
       // 旧 writeup 还在、这轮也没给围栏:保留旧文件,不误报失败。
-      // ponytail: 题目录根的旧文件优先于 artifacts/remote-* 里本轮拉回的新文件(与导出同一顺序);两轮收尾且第二轮没给围栏时导出的是旧稿,真遇到再按修改时间挑
       if (found) return;
       action.status = 'failed'; action.error = 'writeup.md 未落盘，回复中也没有 ```writeup 代码块；可点「重试发送」重新收尾，或人工保存';
       delete action.completedAt;

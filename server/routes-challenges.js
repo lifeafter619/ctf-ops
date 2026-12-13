@@ -496,14 +496,23 @@ route('POST', /^\/api\/wp-export$/, async (req, res) => {
   const picked = store.challenges.filter(c => (c.contest || '') === contest
     && (!body.ids || body.ids.includes(c.id)) && (!body.boardIds || body.boardIds.includes(c.boardId)));
   const solved = picked.filter(c => c.flag);
-  if (!solved.length) throw httpError(404, `${contest ? `比赛「${contest}」` : '未分组题目'}在所选范围内没有已确认 flag 的题目`);
-  const dir = path.join(EXPORT_DIR, sanitizeTitle(contest || '未分组') + '-wp');
-  let result;
-  try { result = exportWriteups({ challenges: solved, outDir: dir, dirOf: checkedTaskDir, boardName: c => boardById(c.boardId)?.name || c.boardId }); }
-  catch (error) { throw httpError(507, '导出目录无法写入：' + error.message); }
+  const preview = body.preview === true;
+  if (!preview && !solved.length) throw httpError(404, `${contest ? `比赛「${contest}」` : '未分组题目'}在所选范围内没有已确认 flag 的题目`);
+  const outDir = path.join(EXPORT_DIR, sanitizeTitle(contest || '未分组') + '-wp');
+  const filename = 'wp-history.json', file = path.join(DATA_DIR, filename);
+  let history;
+  try {
+    history = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : {};
+    if (!history || typeof history !== 'object' || Array.isArray(history)) throw new Error('格式不正确');
+  } catch (error) { throw httpError(500, '无法读取 WP 导出记录：' + error.message); }
+  const result = exportWriteups({ challenges: solved, outDir, dirOf: checkedTaskDir,
+    boardName: c => boardById(c.boardId)?.name || c.boardId, history, preview, batch: body.batch === true, expected: body.expected });
+  if (preview) return json(res, 200, { ok: true, ...result });
+  if (result.exported.length && !store._save(filename, history))
+    throw httpError(507, `WP 已写入 ${result.dir}，但导出记录保存失败，请勿重复提交`);
   if (body.open === true && result.exported.length && process.platform === 'win32')
-    runProcess(path.join(path.dirname(SYSTEM32), 'explorer.exe'), [dir]); // 资源管理器打开导出目录,退出码无意义
-  json(res, 200, { ok: true, dir, ...result, unsolved: picked.length - solved.length });
+    runProcess(path.join(path.dirname(SYSTEM32), 'explorer.exe'), [result.dir]);
+  json(res, 200, { ok: true, ...result, unsolved: picked.length - solved.length });
 });
 
 // 删除题目默认保留磁盘目录(解题现场);purgeDir=1 时连目录一起删。

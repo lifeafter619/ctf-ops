@@ -1,0 +1,43 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { exportWriteups } = require('../wp-export.cjs');
+
+test('WP batches track successful content by competition, not the presence of exported files', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ops-wp-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const dirOf = c => path.join(root, c.dir), outDir = path.join(root, 'exports', 'Cup-wp');
+  const c = { id: 'c_1', title: 'one', dir: 'one', contest: 'Cup', archived: true };
+  const challenges = [c, { ...c, id: 'c_2', dir: 'two' }];
+  const remote = path.join(dirOf(c), 'artifacts', 'remote-test', 'writeup.md');
+  fs.mkdirSync(path.dirname(remote), { recursive: true });
+  const old = path.join(dirOf(c), 'writeup.md');
+  fs.writeFileSync(old, 'old'); fs.utimesSync(old, 1, 1); fs.writeFileSync(remote, 'new');
+  let saved = '{}';
+  const run = options => {
+    const history = JSON.parse(saved);
+    const result = exportWriteups({ challenges, dirOf, outDir, history, boardName: () => 'Web', batch: true, ...options });
+    saved = JSON.stringify(history);
+    return result;
+  };
+  const preview = () => run({ preview: true }).items;
+  assert.deepEqual(preview().map(x => x.state), ['new', 'missing']);
+  assert.equal(fs.existsSync(outDir), false);
+  const first = run();
+  assert.equal(fs.readFileSync(path.join(first.dir, 'Web-one.md'), 'utf8'), 'new');
+  assert.equal(first.missing.length, 1);
+  fs.renameSync(first.dir, first.dir + '-sent');
+  fs.writeFileSync(remote, 'new');
+  assert.deepEqual(preview().map(x => x.state), ['exported', 'missing']);
+  fs.writeFileSync(remote, 'revision');
+  assert.equal(preview()[0].state, 'updated');
+  const second = run();
+  assert.notEqual(second.dir, first.dir);
+  assert.equal(preview()[0].count, 2);
+  assert.equal(preview()[1].count, 0);
+  assert.equal(fs.readFileSync(path.join(first.dir + '-sent', 'Web-one.md'), 'utf8'), 'new');
+  c.contest = 'Other'; assert.equal(preview()[0].state, 'new');
+});

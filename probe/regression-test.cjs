@@ -6850,6 +6850,9 @@ test('exporting writeups copies only confirmed challenges of one competition int
   make('other', 'Elsewhere', 'web', 'flag{d}', 'writeup.md');
   const run = body => api(app, 'POST', '/api/wp-export', { contest: 'Cup: 2026', ...body });
 
+  const before = await run({ preview: true });
+  assert.deepEqual(before.body.items.map(item => item.state).sort(), ['missing', 'new', 'new']);
+  assert.equal(fs.existsSync(path.join(app.root, 'data', 'wp-history.json')), false);
   const all = await run({});
   assert.equal(all.status, 200, JSON.stringify(all.body));
   assert.equal(all.body.dir, path.join(app.root, 'exports', 'Cup_ 2026-wp'));
@@ -6858,6 +6861,14 @@ test('exporting writeups copies only confirmed challenges of one competition int
   assert.deepEqual(fs.readdirSync(all.body.dir).sort(), ['Pwn-heap.md', 'Web-sqli.md'], 'unconfirmed and foreign challenges stay out');
   assert.equal(fs.readFileSync(path.join(all.body.dir, 'Pwn-heap.md'), 'utf8'), '# heap');
 
+  const after = await run({ preview: true });
+  assert.deepEqual(after.body.items.map(item => item.state).sort(), ['exported', 'exported', 'missing']);
+  const batch = await run({ batch: true, ids: [web.id] });
+  assert.equal(path.dirname(batch.body.dir), all.body.dir);
+  const stale = await run({ batch: true, ids: [web.id], expected: Object.fromEntries(after.body.items.map(x => [x.id, x])) });
+  assert.equal(stale.body.exported.length, 0);
+  assert.equal(stale.body.missing[0].id, web.id);
+  assert.equal((await run({ preview: true })).body.items.find(x => x.id === web.id).count, 2);
   fs.rmSync(all.body.dir, { recursive: true });
   assert.deepEqual((await run({ boardIds: ['pwn'] })).body.exported.map(x => x.id), [pwn.id], 'one direction');
   assert.deepEqual((await run({ ids: [web.id, open.id] })).body.exported.map(x => x.id), [web.id], 'hand-picked challenges; unconfirmed ones are skipped');
