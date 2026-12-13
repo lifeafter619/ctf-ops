@@ -451,6 +451,9 @@ function turnStarted(c) {
   s.seenEventAt = now();
   if (s.turnOpen) { startSolve(c, s); return; }
   s.turnPurpose = 'solve';
+  // A restored turn may acquire its writeup purpose after the start event.
+  s.writeupAction = c.pendingAction?.kind === 'writeup' && ['sending', 'sent', 'uncertain'].includes(c.pendingAction.status)
+    ? c.pendingAction : null;
   s.turnGeneration = (s.turnGeneration || 0) + 1;
   s.turnOpen = true;
   if (c.status === 'queued') {
@@ -460,6 +463,12 @@ function turnStarted(c) {
     setStatus(c, 'running', 'external-turn');
   }
   startSolve(c, s);
+}
+function takeWriteupAction(c, s) {
+  const action = s.writeupAction;
+  delete s.writeupAction;
+  return s.turnPurpose === 'writeup' && action && action === c.pendingAction && action.sessionId === c.sessionId
+    && action.revision === c.verdictRevision && action.value === c.flag ? action : null;
 }
 function turnCompleted(c, payload) {
   const s = sessions.get(c.sessionId); if (!s) return;
@@ -472,8 +481,9 @@ function turnCompleted(c, payload) {
   const line = `\n— 回合结束${dur} —\n`;
   pushLine(c, line);
   flushLogBuf(c); // 回合边界立即落盘:崩溃恢复时日志完整到回合末尾
-  if (s.turnPurpose === 'writeup' && c.pendingAction?.kind === 'writeup') {
-    const action = c.pendingAction, tail = s.rb.tail(Math.min(s.rb.cap, 200000)), ex = remoteExecutors.get(executorIdOf(c));
+  const action = takeWriteupAction(c, s);
+  if (action) {
+    const tail = s.rb.tail(Math.min(s.rb.cap, 200000)), ex = remoteExecutors.get(executorIdOf(c));
     // 只看本次收尾指令之后的输出:缓冲里还留着上一轮收尾回复的围栏,不能当成这一轮的。
     // 指令回显带着本次的 inputId;回显不在缓冲里(回复超长、控制台重启过)时退回整段尾部
     const from = action.inputId ? tail.lastIndexOf('ctf-ops-action:' + action.inputId) : -1;
@@ -538,8 +548,9 @@ function turnFailed(c, payload) {
   if (!s?.turnOpen) return;
   pauseSolve(c); s.turnOpen = false; delete s.awaitingTurnStart;
   const message = String(payload?.error?.message || payload?.error || payload?.message || '模型回合失败');
-  if (c.pendingAction && ['sending', 'sent'].includes(c.pendingAction.status) && s.turnPurpose === 'writeup') {
-    c.pendingAction.status = 'failed'; c.pendingAction.error = message; c.wpFed = false;
+  const action = takeWriteupAction(c, s);
+  if (action && ['sending', 'sent'].includes(action.status)) {
+    action.status = 'failed'; action.error = message; c.wpFed = false;
   }
   s.turnPurpose = null;
   setStatus(c, c.flag ? 'solved' : idleStatus(c) === 'review' ? 'review' : 'failed', 'turn-failed', message);

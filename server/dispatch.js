@@ -472,6 +472,7 @@ async function feedRemote(c, ex, text, options = {}) {
     throw { status: 409, message: '远程会话缺少可恢复的引擎会话 id，请重新派发' };
   s.turnOpen = true;
   s.turnPurpose = options.purpose || 'solve';
+  s.writeupAction = s.turnPurpose === 'writeup' ? options.action : null;
   starting.add(c.id);
   setStatus(c, s.turnPurpose === 'writeup' ? 'solved' : 'running');
   try {
@@ -568,6 +569,7 @@ async function feedChallenge(c, text, options = {}) {
   s.seenEventAt = now();
   s.turnOpen = true;
   s.turnPurpose = options.purpose || 'solve';
+  s.writeupAction = s.turnPurpose === 'writeup' ? options.action : null;
   setStatus(c, s.turnPurpose === 'writeup' ? 'solved' : 'running');
   const model = requestModel(c), cached = s.nativeSettings;
   // Warm local sessions skip the status read: runtime admission rejects concurrent prompts itself,

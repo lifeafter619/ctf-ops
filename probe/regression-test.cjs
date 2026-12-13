@@ -407,6 +407,26 @@ test('operator correct verdict defers one writeup and returns updated state', as
   assert.equal(sent.length, 1); assert.equal(c.status, 'solved');
 });
 
+test('operator replacement writeup cannot be settled by the previous turn', async t => {
+  const app = harness(t), c = app.add('wp-replacement');
+  await app.dispatchChallenge(c, true);
+  app.appendDelta(c, ['FLAG: result{first}', 'FLAG: result{second}', ''].join('\n'));
+  await verdict(app, c, true, 'result{first}'); app.turnCompleted(c); await tick();
+  assert.equal(c.pendingAction.status, 'sent');
+  app.turnStarted(c);
+  await verdict(app, c, true, 'result{second}');
+  const next = c.pendingAction, file = path.join(app.root, 'tasks', c.dir, 'writeup.md');
+  assert.equal(next.status, 'pending');
+  app.appendDelta(c, ['','```writeup', '# first', '```', ''].join('\n'));
+  app.turnCompleted(c); await tick();
+  assert.equal(next.completedAt, undefined); assert.equal(next.status, 'sent');
+  assert.equal(fs.existsSync(file), false);
+  app.turnStarted(c);
+  app.appendDelta(c, ['', '```writeup', '# second', '```', ''].join('\n'));
+  app.turnCompleted(c); await tick();
+  assert.ok(next.completedAt); assert.equal(fs.readFileSync(file, 'utf8').trim(), '# second');
+});
+
 test('operator reversed verdict cancels pending writeup and resumes only after the current turn', async t => {
   const app = harness(t), c = app.add('operator-reversed'), sent = [], original = app.zc.req;
   await app.dispatchChallenge(c, true);

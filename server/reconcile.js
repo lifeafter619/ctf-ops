@@ -29,7 +29,9 @@ async function reconcile() {
         s.turnOpen ||= c.status === 'running';
         const action = c.pendingAction;
         const sameAction = () => c.pendingAction === action && action?.sessionId === sid && action.revision === c.verdictRevision;
-        if (sameAction() && action.kind === 'writeup' && ['sending', 'sent', 'uncertain'].includes(action.status) && !action.completedAt) s.turnPurpose = 'writeup';
+        if (sameAction() && action.kind === 'writeup' && ['sending', 'sent', 'uncertain'].includes(action.status) && !action.completedAt) {
+          s.turnPurpose = 'writeup'; s.writeupAction = action;
+        }
         let generation = s.turnGeneration, eventCount = s.eventCount;
         try {
           try { await zc.subscribe(sid); }
