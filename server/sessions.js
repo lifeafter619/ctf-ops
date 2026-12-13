@@ -81,7 +81,11 @@ function applyVerdict(c, body) {
   if (!candidate) throw httpError(404, '该会话没有此候选值');
   const next = body.correct ? 'correct' : 'incorrect';
   if (candidate.verdict === next) {
-    if (c.pendingAction?.status === 'failed') { c.pendingAction.status = 'pending'; delete c.pendingAction.error; }
+    const action = c.pendingAction;
+    if (c.status === 'queued' || action?.status !== 'failed' || action.value !== candidate.value
+      || action.kind !== (body.correct ? 'writeup' : 'correction') || action.sessionId !== c.sessionId
+      || action.revision !== c.verdictRevision || (body.correct ? c.flag !== candidate.value : !!c.flag)) return;
+    action.status = 'pending'; delete action.error;
     autoWriteup(c);
     return;
   }

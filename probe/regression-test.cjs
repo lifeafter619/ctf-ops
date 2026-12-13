@@ -443,6 +443,22 @@ test('operator reversed verdict cancels pending writeup and resumes only after t
   assert.equal(c.status, 'running');
 });
 
+for (const correct of [true, false]) test(`operator duplicate verdict retries only its own failed ${correct ? 'writeup' : 'correction'}`, async t => {
+  const app = harness(t), c = app.add('duplicate-retry');
+  await app.dispatchChallenge(c, true);
+  app.appendDelta(c, ['FLAG: result{other}', 'FLAG: result{target}', ''].join('\n'));
+  await verdict(app, c, false, 'result{other}');
+  await verdict(app, c, correct, 'result{target}');
+  const action = c.pendingAction;
+  Object.assign(action, { status: 'failed', error: 'offline' });
+  assert.equal((await verdict(app, c, false, 'result{other}')).status, 200);
+  assert.deepEqual([action.status, action.error], ['failed', 'offline']);
+  assert.equal((await verdict(app, c, correct, 'result{target}')).status, 200);
+  assert.deepEqual([action.status, action.error], ['pending', undefined]);
+  app.turnCompleted(c); await tick();
+  assert.equal(action.status, 'sent');
+});
+
 test('operator verdict rejects stale sessions, unknown candidates and invalid booleans', async t => {
   const app = harness(t), c = app.add('operator-validation');
   await app.dispatchChallenge(c, true); app.appendDelta(c, 'FLAG: result{guarded}\n');
