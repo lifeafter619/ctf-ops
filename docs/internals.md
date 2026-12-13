@@ -83,7 +83,7 @@ renderer 清空执行上下文时立即重连，心跳也确认桥接租约仍�
 - 题目另有 `platformId`（至多 200 字的单行文本，可空）：上层 Agent 同步比赛平台题目时的对账标识。只存在 `challenges.json` 与状态快照里，不进 `renderPrompt`，也不写 `meta.json`（解题 Agent 读得到题目录）。已有的 `url` 字段会以「题目地址」进入提示词并被当作授权目标，不能用来存平台链接。
 - 时间线时间戳由 `timelineStamp()` 生成，全局严格递增（同一毫秒内顺延 1ms）：MCP 的 `wait_for_events` 以它为游标，快照之后落下的事件一定大于此前所有时间戳，接力轮询不漏不重。状态快照分批序列化题目卡片，所以快照带 `timelineAt`（开始序列化时的时钟），`wait_for_events` 只认不晚于它的事件，之后落下的留给下一次读取。状态快照每题只带最近 8 条时间线。
 - 题目录名全局唯一：`uniqueDir()` 在撞名（其他比赛的同名题、删除时保留的现场目录）时加 ` (2)`、` (3)`，序号计入 80 字上限；题名没变的保存不动目录。同一比赛内题名（不分大小写）重复时题名同样加序号。
-- 导出 WP：`POST /api/wp-export {contest, ids?, boardIds?, open?}`，只取该比赛里 `flag` 已确认的题；`wp-export.cjs` 依次在题目录根、`artifacts/remote-*`、`artifacts/` 里找 `writeup.md`（其次 `writeup*.md` / `wp*.md`，取最近修改），只复制无硬链接的普通文件，写到 `exports/<比赛名>-wp/<方向>-<题目录名>.md`。
+- 导出 WP：`POST /api/wp-preview {contest}` 只预览，`POST /api/wp-export {contest, ids?, boardIds?, open?, batch?, expected?}` 导出确认的题。跨题目录根、`artifacts/remote-*`、`artifacts/` 选择最新普通稿件，同时间优先 `writeup.md`；按内容 SHA-256 判定更新。`batch` 开启独立批次，默认兼容合并。`expected` 携带预览的摘要、归档状态和次数，拒绝过期选择。成功记录写入 `data/wp-history.json`。
 - 损坏的运行数据明确报错并停止启动，避免用空状态覆盖。
 - 未捕获异常先同步落盘全部状态再退出，防丢防抖窗口内的数据。
 
