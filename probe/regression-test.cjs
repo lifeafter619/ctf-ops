@@ -375,6 +375,21 @@ test('the platform id stays off the prompt, out of the solver-visible notes, and
   assert.ok(stamps.length >= 4 && stamps.every((stamp, index) => !index || stamp > stamps[index - 1]), 'timeline stamps must strictly increase: ' + stamps.join());
 });
 
+test('operator verdict cannot displace a queued redispatch', async t => {
+  const app = harness(t), c = app.add('queued-verdict');
+  await app.dispatchChallenge(c, true);
+  app.appendDelta(c, 'FLAG: result{queued}\n'); app.turnCompleted(c); await tick();
+  const old = c.sessionId, revision = c.verdictRevision;
+  c.queuedFrom = c.status; c.status = 'queued'; app.queue.push(c.id);
+  for (const correct of [true, false]) {
+    assert.equal((await verdict(app, c, correct)).status, 409);
+    assert.deepEqual([c.status, c.queuedFrom, c.verdictRevision, c.candidates[0].verdict], ['queued', 'review', revision, 'pending']);
+    assert.ok(app.queue.includes(c.id));
+  }
+  app.pump(); await tick(); await tick();
+  assert.notEqual(c.sessionId, old); assert.equal(c.status, 'running');
+});
+
 test('operator correct verdict defers one writeup and returns updated state', async t => {
   const app = harness(t), c = app.add('operator-correct'), sent = [], original = app.zc.req;
   await app.dispatchChallenge(c, true);

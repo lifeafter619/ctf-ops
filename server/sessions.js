@@ -85,6 +85,7 @@ function applyVerdict(c, body) {
     autoWriteup(c);
     return;
   }
+  if (c.status === 'queued') throw httpError(409, '排队中不能更改判定，请先取消排队');
   const previous = { candidates: c.candidates.map(x => ({ ...x })), flag: c.flag, pendingAction: c.pendingAction,
     verdictRevision: c.verdictRevision, wpFed: c.wpFed, status: c.status, solveMs: c.solveMs, solveStartedAt: c.solveStartedAt, flaggedAt: c.flaggedAt };
   const priorAction = c.pendingAction, priorRevision = priorAction?.revision;
