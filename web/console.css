@@ -304,15 +304,20 @@ details.adv summary:hover,details.tline summary:hover{color:var(--tx)}
 #error-dialog[open],#contest-dialog[open],#wp-dialog[open]{display:flex;flex-direction:column;gap:12px}
 #error-dialog::backdrop,#contest-dialog::backdrop,#wp-dialog::backdrop{background:#0006}
 #contest-dialog{width:min(460px,calc(100vw - 32px))}
-#wp-dialog{width:min(520px,calc(100vw - 32px))}
-#wp-list{min-height:0;overflow:auto;display:flex;flex-direction:column}
-#wp-list .checkrow{padding:5px 0;min-width:0}
-#wp-list .checkrow span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.wp-group{font-weight:600}
+#wp-dialog{width:min(700px,calc(100vw - 32px));overflow:auto}
+.wp-tools,#wp-dialog .error-dialog-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.wp-tools select,.wp-tools input,#wp-mode{flex:1 1 130px;min-width:0;max-width:100%}
+#wp-contest{flex-grow:2}
+#wp-hint{margin:0;line-height:1.6}
+#wp-list{min-height:96px;max-height:45dvh;overflow:auto;border-block:1px solid var(--line);padding:8px 0}
+#wp-list .checkrow{display:flex;padding:6px;min-width:0;gap:8px}
+#wp-list .checkrow span{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.wp-group{font-weight:600;background:var(--bg2)}
 .wp-group:not(:first-child){margin-top:8px}
-.wp-item{padding-left:24px!important;color:var(--dim)}
-#wp-result{font-size:12px;color:var(--dim);overflow-wrap:anywhere}
-#wp-dialog .error-dialog-actions{gap:8px}
+#wp-list .wp-item{padding-left:24px;color:var(--dim)}
+.wp-item small{font-size:12px;color:var(--faint)}
+.wp-item[data-state=updated] small,.wp-item[data-state=new] small{color:var(--acc)}
+#wp-result{font-size:12px;color:var(--dim);overflow-wrap:anywhere;max-height:15dvh;overflow:auto}
 .contest-choices{display:flex;flex-wrap:wrap;gap:6px;overflow:auto}
 .contest-choices:empty{display:none}
 .contest-choices button{display:block;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}

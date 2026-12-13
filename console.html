@@ -122,10 +122,16 @@
 </dialog>
 <dialog id="wp-dialog" aria-labelledby="wp-title" aria-describedby="wp-hint">
   <div class="error-dialog-head"><h2 id="wp-title">导出 WP</h2><button class="x" id="wp-close" aria-label="关闭">✕</button></div>
-  <p class="hint" id="wp-hint"></p>
+  <div class="wp-tools">
+    <select id="wp-contest" aria-label="导出比赛"></select>
+    <select id="wp-state" aria-label="导出状态"><option value="delta">未导出或有更新</option><option value="new">尚未导出</option><option value="updated">有更新</option><option value="exported">已导出（含更新）</option><option value="missing">缺少或无法读取 WP</option><option value="all">全部状态</option></select>
+    <select id="wp-archive" aria-label="归档范围"><option value="active">仅未归档</option><option value="archived">仅已归档</option><option value="all">含已归档</option></select>
+  </div>
+  <p class="hint" id="wp-hint" aria-live="polite"></p>
+  <div class="wp-tools"><input type="search" id="wp-search" aria-label="搜索题名或方向" placeholder="搜索题名或方向"><button class="tbtn" id="wp-all">全选</button><button class="tbtn" id="wp-invert">反选</button><button class="tbtn" id="wp-refresh">刷新</button></div>
   <div id="wp-list" role="group" aria-label="要导出的题目"></div>
   <div id="wp-result" role="status" hidden></div>
-  <div class="error-dialog-actions"><button class="btn ghost" id="wp-all">全不选</button><button class="btn acc" id="wp-go">导出</button></div>
+  <div class="error-dialog-actions"><select id="wp-mode" aria-label="导出方式"><option value="batch">独立批次目录</option><option value="merge">合并到原目录（覆盖同名）</option></select><label class="checkrow"><input type="checkbox" id="wp-open" checked>打开文件夹</label><button class="btn acc" id="wp-go">导出</button></div>
 </dialog>
 <dialog id="contest-dialog" aria-labelledby="contest-title" aria-describedby="contest-current">
   <div class="error-dialog-head"><h2 id="contest-title">进入比赛</h2><button class="x" id="contest-close" aria-label="关闭，保持当前比赛">✕</button></div>
@@ -164,6 +170,7 @@
 <script src="web/linux-hosts.js"></script>
 <script src="web/composer.js"></script>
 <script src="web/contest.js"></script>
+<script src="web/wp.js"></script>
 <script src="web/cards.js"></script>
 <script src="web/terminal.js"></script>
 <script src="web/theme-sound.js"></script>

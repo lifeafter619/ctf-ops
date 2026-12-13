@@ -488,7 +488,7 @@ route('GET', /^\/api\/challenges\/(c_[0-9a-f]+)\/attachments\/(\d+)$/, async (re
 });
 
 // 导出 WP:一场比赛里已确认 flag 的题目,writeup 复制到 exports/<比赛名>-wp/;ids / boardIds 可只导一部分
-route('POST', /^\/api\/wp-export$/, async (req, res) => {
+route('POST', /^\/api\/wp-(export|preview)$/, async (req, res, m) => {
   const body = await readJsonBody(req);
   const contest = validateContest(body.contest ?? '');
   for (const key of ['ids', 'boardIds'])
@@ -496,7 +496,7 @@ route('POST', /^\/api\/wp-export$/, async (req, res) => {
   const picked = store.challenges.filter(c => (c.contest || '') === contest
     && (!body.ids || body.ids.includes(c.id)) && (!body.boardIds || body.boardIds.includes(c.boardId)));
   const solved = picked.filter(c => c.flag);
-  const preview = body.preview === true;
+  const preview = m[1] === 'preview';
   if (!preview && !solved.length) throw httpError(404, `${contest ? `比赛「${contest}」` : '未分组题目'}在所选范围内没有已确认 flag 的题目`);
   const outDir = path.join(EXPORT_DIR, sanitizeTitle(contest || '未分组') + '-wp');
   const filename = 'wp-history.json', file = path.join(DATA_DIR, filename);

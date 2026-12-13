@@ -6848,7 +6848,7 @@ test('exporting writeups copies only confirmed challenges of one competition int
   const bare = make('nowp', 'Cup: 2026', 'web', 'flag{c}');
   const open = make('unsolved', 'Cup: 2026', 'web', null, 'writeup.md');
   make('other', 'Elsewhere', 'web', 'flag{d}', 'writeup.md');
-  const run = body => api(app, 'POST', '/api/wp-export', { contest: 'Cup: 2026', ...body });
+  const run = body => api(app, 'POST', body.preview ? '/api/wp-preview' : '/api/wp-export', { contest: 'Cup: 2026', ...body });
 
   const before = await run({ preview: true });
   assert.deepEqual(before.body.items.map(item => item.state).sort(), ['missing', 'new', 'new']);

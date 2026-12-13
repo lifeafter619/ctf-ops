@@ -44,50 +44,6 @@ $('#contest-form').onsubmit = e => {
     setCurrentContest(name); $('#contest-dialog').close(); fetchStateSoon();
   });
 };
-/* ---- 导出 WP:当前比赛里已确认 flag 的题目,整场 / 按方向 / 逐题勾选,复制到 exports/<比赛名>-wp/ ---- */
-const wpBoxes = () => [...$('#wp-list').querySelectorAll('input[data-cid]')];
-function syncWpDialog() {
-  const boxes = wpBoxes(), picked = boxes.filter(box => box.checked).length;
-  for (const group of $('#wp-list').querySelectorAll('input[data-bid]')) {
-    const members = boxes.filter(box => box.dataset.board === group.dataset.bid), on = members.filter(box => box.checked).length;
-    group.checked = on === members.length; group.indeterminate = on > 0 && on < members.length;
-  }
-  $('#wp-go').textContent = `导出 ${picked} 篇`; $('#wp-go').disabled = !picked;
-  $('#wp-all').textContent = picked === boxes.length ? '全不选' : '全选';
-}
-function openWpDialog() {
-  if (!ST) return;
-  const name = currentContest || '未分组', solved = ST.challenges.filter(c => (c.contest || '') === currentContest && c.flag);
-  if (!solved.length) { toast(`「${name}」还没有已确认 flag 的题目；确认 flag 后再导出 WP`, 'warn'); return; }
-  const row = (cls, label, data) => {
-    const line = el('label', 'checkrow ' + cls), box = el('input'), text = el('span');
-    box.type = 'checkbox'; box.checked = true; Object.assign(box.dataset, data); text.textContent = text.title = label;
-    line.append(box, text); return line;
-  };
-  const groups = Map.groupBy(solved, c => c.boardId);
-  $('#wp-list').replaceChildren(...[...groups].flatMap(([bid, members]) => [
-    row('wp-group', `${ST.boards.find(b => b.id === bid)?.name || bid} · ${members.length} 题`, { bid }),
-    ...members.map(c => row('wp-item', c.title, { cid: c.id, board: bid }))]));
-  $('#wp-title').textContent = '导出 WP · ' + name;
-  $('#wp-hint').textContent = `已确认 flag 的题目 ${solved.length} 道。默认整场导出；只勾某个方向或某几道题就是分批导出。文件放进 exports/${name}-wp/，重复导出覆盖同名文件。`;
-  $('#wp-result').hidden = true;
-  syncWpDialog();
-  if (!$('#wp-dialog').open) $('#wp-dialog').showModal();
-}
-$('#btn-wp').onclick = openWpDialog;
-$('#wp-close').onclick = () => $('#wp-dialog').close();
-$('#wp-list').onchange = e => {
-  if (e.target.dataset.bid) for (const box of wpBoxes()) if (box.dataset.board === e.target.dataset.bid) box.checked = e.target.checked;
-  syncWpDialog();
-};
-$('#wp-all').onclick = () => { const boxes = wpBoxes(), on = boxes.some(box => !box.checked); for (const box of boxes) box.checked = on; syncWpDialog(); };
-$('#wp-go').onclick = () => runAction($('#wp-go'), async () => {
-  const done = await api('POST', '/api/wp-export', { contest: currentContest, ids: wpBoxes().filter(box => box.checked).map(box => box.dataset.cid), open: true });
-  if (!done.missing.length) { $('#wp-dialog').close(); toast(`已导出 ${done.exported.length} 篇 WP 到 ${done.dir}`, 'ok'); return; }
-  $('#wp-result').hidden = false;
-  $('#wp-result').textContent = `已导出 ${done.exported.length} 篇到 ${done.dir}。${done.missing.length} 道没有导出：`
-    + done.missing.map(item => `${item.title}（${item.reason}）`).join('、') + '。可在题目卡片里让 Agent 补写 writeup.md 后再导出。';
-});
 // 拖到卡片以外的任何位置、或焦点不在输入框时粘贴:都交给录入台,不必瞄准小目标
 let fileDragTimer = 0;
 document.addEventListener('dragover', e => {

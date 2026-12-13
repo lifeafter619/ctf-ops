@@ -30,6 +30,10 @@ module.exports = async page => {
       const name = req.postDataJSON().name.trim(); created.push(name);
       if (contestFailure) { status = 507; result = { error: 'fixture contest save failed' }; }
       else { if (!state.contests.includes(name)) state.contests.push(name); result.name = name; }
+    } else if (url.pathname === '/api/wp-preview') {
+      result.items = state.challenges.filter(c => c.flag && c.contest === req.postDataJSON().contest).map(c => ({
+        ...c, board: c.boardId, count: c.count || 0, hash: 'fixture', state: c.wpState || 'new',
+      }));
     } else if (url.pathname === '/api/wp-export') {
       const body = req.postDataJSON(); exportsSeen.push(body);
       const picked = state.challenges.filter(c => body.ids.includes(c.id)).map(c => ({ id: c.id, title: c.title }));
@@ -78,7 +82,8 @@ module.exports = async page => {
     const wp = current.locator('#wp-dialog'), go = current.locator('#wp-go');
     await current.locator('#btn-wp').click();
     check(await wp.evaluate(d => d.open) && (await current.locator('#wp-title').innerText()).includes('Winter'), 'the export button opens for the current competition');
-    const listed = await wp.locator('.wp-item').allInnerTexts();
+    await wp.locator('.wp-item').first().waitFor();
+    const listed = await wp.locator('.wp-item span').allInnerTexts();
     check(listed.join('|') === 'Sqli <b>x</b>|Heap' && await wp.locator('#wp-list b').count() === 0, 'only confirmed challenges of this competition are listed, as plain text: ' + listed.join('|'));
     check(await go.innerText() === '导出 2 篇', 'everything is selected by default');
     await wp.locator('.wp-group input').first().uncheck();
@@ -89,9 +94,24 @@ module.exports = async page => {
     check(await wp.locator('.wp-group input').first().evaluate(box => !box.checked) && await go.innerText() === '导出 1 篇', 'single challenges can be left out');
     await go.click();
     await current.waitForFunction(() => !document.querySelector('#wp-dialog').open);
-    check(JSON.stringify(exportsSeen.at(-1)) === JSON.stringify({ contest: 'Winter', ids: ['c_05'], open: true }), 'the picked challenges are exported: ' + JSON.stringify(exportsSeen.at(-1)));
+    check(exportsSeen.at(-1).contest === 'Winter' && exportsSeen.at(-1).ids.join() === 'c_05' && exportsSeen.at(-1).batch && exportsSeen.at(-1).open && exportsSeen.at(-1).expected.c_05.hash === 'fixture', 'the picked challenges are exported: ' + JSON.stringify(exportsSeen.at(-1)));
     check((await current.locator('#toasts').innerText()).includes('Winter-wp'), 'the result names the export folder');
-    wpMissing = true;
+    state.challenges[4].wpState = 'exported'; state.challenges[3].wpState = 'updated';
+    await current.locator('#btn-wp').click(); await wp.locator('.wp-item').first().waitFor();
+    check(await go.innerText() === '导出 1 篇', 'incremental includes updated, not unchanged');
+    await wp.locator('#wp-state').selectOption('new');
+    check(await go.isDisabled(), 'new only excludes updated');
+    await wp.locator('#wp-state').selectOption('all'); await wp.locator('#wp-search').fill('heap');
+    check(await go.innerText() === '导出 1 篇', 'search narrows actual selection');
+    await wp.locator('#wp-search').fill(''); await wp.locator('#wp-invert').click();
+    check(await go.isDisabled(), 'invert clears selected rows');
+    await wp.locator('#wp-contest').selectOption('Retired');
+    await current.waitForFunction(() => document.querySelector('#wp-hint').textContent.includes('已确认 1'));
+    check(await go.isDisabled(), 'archived excluded by default');
+    await wp.locator('#wp-archive').selectOption('archived');
+    check(await go.innerText() === '导出 1 篇' && await input.inputValue() === 'Winter', 'archived contest export is independent of board');
+    await current.locator('#wp-close').click();
+    state.challenges[4].wpState = 'new'; wpMissing = true;
     await current.locator('#btn-wp').click(); await go.click();
     await current.waitForFunction(() => !document.querySelector('#wp-result').hidden);
     check(await wp.evaluate(d => d.open) && (await current.locator('#wp-result').innerText()).includes('Heap'), 'challenges without a writeup are named and the dialog stays open');
@@ -112,8 +132,9 @@ module.exports = async page => {
     check(created.at(-1) === 'Spring Open' && state.contests.includes('Spring Open'), 'a competition is created on its own, without any task');
     check(await input.inputValue() === 'Spring Open' && await badge.innerText() === '比赛：Spring Open', 'the created competition becomes current');
     await current.locator('#btn-wp').click();
-    await current.waitForFunction(() => document.querySelector('#toasts').textContent.includes('还没有已确认 flag'));
-    check(!await wp.evaluate(d => d.open), 'a competition with nothing confirmed explains itself instead of opening an empty dialog');
+    await current.waitForFunction(() => document.querySelector('#wp-hint').textContent.includes('已确认 0'));
+    check(await go.isDisabled(), 'empty competition still allows choosing another competition');
+    await current.locator('#wp-close').click();
     await current.waitForFunction(() => [...document.querySelectorAll('#task-contest option')].some(o => o.value === 'contest:Spring Open'));
     check(true, 'a task-less competition appears in the list filter');
     await current.locator('#composer .bulk summary').click();
@@ -148,7 +169,14 @@ module.exports = async page => {
     await next.locator('#contest-none').click();
     check(await next.locator('#composer [name=contest]').inputValue() === '' && await next.locator('#btn-contest').innerText() === '比赛：未分组', 'the operator can choose to stay ungrouped');
     check(await next.evaluate(() => localStorage.getItem('ops-contest')) === null, 'ungrouped is remembered too');
+    await next.reload(); await next.waitForFunction(() => !!ST);
+    check(await next.locator('#task-contest').inputValue() === 'unassigned', 'reload distinguishes unassigned from all contests');
+    await next.locator('#btn-wp').click(); await next.locator('#wp-contest').selectOption('Winter');
+    await next.locator('.wp-item').first().waitFor();
+    check(await next.locator('#wp-dialog').evaluate(d => d.scrollWidth <= d.clientWidth && d.getBoundingClientRect().bottom <= innerHeight), 'WP filters and rows fit a narrow screen');
     await next.close();
+    await current.reload(); await current.waitForFunction(() => !!ST);
+    check(await current.locator('#task-contest').inputValue() === 'contest:Typed Cup', 'another tab cannot change this tab on reload');
 
     await current.locator('#btn-contest').click();
     await current.screenshot({ path: path.join(out, 'contest-desktop.png') });
