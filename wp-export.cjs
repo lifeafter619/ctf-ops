@@ -58,14 +58,25 @@ function exportWriteups({ challenges, outDir, dirOf, boardName, history = {}, ba
     try {
       const source = findWriteup(dirOf(c));
       if (!source) throw new Error('题目录里没有 writeup.md');
+      const file = `${item.board.replace(/[<>:"/\\|?*\x00-\x1f]/g, '_')}-${c.dir}.md`;
       const hash = digest(source);
-      const state = !previous ? 'new' : previous.hash === hash ? 'exported' : 'updated';
+      // 旧版无回执,只把原合并目录中同名且字节一致的普通文件认作旧版已导出。
+      if (!previous) {
+        const legacy = path.join(outDir, file);
+        try {
+          if (path.dirname(legacy) === outDir && plainDirectory(path.dirname(outDir)) && plainDirectory(outDir)
+            && plainFile(legacy) && digest(legacy) === hash) {
+            item.legacy = true; item.count = 1; item.lastPath = legacy; item.lastAt = fs.statSync(legacy).mtimeMs;
+          }
+        } catch { /* 无法确认旧稿时仍允许导出 */ }
+      }
+      const state = item.legacy || previous?.hash === hash ? 'exported' : previous ? 'updated' : 'new';
       if (preview) { items.push({ ...item, state, hash }); continue; }
       const seen = expected?.[c.id];
       if (expected && (seen?.hash !== hash || seen.archived !== item.archived || seen.count !== item.count))
         throw new Error('稿件、归档或导出状态已变化，请刷新列表');
       dir ||= outputDirectory(outDir, batch);
-      const file = `${item.board.replace(/[<>:"/\\|?*\x00-\x1f]/g, '_')}-${c.dir}.md`, target = path.join(dir, file);
+      const target = path.join(dir, file);
       if (path.dirname(target) !== dir || (fs.lstatSync(target, { throwIfNoEntry: false }) && !plainFile(target)))
         throw new Error('导出位置无效或已有同名的目录或链接');
       const tmp = path.join(dir, '.wp-' + crypto.randomUUID());

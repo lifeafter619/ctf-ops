@@ -30,7 +30,7 @@ function renderWpList() {
     for (const c of members) {
       const { line, box } = row('wp-item', c.title, { cid: c.id, board: bid });
       const info = el('small'); line.dataset.state = c.state;
-      info.textContent = (c.archived ? '已归档 · ' : '') + wpLabels[c.state] + (c.count ? ` · ${c.count} 次` : '');
+      info.textContent = (c.archived ? '已归档 · ' : '') + wpLabels[c.state] + (c.legacy ? ' · 旧版匹配' : c.count ? ` · ${c.count} 次` : '');
       line.title = c.reason || (c.lastAt ? `上次导出：${new Date(c.lastAt).toLocaleString()}\n${c.lastPath}` : c.title);
       if (c.state === 'missing') { box.checked = false; box.disabled = true; }
       line.append(info);

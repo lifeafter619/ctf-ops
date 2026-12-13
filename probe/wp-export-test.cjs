@@ -40,4 +40,10 @@ test('WP batches track successful content by competition, not the presence of ex
   assert.equal(preview()[1].count, 0);
   assert.equal(fs.readFileSync(path.join(first.dir + '-sent', 'Web-one.md'), 'utf8'), 'new');
   c.contest = 'Other'; assert.equal(preview()[0].state, 'new');
+  const legacy = path.join(outDir, 'Web-one.md');
+  fs.writeFileSync(legacy, 'different');
+  assert.equal(preview()[0].state, 'new', 'same name alone does not count');
+  fs.writeFileSync(legacy, 'revision');
+  assert.equal(preview()[0].state, 'exported', 'recognize matching pre-upgrade merged export');
+  assert.equal(preview()[0].legacy, true);
 });
