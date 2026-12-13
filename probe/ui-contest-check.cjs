@@ -62,6 +62,12 @@ module.exports = async page => {
     await choices.filter({ hasText: 'Winter' }).click();
     check(!await isOpen() && await input.inputValue() === 'Winter', 'choosing an existing competition closes the prompt and fills the composer');
     check(await badge.innerText() === '比赛：Winter', 'the header shows the current competition');
+    const visible = () => current.evaluate(() => ST.challenges.filter(c => !els.get(c.id)?.hidden).map(c => c.contest));
+    check((await visible()).join('|') === 'Winter|Winter|Winter', 'the board switches immediately');
+    await current.locator('#task-search').fill('no results'); await current.locator('#filter-clear').click();
+    check((await visible()).join('|') === 'Winter|Winter|Winter', 'clear keeps competition scope');
+    await current.reload(); await current.waitForFunction(() => !!ST);
+    check((await visible()).join('|') === 'Winter|Winter|Winter', 'reload restores the board, not just the header');
     await current.locator('#composer [name=title]').fill('First');
     await current.locator('#composer [name=go]').click();
     await current.waitForFunction(() => ST.challenges.some(c => c.title === 'First'));
@@ -120,6 +126,7 @@ module.exports = async page => {
     await current.reload(); await current.waitForFunction(() => !!ST);
     check(!await isOpen(), 'a reload in the same tab does not ask again');
     check(await input.inputValue() === 'Spring Open' && await badge.innerText() === '比赛：Spring Open', 'the current competition survives a reload');
+    check((await visible()).join('|') === 'Spring Open|Spring Open', 'new competition survives bulk import and reload');
     await input.fill('Typed Cup'); await input.blur();
     check(await badge.innerText() === '比赛：Typed Cup', 'typing a competition in the composer makes it current');
 

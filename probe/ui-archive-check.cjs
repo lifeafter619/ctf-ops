@@ -131,6 +131,8 @@ module.exports = async page => {
     check(await visible() === 1 && await card('c_05').isVisible(), 'unassigned filter finds legacy records');
     check(!await current.locator('#contest-archive').isVisible(), 'unassigned is not treated as a named competition');
     await current.locator('#filter-clear').click();
+    check(await visible() === 1, 'clearing search preserves unassigned scope');
+    await current.locator('#task-contest').selectOption('');
     await card('c_03').locator('.det').click();
     const hostileName = 'Final <A> & "B"';
     await card('c_03').locator('[name=contest]').fill(hostileName);

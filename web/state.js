@@ -138,7 +138,9 @@ function setWorkspace(next, cid) {
     button.setAttribute('aria-selected', String(selected)); button.tabIndex = selected ? 0 : -1;
   }
   if (cid) {
-    $('#task-search').value = ''; $('#task-status').value = ''; $('#task-contest').value = '';
+    $('#task-search').value = ''; $('#task-status').value = '';
+    const target = challengesById.get(cid);
+    if (target && !matchesContest(target)) setCurrentContest(target.contest || '');
     $('#task-view').value = challengesById.get(cid)?.archived ? 'archived' : 'active';
   }
   applyTaskFilters();
@@ -149,7 +151,9 @@ function revealCard(cid, focus) {
   // 被筛选隐藏时清掉筛选让新题露出来;操作者正在编辑筛选框时不动它
   const editingFilter = document.activeElement?.closest('#task-tools');
   if (card?.hidden && !editingFilter) {
-    $('#task-search').value = ''; $('#task-status').value = ''; $('#task-contest').value = '';
+    $('#task-search').value = ''; $('#task-status').value = '';
+    const target = challengesById.get(cid);
+    if (target && !matchesContest(target)) setCurrentContest(target.contest || '');
     $('#task-view').value = challengesById.get(cid)?.archived ? 'archived' : 'active'; applyTaskFilters();
   }
   if (!card || card.hidden) return;
@@ -175,14 +179,14 @@ const matchesContest = c => !$('#task-contest').value || (selectedContest() === 
 const contestNames = () => [...new Set([...(ST.contests || []), ...ST.challenges.map(c => c.contest)].filter(Boolean))].sort((a, b) => a.localeCompare(b));
 function syncContests() {
   const names = contestNames();
-  const select = $('#task-contest'), selected = select.value, current = selectedContest();
+  const select = $('#task-contest'), current = contestScope.startsWith('contest:') ? contestScope.slice(8) : '';
   if (current && !names.includes(current)) names.push(current);
   const signature = JSON.stringify(names);
-  if (select.dataset.options === signature) return;
+  if (select.dataset.options === signature) { select.value = contestScope; return; }
   select.dataset.options = signature;
   select.innerHTML = '<option value="">全部比赛</option><option value="unassigned">未分组</option>'
     + names.map(name => `<option value="contest:${esc(name)}">${esc(name)}</option>`).join('');
-  select.value = selected;
+  select.value = contestScope;
   $('#contest-names').innerHTML = names.map(name => `<option value="${esc(name)}"></option>`).join('');
 }
 async function archiveChallenges(selector, archived) {
@@ -243,8 +247,9 @@ function applyTaskFilters() {
 }
 // 搜索即键即滤(几十题规模下每键全量过滤无感,防抖反而引入可感的结果延迟)
 $('#task-search').oninput = $('#task-status').onchange = applyTaskFilters;
-$('#task-view').onchange = $('#task-contest').onchange = applyTaskFilters;
-$('#filter-clear').onclick = () => { $('#task-search').value = ''; $('#task-status').value = ''; $('#task-contest').value = ''; applyTaskFilters(); };
+$('#task-view').onchange = applyTaskFilters;
+$('#task-contest').onchange = e => setCurrentContest(selectedContest() || '', !e.target.value, false);
+$('#filter-clear').onclick = () => { $('#task-search').value = ''; $('#task-status').value = ''; applyTaskFilters(); };
 document.querySelectorAll('#stats [data-stat-filter]').forEach(button => {
   button.onclick = () => {
     const want = button.dataset.statFilter;

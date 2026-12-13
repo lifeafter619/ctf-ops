@@ -1,19 +1,28 @@
-/* ---- 当前比赛:新建题目默认归入;每个标签页打开时询问一次,名称记在本浏览器 ---- */
+/* 每个标签页独立记住题板范围;新标签页沿用最近选择。空串是全部,unassigned 是未分组。 */
+let contestScope = sessionStorage.getItem('ops-scope') ?? localStorage.getItem('ops-scope')
+  ?? (localStorage.getItem('ops-contest') ? 'contest:' + localStorage.getItem('ops-contest') : '');
 let currentContest = '';
-function setCurrentContest(name) {
+function setCurrentContest(name, all = false, resetView = true) {
   currentContest = name;
+  contestScope = all ? '' : name ? 'contest:' + name : 'unassigned';
+  sessionStorage.setItem('ops-scope', contestScope);
+  localStorage.setItem('ops-scope', contestScope);
   if (name) localStorage.setItem('ops-contest', name); else localStorage.removeItem('ops-contest');
   composer.querySelector('[name=contest]').value = name;
-  $('#btn-contest').textContent = $('#btn-contest').title = '比赛：' + (name || '未分组');
+  $('#btn-contest').textContent = $('#btn-contest').title = '比赛：' + (all ? '全部比赛' : name || '未分组');
+  if (!ST) return;
+  $('#task-search').value = ''; $('#task-status').value = '';
+  if (resetView) $('#task-view').value = 'active';
+  syncContests(); applyTaskFilters();
 }
-setCurrentContest(localStorage.getItem('ops-contest') || '');
+setCurrentContest(contestScope.startsWith('contest:') ? contestScope.slice(8) : '', !contestScope);
 composer.querySelector('[name=contest]').addEventListener('change', e => setCurrentContest(e.target.value.trim()));
 function openContestDialog() {
   if (!ST) return;
   const dialog = $('#contest-dialog');
   // 整场已归档的比赛不再提供;单独创建、尚无题目的比赛保留
   const names = contestNames().filter(name => { const members = ST.challenges.filter(c => c.contest === name); return !members.length || members.some(c => !c.archived); });
-  $('#contest-current').textContent = (currentContest ? `当前比赛：${currentContest}。` : '') + '选择已有比赛或新建一个，之后新建的题目默认归入该比赛。';
+  $('#contest-current').textContent = (currentContest ? `当前比赛：${currentContest}。` : '') + '选择比赛后只显示该场题目，新建题目也会归入该场。';
   $('#contest-choices').replaceChildren(...names.map(name => {
     const choice = el('button'); choice.type = 'button'; choice.textContent = choice.title = name;
     choice.setAttribute('aria-pressed', String(name === currentContest));
@@ -25,6 +34,7 @@ function openContestDialog() {
 }
 $('#btn-contest').onclick = openContestDialog;
 $('#contest-close').onclick = () => $('#contest-dialog').close();
+$('#contest-all').onclick = () => { setCurrentContest('', true); $('#contest-dialog').close(); };
 $('#contest-none').onclick = () => { setCurrentContest(''); $('#contest-dialog').close(); };
 $('#contest-form').onsubmit = e => {
   e.preventDefault();
