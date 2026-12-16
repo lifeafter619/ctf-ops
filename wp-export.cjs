@@ -34,7 +34,10 @@ function exportWriteups({ challenges, outDir, dirOf, boardName }) {
     try {
       const source = findWriteup(dirOf(c));
       if (!source) { missing.push({ ...item, reason: '题目录里没有 writeup.md' }); continue; }
-      const file = `${item.board.replace(/[<>:"/\\|?*\x00-\x1f]/g, '_')}-${c.dir}.md`, target = path.join(outDir, file);
+      const legacyFile = `${item.board.replace(/[<>:"/\\|?*\x00-\x1f]/g, '_')}-${c.dir}.md`;
+      if (!/^c_[a-z0-9]+$/i.test(c.id)) throw new Error('题目 ID 无效');
+      const file = legacyFile.slice(0, -3) + '--' + c.id + '.md', target = path.join(outDir, file);
+      if (path.dirname(target) !== outDir) throw new Error('导出位置无效');
       if (fs.lstatSync(target, { throwIfNoEntry: false }) && !plainFile(target)) throw new Error('导出位置已有同名的目录或链接');
       fs.copyFileSync(source, target);
       exported.push({ ...item, file });

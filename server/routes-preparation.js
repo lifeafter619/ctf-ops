@@ -20,7 +20,7 @@ route('POST', /^\/api\/challenges\/(c_[0-9a-f]+)\/approve$/, async (req, res, m)
   const previous = { ...c, timeline: c.timeline.slice() };
   const abandoned = applyExecutorSelection(c, selection);
   const key = preparationKey(c, body.phase);
-  if (c.approval?.key === key && c.approval.sentAt) return json(res, 200, { ok: true, alreadyStarted: true, status: c.status });
+  if (c.approval?.key === key && c.approval.sentAt && c.sessionId && ['queued', 'running', 'idle', 'solved', 'review'].includes(c.status)) return json(res, 200, { ok: true, alreadyStarted: true, status: c.status });
   c.approval = { phase: body.phase, key, at: now() };
   if (!store._save('challenges.json', store.challenges)) { Object.assign(c, previous); throw httpError(507, '审批保存失败'); }
   releaseExecutorSession(c, abandoned);

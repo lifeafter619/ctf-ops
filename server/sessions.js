@@ -147,6 +147,27 @@ function captureTurnGuard(c) {
 }
 
 // Only a persisted operator verdict can schedule a continuation.
+function writeupArtifactStamp(c) {
+  try {
+    const dir = checkedTaskDir(c), file = findWriteup(dir);
+    if (!file) return { file: null };
+    const stat = fs.statSync(file);
+    return { file: path.relative(dir, file), size: stat.size, mtimeMs: stat.mtimeMs, ctimeMs: stat.ctimeMs, ino: stat.ino };
+  } catch { return null; }
+}
+
+function isCurrentWriteup(c, action, file) {
+  if (!file) return false;
+  const stat = fs.statSync(file), before = action.artifactBefore;
+  if (before && before.file === null) return true;
+  if (before && typeof before.file === 'string') {
+    const dir = checkedTaskDir(c);
+    return path.relative(dir, file) !== before.file || stat.size !== before.size || stat.mtimeMs !== before.mtimeMs
+      || stat.ctimeMs !== before.ctimeMs || stat.ino !== before.ino;
+  }
+  return Number(action.attemptedAt) > 0 && stat.mtimeMs >= action.attemptedAt;
+}
+
 function autoWriteup(c) {
   const action = c.pendingAction;
   if (c.archived || !action || action.status !== 'pending' || action.sessionId !== c.sessionId || action.revision !== c.verdictRevision
@@ -183,6 +204,7 @@ function autoWriteup(c) {
 4. writeup.md 写完后，把它的完整内容原样放进四个反引号的 \`\`\`\`writeup 围栏输出在回复末尾，围栏之后只给一句技术总结（控制台据此核验落盘；writeup 正文里的代码块照常用三个反引号）。`;
   action.inputId ||= 'ctf-ops-' + rid(24);
   action.prompt = prompt + `\n<!-- ctf-ops-action:${action.inputId} -->`;
+  if (action.kind === 'writeup') action.artifactBefore = writeupArtifactStamp(c);
   action.status = 'sending'; action.attemptedAt = now(); delete action.completedAt;
   if (!store._save('challenges.json', store.challenges)) {
     action.status = 'failed'; action.error = '发送状态保存失败，未发送'; sseSend({ type: 'refresh' }); return;
@@ -223,28 +245,63 @@ function extractWriteupBlock(text) {
 // 本轮写出的 writeup 已在则通过;没有时从回复尾部的 writeup 围栏兜底落盘;两者皆无则把收尾指令
 // 标记为 failed,操作员用已有的「重试发送」闭环,而不是等导出 WP 时才发现缺文件
 function verifyWriteupArtifact(c, action, reply) {
-  if (challengeById(c.id) !== c || c.pendingAction !== action || action.kind !== 'writeup') return;
+  if (challengeById(c.id) !== c || c.pendingAction !== action || action.kind !== 'writeup'
+    || action.sessionId !== c.sessionId || action.revision !== c.verdictRevision || action.value !== c.flag) return false;
   try {
     const file = checkedTaskWrite(c, 'writeup.md');
-    // 与导出 WP 同一套查找(题目录根 / artifacts/remote-* / artifacts);只认本次收尾之后写的:
-    // 上一轮(改判、重派前)留下的旧 writeup 不能冒充这一轮的
     const found = findWriteup(checkedTaskDir(c));
-    if (found && fs.statSync(found).mtimeMs >= (action.attemptedAt || 0) - 2000) return;
+    if (isCurrentWriteup(c, action, found)) return true;
     const text = extractWriteupBlock(reply);
-    if (!text) {
-      // 旧 writeup 还在、这轮也没给围栏:保留旧文件,不误报失败。
-      // ponytail: 题目录根的旧文件优先于 artifacts/remote-* 里本轮拉回的新文件(与导出同一顺序);两轮收尾且第二轮没给围栏时导出的是旧稿,真遇到再按修改时间挑
-      if (found) return;
-      action.status = 'failed'; action.error = 'writeup.md 未落盘，回复中也没有 ```writeup 代码块；可点「重试发送」重新收尾，或人工保存';
-      delete action.completedAt;
-      addTimeline(c, 'writeup-missing', 'writeup.md 未落盘且回复无 writeup 围栏');
-      saveChallenges(); sseSend({ type: 'refresh' });
-      return;
-    }
+    if (!text) throw new Error('writeup.md 未落盘或仍是旧稿，回复中也没有本轮 writeup 围栏；可点「重试发送」重新收尾，或人工保存');
     fs.writeFileSync(file, text);
-    addTimeline(c, 'writeup-saved', 'writeup.md 已从回复围栏兜底落盘');
+    addTimeline(c, 'writeup-saved', 'writeup.md 已从本轮回复围栏兜底落盘');
     saveChallenges(); sseSend({ type: 'refresh' });
-  } catch (e) { console.error('[writeup] 落盘核验失败:', e.message); }
+    return true;
+  } catch (error) {
+    action.status = 'failed'; action.error = String(error.message || error);
+    delete action.completedAt; c.wpFed = false;
+    addTimeline(c, 'writeup-missing', action.error);
+    saveChallenges(); sseSend({ type: 'refresh' });
+    return false;
+  }
+}
+
+// Read only public replies after this action's exact input receipt. Logs may contain previous rounds.
+async function recoverWriteupArtifact(c, action, current) {
+  const ex = remoteExecutors.get(executorIdOf(c));
+  if (ex) {
+    await artifactPulls.get(c.id);
+    if (!current()) return;
+    await pullRemoteArtifacts(c, ex);
+    if (!current()) return;
+  }
+  let reply = '';
+  const found = findWriteup(checkedTaskDir(c));
+  if (!isCurrentWriteup(c, action, found) && action.prompt) {
+    try {
+      const response = await zc.req('session/messages', { sessionId: action.sessionId, limit: 200 });
+      if (!current()) return;
+      if (response.error) throw new Error(response.error.message || '无法读取本轮回复');
+      const messages = response.result?.messages;
+      if (!Array.isArray(messages)) throw new Error('原生回复格式不兼容');
+      const input = messages.findIndex(message => message?.info?.role === 'user' && Array.isArray(message.parts)
+        && message.parts.filter(part => part.type === 'text').map(part => part.text).join('') === action.prompt);
+      if (input >= 0) {
+        const receipt = messages[input].info.id;
+        for (const message of messages.slice(input + 1)) {
+          if (message?.info?.role === 'user') break;
+          const parent = message?.info?.parentID ?? message?.info?.parentId;
+          if (message?.info?.role !== 'assistant' || message.info.agent || (parent && parent !== receipt) || !Array.isArray(message.parts)) continue;
+          reply += message.parts.filter(part => part.type === 'text' && typeof part.text === 'string').map(part => part.text).join('') + '\n';
+        }
+      }
+    } catch (error) {
+      if (!current()) return;
+      log('[writeup] 恢复回复失败:', error.message);
+    }
+  }
+  if (!current()) return;
+  if (verifyWriteupArtifact(c, action, reply)) { action.completedAt = now(); saveChallenges(); }
 }
 
 async function reconcileActionDelivery(c) {
@@ -480,7 +537,7 @@ function turnCompleted(c, payload) {
     // 只看本次收尾指令之后的输出:缓冲里还留着上一轮收尾回复的围栏,不能当成这一轮的。
     // 指令回显带着本次的 inputId;回显不在缓冲里(回复超长、控制台重启过)时退回整段尾部
     const from = action.inputId ? tail.lastIndexOf('ctf-ops-action:' + action.inputId) : -1;
-    const reply = from < 0 ? tail : tail.slice(from);
+    const reply = from < 0 ? (action.inputId ? '' : tail) : tail.slice(from);
     action.completedAt = now();
     // 远程写的 writeup 要等产物拉回本机才看得到:拉完再核验,否则每次都误判成未落盘。
     // 原生远程题上一回合结束时发起的拉取可能还没完,它早于本轮的 writeup:等它结束后再拉一次,不拿它的结果下结论

@@ -119,7 +119,10 @@ try {
         $startedAt = Get-Date
         & node (Join-Path $PSScriptRoot 'console.js')
         $consoleExit = $LASTEXITCODE
-        if ($consoleExit -eq 0 -or ((Get-Date) - $startedAt).TotalSeconds -lt 5) { break }
+        # Ctrl+C 停掉 node 时退出码是 0xC000013A(签名后 -1073741510):那是操作员主动停止,不自动重启;
+        # 关闭控制台窗口时 node 收到 SIGHUP 并以 0 退出,同样在这里结束。
+        $interrupted = $consoleExit -eq 0 -or $consoleExit -eq -1073741510 -or $consoleExit -eq 3221225786
+        if ($interrupted -or ((Get-Date) - $startedAt).TotalSeconds -lt 5) { break }
         $restarts = @($restarts | Where-Object { ((Get-Date) - $_).TotalMinutes -lt 5 }) + (Get-Date)
         if ($restarts.Count -gt 5) { Write-Host '控制台 5 分钟内异常退出超过 5 次，已停止自动重启；详情见 data/console-errors.log。'; break }
         Write-Host ('控制台异常退出（退出码 ' + $consoleExit + '），2 秒后自动重启；zcode 里的会话不受影响。')

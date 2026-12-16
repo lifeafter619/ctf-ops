@@ -151,7 +151,7 @@ async function startSession(c) {
   if (ex !== zc && !zc.desktop) return startRemoteSession(c, ex);
   const desktop = zc.desktop, native = !!desktop;
   const previous = { sessionId: c.sessionId, sessionDir: c.sessionDir, nativeSession: c.nativeSession, status: c.status, flag: c.flag, dispatchedAt: c.dispatchedAt, wpFed: c.wpFed,
-    pendingAction: c.pendingAction, verdictRevision: c.verdictRevision, solveMs: c.solveMs, solveStartedAt: c.solveStartedAt, remoteSession: c.remoteSession, flaggedAt: c.flaggedAt };
+    pendingAction: c.pendingAction, verdictRevision: c.verdictRevision, solveMs: c.solveMs, solveStartedAt: c.solveStartedAt, remoteSession: c.remoteSession, approval: c.approval, approvalSentAt: c.approval?.sentAt, flaggedAt: c.flaggedAt };
   const unchanged = captureTurnGuard(c);
   dispatches.add(c.id);
   starting.add(c.id); // Reserve a slot without overwriting the last durable session.
@@ -278,6 +278,11 @@ async function startSession(c) {
       }, 1000);
     }
     if (!keepExternal) Object.assign(c, previous);
+    if (sendAttempted && e?.code === -32602 && !keepExternal && c.approval?.key === previous.approval?.key) {
+      const rejectedAt = c.approval.sentAt;
+      if (previous.approvalSentAt === undefined) delete c.approval.sentAt; else c.approval.sentAt = previous.approvalSentAt;
+      if (!store._save('challenges.json', store.challenges)) c.approval.sentAt = rejectedAt;
+    }
     if (c.status === 'queued' && !retryQueued) c.status = queuedReturnStatus(c);
     if (zc.down && (c.status === 'running' || c.status === 'idle')) c.status = 'interrupted';
     if (retryQueued) {
