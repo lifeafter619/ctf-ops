@@ -88,8 +88,13 @@ test('PowerShell launcher restarts the console after a crash, not after a startu
   // The first run dies after the startup window; the second exits cleanly, as an operator's Ctrl+C would.
   const crashed = make('crash', 'if (runs === 1) setTimeout(() => process.exit(1), 6000); else process.exit(0);');
   const broken = make('broken', 'process.exit(1);');
-  const [restart, startup] = await Promise.all([launch(crashed), launch(broken)]);
+  // Ctrl+C on Windows reports 0xC000013A: an intentional stop, so the launcher must not restart it.
+  const interrupted = make('interrupt', 'if (runs === 1) setTimeout(() => process.exit(0xC000013A), 6000); else process.exit(0);');
+  const [restart, startup, interrupt] = await Promise.all([launch(crashed), launch(broken), launch(interrupted)]);
   assert.deepEqual([restart.runs, restart.code], [2, 0], restart.output);
   assert.match(restart.output, /自动重启/);
   assert.deepEqual([startup.runs, startup.code], [1, 1], 'a failure during startup is reported once, not retried: ' + startup.output);
+  assert.deepEqual([interrupt.runs], [1], 'an operator interrupt must not be retried: ' + interrupt.output);
+  assert.ok([3221225786, -1073741510].includes(interrupt.code), 'interrupt exit code was ' + interrupt.code + ': ' + interrupt.output);
+  assert.doesNotMatch(interrupt.output, /自动重启/);
 });

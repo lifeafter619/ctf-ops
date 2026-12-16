@@ -266,8 +266,8 @@ route('POST', /^\/api\/challenges\/(c_[0-9a-f]+)\/dispatch$/, async (req, res, m
 
 route('POST', /^\/api\/challenges\/(c_[0-9a-f]+)\/stop$/, async (req, res, m) => {
   const c = challengeById(m[1]); if (!c) throw httpError(404, '题目不存在');
-  let body = {};
-  try { body = await readJsonBody(req); } catch {}
+  const body = await readJsonBody(req);
+  if (challengeById(c.id) !== c) throw httpError(404, '题目已删除');
   if (body.note !== undefined && typeof body.note !== 'string') throw httpError(400, 'note 需为字符串');
   await stopChallenge(c, body.note);
   json(res, 200, { ok: true });

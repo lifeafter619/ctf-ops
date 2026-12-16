@@ -208,6 +208,9 @@ route('POST', /^\/api\/challenges$/, async (req, res) => {
   let title = String(body.title || '').trim();
   if (!title) throw httpError(400, '题名必填');
   const contest = body.contest === undefined ? '' : validateContest(body.contest);
+  const identity = body.platformId === undefined ? '' : validatePlatformId(body.platformId);
+  const existing = identity && store.challenges.find(c => (c.contest || '') === contest && c.platformId === identity);
+  if (existing) return json(res, 200, { ok: true, existed: true, challenge: existing });
   // 不同比赛可以有同名题;同一场比赛里重名则题名也加 (2),列表里分得清
   const taken = new Set(store.challenges.filter(x => (x.contest || '') === contest).map(x => x.title.toLowerCase()));
   const entered = title;

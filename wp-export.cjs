@@ -58,11 +58,13 @@ function exportWriteups({ challenges, outDir, dirOf, boardName, history = {}, ba
     try {
       const source = findWriteup(dirOf(c));
       if (!source) throw new Error('题目录里没有 writeup.md');
-      const file = `${item.board.replace(/[<>:"/\\|?*\x00-\x1f]/g, '_')}-${c.dir}.md`;
+      const legacyFile = `${item.board.replace(/[<>:"/\\|?*\x00-\x1f]/g, '_')}-${c.dir}.md`;
+      if (!/^c_[a-z0-9]+$/i.test(c.id)) throw new Error('题目 ID 无效');
+      const file = legacyFile.slice(0, -3) + '--' + c.id + '.md';
       const hash = digest(source);
       // 旧版无回执,只把原合并目录中同名且字节一致的普通文件认作旧版已导出。
       if (!previous) {
-        const legacy = path.join(outDir, file);
+        const legacy = path.join(outDir, legacyFile);
         try {
           if (path.dirname(legacy) === outDir && plainDirectory(path.dirname(outDir)) && plainDirectory(outDir)
             && plainFile(legacy) && digest(legacy) === hash) {

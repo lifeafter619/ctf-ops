@@ -233,8 +233,9 @@ async function pushChallengeNow(a) {
     return { ...brief({ ...found, platformId: found.platformId || platformId }, boards), attachments: attachmentList(found), existed: true };
   }
   const extra = { ...(a.extra || {}), ...(a.target ? { target: a.target } : {}) };
-  const { challenge } = await api('POST', '/api/challenges', { boardId: board.id, title, desc: a.desc || '', extra, contest, platformId,
+  const { challenge, existed } = await api('POST', '/api/challenges', { boardId: board.id, title, desc: a.desc || '', extra, contest, platformId,
     ...(a.executor ? { executor: a.executor } : {}), ...(a.linuxHostIds !== undefined ? { linuxHostIds: a.linuxHostIds } : {}) });
+  if (existed) return { ...brief(challenge, boards), attachments: attachmentList(challenge), existed: true };
   const done = { id: challenge.id, title: challenge.title, contest: challenge.contest, ...(platformId ? { platformId } : {}), directory: challenge.dir, ...(model ? { model } : {}) };
   try {
     if (model) await api('PUT', `/api/challenges/${challenge.id}`, { model });

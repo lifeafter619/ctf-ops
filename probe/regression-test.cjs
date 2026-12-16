@@ -558,11 +558,11 @@ for (const delivery of ['sent', 'uncertain']) test(`native recovery collects a r
   const cfg = { id: 'fixture', engines: ['zcode'], remoteRoot: '/opt/fixture' }, calls = [];
   const ex = new app.RemoteCliExecutor(cfg);
   let pulls = 0;
-  ex.pullArtifacts = async () => { pulls++; };
+  ex.pullArtifacts = async () => { pulls++; fs.writeFileSync(path.join(app.root, 'tasks', c.dir, 'writeup.md'), '# recovered report\n'); };
   app.remoteExecutors.set(cfg.id, ex); app.store.config.executors = [cfg]; app.zc.desktop = {};
   Object.assign(c, { executor: cfg.id, engine: 'zcode', sessionId: 'sess_restarted_wp', status: 'solved', flag: 'accepted fixture',
     remoteSession: { id: 'sess_restarted_wp', native: true, engine: 'zcode', dir: c.dir, root: cfg.remoteRoot } });
-  c.pendingAction = { kind: 'writeup', status: delivery, sessionId: c.sessionId, revision: c.verdictRevision, prompt: 'write fixture documentation' };
+  c.pendingAction = { kind: 'writeup', status: delivery, sessionId: c.sessionId, revision: c.verdictRevision, prompt: 'write fixture documentation', value: 'accepted fixture', artifactBefore: { file: null } };
   app.zc.subscribe = async () => {};
   app.zc.req = async method => {
     calls.push(method);
@@ -6913,10 +6913,10 @@ test('exporting writeups copies only confirmed challenges of one competition int
   const all = await run({});
   assert.equal(all.status, 200, JSON.stringify(all.body));
   assert.equal(all.body.dir, path.join(app.root, 'exports', 'Cup_ 2026-wp'));
-  assert.deepEqual(all.body.exported.map(x => x.file).sort(), ['Pwn-heap.md', 'Web-sqli.md']);
+  assert.deepEqual(all.body.exported.map(x => x.file).sort(), ['Pwn-heap--' + pwn.id + '.md', 'Web-sqli--' + web.id + '.md']);
   assert.deepEqual(all.body.missing.map(x => x.id), [bare.id]); assert.equal(all.body.unsolved, 1);
-  assert.deepEqual(fs.readdirSync(all.body.dir).sort(), ['Pwn-heap.md', 'Web-sqli.md'], 'unconfirmed and foreign challenges stay out');
-  assert.equal(fs.readFileSync(path.join(all.body.dir, 'Pwn-heap.md'), 'utf8'), '# heap');
+  assert.deepEqual(fs.readdirSync(all.body.dir).sort(), ['Pwn-heap--' + pwn.id + '.md', 'Web-sqli--' + web.id + '.md'], 'unconfirmed and foreign challenges stay out');
+  assert.equal(fs.readFileSync(path.join(all.body.dir, 'Pwn-heap--' + pwn.id + '.md'), 'utf8'), '# heap');
 
   const after = await run({ preview: true });
   assert.deepEqual(after.body.items.map(item => item.state).sort(), ['exported', 'exported', 'missing']);
@@ -6929,7 +6929,7 @@ test('exporting writeups copies only confirmed challenges of one competition int
   fs.rmSync(all.body.dir, { recursive: true });
   assert.deepEqual((await run({ boardIds: ['pwn'] })).body.exported.map(x => x.id), [pwn.id], 'one direction');
   assert.deepEqual((await run({ ids: [web.id, open.id] })).body.exported.map(x => x.id), [web.id], 'hand-picked challenges; unconfirmed ones are skipped');
-  assert.deepEqual(fs.readdirSync(all.body.dir).sort(), ['Pwn-heap.md', 'Web-sqli.md'], 'batches collect in the same folder');
+  assert.deepEqual(fs.readdirSync(all.body.dir).sort(), ['Pwn-heap--' + pwn.id + '.md', 'Web-sqli--' + web.id + '.md'], 'batches collect in the same folder');
 
   assert.equal((await run({ ids: [open.id] })).status, 404);
   assert.equal((await run({ ids: 'x' })).status, 400);
@@ -7424,7 +7424,7 @@ test('a writeup from an earlier round, long fences, the startup stall and the fl
   app.appendDelta(c, '\n▶ 续喂: 控制台收尾指令…… <!-- ctf-ops-action:ctf-ops-fixture -->\n已整理。\n');
   app.sessions.get(c.sessionId).turnPurpose = 'writeup';
   app.turnCompleted(c);
-  assert.deepEqual([fs.readFileSync(file, 'utf8'), c.pendingAction.status], ['人工修订\n', 'sent'], 'the previous round\'s fence is not this round\'s writeup');
+  assert.deepEqual([fs.readFileSync(file, 'utf8'), c.pendingAction.status], ['人工修订\n', 'failed'], 'the previous round\'s fence is not this round\'s writeup');
   // 题目已删除:迟到的核验不再写文件
   const action = c.pendingAction, kept = fs.readFileSync(file, 'utf8');
   app.store.challenges = app.store.challenges.filter(x => x !== c);
@@ -7582,8 +7582,9 @@ test('native recovery handles live turns first and stays quiet for unchanged his
 test('native recovery persists completion of an already-finished writeup turn', async t => {
   const app = harness(t), c = app.add('recovery-writeup-persist');
   Object.assign(c, { sessionId: 'sess_writeup_persist', status: 'solved', flag: 'flag{persist}', pendingAction: {
-    kind: 'writeup', sessionId: 'sess_writeup_persist', revision: 1, value: 'flag{persist}', status: 'sent',
+    kind: 'writeup', sessionId: 'sess_writeup_persist', revision: 1, value: 'flag{persist}', status: 'sent', attemptedAt: Date.now() - 1000, artifactBefore: { file: null },
   }, verdictRevision: 1 });
+  fs.writeFileSync(path.join(app.root, 'tasks', c.dir, 'writeup.md'), '# Recovered current report');
   app.store._save('challenges.json', app.store.challenges);
   app.store.load();
   const restored = app.store.challenges.find(item => item.id === c.id);
@@ -7699,4 +7700,130 @@ test('connection recovery is opt-in, bounded and cancelled by desktop takeover',
   fail(); assert.equal(retries.length, 1);
   await retries.shift()(); assert.equal(c.status, 'running');
   fail(); assert.equal(retries.length, 0);
+});
+
+// Audit regressions: reproducible failures from the all-branch review.
+test('audit: distinct writeups must survive a filename collision',t=>{
+ const {root}=harness(t),{exportWriteups}=require('../wp-export.cjs');
+ const cs=[{id:'c_a',dir:'C',title:'one',contest:'Cup',board:'A-B'},{id:'c_b',dir:'B-C',title:'two',contest:'Cup',board:'A'}];
+ for(const c of cs){fs.mkdirSync(path.join(root,c.dir));fs.writeFileSync(path.join(root,c.dir,'writeup.md'),'content-'+c.id);}
+ const out=path.join(root,'exports','Cup-wp');const r=exportWriteups({challenges:cs,outDir:out,dirOf:c=>path.join(root,c.dir),boardName:c=>c.board,history:{},batch:true});
+ const files=fs.readdirSync(r.dir||out);console.log('EVIDENCE collision',JSON.stringify({exported:r.exported.length,missing:r.missing.length,files,content:fs.readFileSync(path.join(r.dir||out,files[0]),'utf8')}));assert.equal(files.length,2);
+});
+test('audit: an old writeup cannot confirm the current writeup action',t=>{
+ const app=harness(t),c=app.add('stale-writeup');c.sessionId='sess_audit';c.flag='audit-value';c.verdictRevision=1;
+ const action=c.pendingAction={kind:'writeup',status:'sent',sessionId:c.sessionId,revision:1,value:c.flag,attemptedAt:Date.now(),completedAt:Date.now()};
+ const file=path.join(app.root,'tasks',c.dir,'writeup.md');fs.writeFileSync(file,'PREVIOUS ROUND DOCUMENT');fs.utimesSync(file,1,1);
+ app.verifyWriteupArtifact(c,action,'No writeup was produced in this turn.');
+ console.log('EVIDENCE stale-writeup',JSON.stringify({status:action.status,completed:!!action.completedAt,file:fs.readFileSync(file,'utf8')}));assert.equal(action.status,'failed');
+});
+test('audit: native recovery must verify missing writeup before marking complete',async t=>{
+ const app=harness(t),c=app.add('recover-writeup');c.sessionId='sess_audit';c.flag='audit-value';c.verdictRevision=1;c.status='solved';c.wpFed=true;
+ const action=c.pendingAction={kind:'writeup',status:'sent',sessionId:c.sessionId,revision:1,value:c.flag,attemptedAt:Date.now()};
+ app.zc.desktop={subscribed:new Set()};app.zc.subscribe=async()=>{};app.zc.req=async()=>({result:{session:{status:'idle'},projection:{},messages:[]}});
+ await app.reconcile();
+ console.log('EVIDENCE recovered-writeup',JSON.stringify({status:action.status,completed:!!action.completedAt,fileExists:fs.existsSync(path.join(app.root,'tasks',c.dir,'writeup.md'))}));assert.equal(action.status,'failed');
+});
+
+test('audit: token reset must reject an incomplete old-token stop request',{timeout:15000},async t=>{
+ const app=harness(t),c=app.add('token-revocation');c.sessionId='sess_audit';c.status='idle';let stops=0;
+ app.zc.req=async method=>{if(method==='session/stop')stops++;return {result:{}};};
+ await new Promise(resolve=>app.server.listen(0,'127.0.0.1',resolve));const port=app.server.address().port,old=app.store.config.token;
+ let start;const started=new Promise(resolve=>start=resolve);app.server.prependListener('request',req=>{if(req.url.endsWith('/stop'))start();});
+ let req;const completion=new Promise((resolve,reject)=>{req=http.request({host:'127.0.0.1',port,path:'/api/challenges/'+c.id+'/stop',method:'POST',headers:{Authorization:'Bearer '+old,'Content-Type':'application/json','Content-Length':2}},res=>{const parts=[];res.on('data',d=>parts.push(d));res.on('end',()=>resolve({status:res.statusCode,body:Buffer.concat(parts).toString()}));});req.on('error',reject);req.flushHeaders();});
+ await started;await new Promise(resolve=>setImmediate(resolve));
+ const reset=await fetch('http://127.0.0.1:'+port+'/api/config/reset-token',{method:'POST',headers:{Authorization:'Bearer '+old}});assert.equal(reset.status,200);await reset.json();
+ req.end('{}');const result=await completion;console.log('EVIDENCE token-stop',JSON.stringify({result,stops,status:c.status}));assert.equal(result.status,401);assert.equal(stops,0);
+});
+
+test('audit: two MCP clients must not duplicate a platform challenge',{timeout:15000},async t=>{
+ const {spawn}=require('node:child_process'),readline=require('node:readline');const app=harness(t);await new Promise(resolve=>app.server.listen(0,'127.0.0.1',resolve));const upstream='http://127.0.0.1:'+app.server.address().port;const pending=[];
+ const proxy=http.createServer(async(req,res)=>{try{const chunks=[];for await(const chunk of req)chunks.push(chunk);const response=await fetch(upstream+req.url,{method:req.method,headers:{Authorization:req.headers.authorization,'Content-Type':'application/json'},...(['GET','HEAD'].includes(req.method)?{}:{body:Buffer.concat(chunks)})});const body=await response.text();const finish=()=>{res.writeHead(response.status,{'Content-Type':'application/json'});res.end(body);};if(req.url.startsWith('/api/state')){pending.push(finish);if(pending.length===2)for(const send of pending.splice(0))send();}else finish();}catch(e){res.writeHead(500);res.end(JSON.stringify({error:e.message}));}});
+ await new Promise(resolve=>proxy.listen(0,'127.0.0.1',resolve));t.after(()=>{proxy.close();proxy.closeAllConnections();});
+ const clients=Array.from({length:2},()=>{const child=spawn(process.execPath,[path.join(__dirname,'..','mcp-server.cjs')],{env:{...process.env,CTF_OPS_URL:'http://127.0.0.1:'+proxy.address().port,CTF_OPS_TOKEN:app.store.config.token},windowsHide:true});t.after(()=>child.kill());child.stderr.resume();const waiting=new Map();readline.createInterface({input:child.stdout}).on('line',line=>{const m=JSON.parse(line);waiting.get(m.id)?.(m);waiting.delete(m.id);});let serial=0;return (method,params)=>new Promise(resolve=>{const id=++serial;waiting.set(id,resolve);child.stdin.write(JSON.stringify({jsonrpc:'2.0',id,method,params})+String.fromCharCode(10));});});
+ const results=await Promise.all(clients.map(rpc=>rpc('tools/call',{name:'push_challenge',arguments:{board:'web',title:'Audit concurrent import',contest:'Audit Cup',platformId:'audit-platform-42'}})));
+ for(const result of results)assert.equal(!!result.result?.isError,false,JSON.stringify(result));
+ const duplicates=app.store.challenges.filter(c=>c.platformId==='audit-platform-42');console.log('EVIDENCE multi-mcp',JSON.stringify({count:duplicates.length,titles:duplicates.map(c=>c.title)}));assert.equal(duplicates.length,1);
+});
+
+test('audit: approval retries a definitely rejected send',{timeout:15000},async t=>{
+ if (!fs.existsSync(path.join(__dirname,'../challenge-preparation.cjs'))) {t.skip('This branch has no preparation approval feature');return;} const app=harness(t),c=app.add('approval-send-rejection');c.preparation={materials:'none',target:{kind:'none',state:'unknown'},allowPartial:false};
+ await new Promise(resolve=>app.server.listen(0,'127.0.0.1',resolve));
+ const approve=async start=>{const r=await fetch('http://127.0.0.1:'+app.server.address().port+'/api/challenges/'+c.id+'/approve',{method:'POST',headers:{Authorization:'Bearer '+app.store.config.token},body:JSON.stringify({phase:'full',start})});return {status:r.status,body:await r.json()};};
+ assert.equal((await approve(false)).status,200);let sends=0;
+ app.zc.subscribe=async()=>{};app.zc.req=async method=>method==='session/create'?{result:{session:{sessionId:'sess_audit'}}}:method==='session/send'?(++sends,{error:{code:-32602,message:'Fixture rejects before admission'}}):{result:{}};
+ await assert.rejects(app.dispatchChallenge(c,true));
+ const retry=await approve(true);console.log('EVIDENCE approval',JSON.stringify({retry,sends,sessionId:c.sessionId,status:c.status,sentAt:!!c.approval?.sentAt}));assert.equal(retry.body.alreadyStarted,undefined);
+});
+
+for (const batch of [false, true]) test('audit: export identity survives separate calls and sanitized board collisions, batch=' + batch, t => {
+  const app = harness(t), { exportWriteups } = require('../wp-export.cjs');
+  const cards = [{ id: 'c_a', dir: 'one', title: 'one', contest: 'Cup', board: 'A/B' }, { id: 'c_b', dir: 'one', title: 'two', contest: 'Cup', board: 'A:B' }];
+  const outDir = path.join(app.root, 'exports', 'Cup-wp');
+  for (const c of cards) {
+    const dir = path.join(app.root, c.id); fs.mkdirSync(dir); fs.writeFileSync(path.join(dir, 'writeup.md'), c.id);
+  }
+  const options = { outDir, dirOf: c => path.join(app.root, c.id), boardName: c => c.board, batch, history: {} };
+  const first = exportWriteups({ ...options, challenges: [cards[0]] });
+  const second = exportWriteups({ ...options, challenges: [cards[1]] });
+  assert.equal(first.exported.length, 1); assert.equal(second.exported.length, 1);
+  const firstFile = path.join(first.dir || outDir, first.exported[0].file);
+  const secondFile = path.join(second.dir || outDir, second.exported[0].file);
+  assert.notEqual(firstFile, secondFile);
+  assert.equal(fs.readFileSync(firstFile, 'utf8'), 'c_a'); assert.equal(fs.readFileSync(secondFile, 'utf8'), 'c_b');
+});
+
+test('audit: writeup persistence errors leave a retryable action', t => {
+  const app = harness(t, { fs: { ...fs, writeFileSync(file, ...args) { if (String(file).endsWith('writeup.md')) throw new Error('fixture disk full'); return fs.writeFileSync(file, ...args); } } });
+  const c = app.add('writeup-disk-failure'); Object.assign(c, { sessionId: 'sess_audit', flag: 'accepted-value', verdictRevision: 1 });
+  const action = c.pendingAction = { kind: 'writeup', status: 'sent', sessionId: c.sessionId, revision: 1, value: c.flag, completedAt: Date.now(), attemptedAt: Date.now() };
+  const fence = String.fromCharCode(96).repeat(4);
+  app.verifyWriteupArtifact(c, action, fence + 'writeup\n# Current report\n' + fence + '\n');
+  assert.equal(action.status, 'failed'); assert.equal(action.completedAt, undefined); assert.match(action.error, /fixture disk full/);
+});
+
+for (const kind of ['fresh-file', 'current-reply', 'old-reply', 'changed-action', 'changed-turn', 'remote-pull']) test('audit: recovered writeup verifies ' + kind, async t => {
+  const app = harness(t), c = app.add('recovered-' + kind), dir = path.join(app.root, 'tasks', c.dir);
+  Object.assign(c, { sessionId: 'sess_audit', flag: 'accepted-value', verdictRevision: 1, status: 'solved', wpFed: true });
+  const action = c.pendingAction = { kind: 'writeup', status: 'sent', sessionId: c.sessionId, revision: 1, value: c.flag, attemptedAt: Date.now(), prompt: 'current unique action', inputId: 'current-action' };
+  const file = path.join(dir, 'writeup.md');
+  app.zc.desktop = { subscribed: new Set() }; app.zc.subscribe = async () => {};
+  const marker = String.fromCharCode(96).repeat(4), fence = marker + 'writeup\n# Current report\n' + marker + '\n';
+  app.zc.req = async method => {
+    if (method !== 'session/messages') return { result: { session: { status: 'idle' }, projection: {}, messages: [] } };
+    if (kind === 'changed-action') c.pendingAction = { ...action, inputId: 'next-action' };
+    if (kind === 'changed-turn') app.turnStarted(c);
+    return { result: { messages: [
+      { info: { id: 'old-user', role: 'user' }, parts: [{ type: 'text', text: 'previous action' }] },
+      { info: { id: 'old-reply', role: 'assistant', parentID: 'old-user' }, parts: [{ type: 'text', text: fence.replace('Current', 'Previous') }] },
+      { info: { id: 'current-user', role: 'user' }, parts: [{ type: 'text', text: action.prompt }] },
+      { info: { id: 'current-reply', role: 'assistant', parentID: 'current-user' }, parts: [{ type: 'text', text: kind === 'old-reply' ? 'No report this turn' : fence }] },
+    ] } };
+  };
+  if (kind === 'fresh-file') fs.writeFileSync(file, '# Fresh report\n');
+  let pulled = false;
+  if (kind === 'remote-pull') {
+    const ex = { id: 'audit_remote', cfg: { remoteRoot: '/ctf' }, engineOf: () => 'zcode', remoteDir: () => '/ctf/recovered',
+      async pullArtifacts() { await new Promise(resolve => setTimeout(resolve, 10)); fs.writeFileSync(file, '# Pulled report\n'); pulled = true; return {}; } };
+    c.executor = ex.id; c.remoteSession = { native: true, id: c.sessionId, engine: 'zcode', executor: ex.id, root: '/ctf', dir: c.dir };
+    app.remoteExecutors.set(ex.id, ex);
+  }
+  await app.reconcile();
+  if (kind.startsWith('changed-')) { assert.equal(action.completedAt, undefined); assert.equal(fs.existsSync(file), false); }
+  else if (kind === 'old-reply') { assert.equal(action.status, 'failed'); assert.equal(action.completedAt, undefined); assert.equal(fs.existsSync(file), false); }
+  else { assert.equal(action.status, 'sent'); assert.ok(action.completedAt); assert.ok(fs.existsSync(file)); if (kind === 'remote-pull') assert.ok(pulled); }
+});
+
+
+
+test('audit: server platform identity deduplicates while manual duplicates remain allowed', async t => {
+  const app = harness(t);
+  const create = body => api(app, 'POST', '/api/challenges', { boardId: 'web', title: 'Same title', ...body });
+  const one = await create({ contest: 'Cup', platformId: 'platform-one' });
+  const again = await create({ contest: 'Cup', platformId: 'platform-one' });
+  assert.equal(again.body.existed, true); assert.equal(one.body.challenge.id, again.body.challenge.id);
+  const other = await create({ contest: 'Other', platformId: 'platform-one' });
+  assert.notEqual(one.body.challenge.id, other.body.challenge.id);
+  const manualOne = await create({ contest: 'Cup' }), manualTwo = await create({ contest: 'Cup' });
+  assert.notEqual(manualOne.body.challenge.id, manualTwo.body.challenge.id);
 });

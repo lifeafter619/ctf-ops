@@ -170,8 +170,8 @@ test('an agent can start, stop and judge a challenge, and failures come back as 
   assert.equal(bare.error, false, bare.text); assert.deepEqual(bare.data.exported, []); assert.equal(bare.data.missing[0].id, c.id);
   fs.writeFileSync(path.join(app.root, 'tasks', c.dir, 'writeup.md'), '# runner writeup\n');
   const exported = await call('export_writeups', { board: 'web', ids: [c.id] });
-  assert.equal(exported.error, false, exported.text); assert.deepEqual(exported.data.exported.map(x => x.file), ['Web-runner.md']);
-  assert.equal(fs.readFileSync(path.join(exported.data.dir, 'Web-runner.md'), 'utf8'), '# runner writeup\n');
+  assert.equal(exported.error, false, exported.text); assert.deepEqual(exported.data.exported.map(x => x.file), ['Web-runner--' + c.id + '.md']);
+  assert.equal(fs.readFileSync(path.join(exported.data.dir, 'Web-runner--' + c.id + '.md'), 'utf8'), '# runner writeup\n');
   assert.equal(path.basename(exported.data.dir), '未分组-wp');
   for (const [name, args, pattern] of [
     ['push_challenge', { board: 'nope', title: 'x' }, /板块/], ['push_challenge', { board: 'web' }, /title/],

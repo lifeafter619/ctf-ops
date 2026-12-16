@@ -27,7 +27,7 @@ test('WP batches track successful content by competition, not the presence of ex
   assert.deepEqual(preview().map(x => x.state), ['new', 'missing']);
   assert.equal(fs.existsSync(outDir), false);
   const first = run();
-  assert.equal(fs.readFileSync(path.join(first.dir, 'Web-one.md'), 'utf8'), 'new');
+  assert.equal(fs.readFileSync(path.join(first.dir, 'Web-one--c_1.md'), 'utf8'), 'new');
   assert.equal(first.missing.length, 1);
   fs.renameSync(first.dir, first.dir + '-sent');
   fs.writeFileSync(remote, 'new');
@@ -38,7 +38,7 @@ test('WP batches track successful content by competition, not the presence of ex
   assert.notEqual(second.dir, first.dir);
   assert.equal(preview()[0].count, 2);
   assert.equal(preview()[1].count, 0);
-  assert.equal(fs.readFileSync(path.join(first.dir + '-sent', 'Web-one.md'), 'utf8'), 'new');
+  assert.equal(fs.readFileSync(path.join(first.dir + '-sent', 'Web-one--c_1.md'), 'utf8'), 'new');
   c.contest = 'Other'; assert.equal(preview()[0].state, 'new');
   const legacy = path.join(outDir, 'Web-one.md');
   fs.writeFileSync(legacy, 'different');

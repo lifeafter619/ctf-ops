@@ -99,16 +99,27 @@ module.exports = async page => {
     state.challenges[4].wpState = 'exported'; state.challenges[3].wpState = 'updated';
     await current.locator('#btn-wp').click(); await wp.locator('.wp-item').first().waitFor();
     check(await go.innerText() === '导出 1 篇', 'incremental includes updated, not unchanged');
-    await wp.locator('#wp-state').selectOption('new');
+    // selectOption 绕过自绘菜单,发现不了模态框遮住选项的问题。
+    const pick = async (tab, id, label, value) => {
+      const select = tab.locator('#wp-' + id);
+      await select.click();
+      await tab.locator('#combo-pop').getByRole('option', { name: label, exact: true }).click({ timeout: 2000 });
+      check(await select.inputValue() === value && await tab.locator('#combo-pop').isHidden(), id + ' can be picked above the modal');
+    };
+    await pick(current, 'mode', '合并到原目录（覆盖同名）', 'merge');
+    await pick(current, 'mode', '独立批次目录', 'batch');
+    await wp.locator('#wp-state').click(); await current.keyboard.press('Escape');
+    check(await wp.evaluate(d => d.open) && await current.locator('#combo-pop').isHidden(), 'Escape closes the menu only');
+    await pick(current, 'state', '尚未导出', 'new');
     check(await go.isDisabled(), 'new only excludes updated');
-    await wp.locator('#wp-state').selectOption('all'); await wp.locator('#wp-search').fill('heap');
+    await pick(current, 'state', '全部状态', 'all'); await wp.locator('#wp-search').fill('heap');
     check(await go.innerText() === '导出 1 篇', 'search narrows actual selection');
     await wp.locator('#wp-search').fill(''); await wp.locator('#wp-invert').click();
     check(await go.isDisabled(), 'invert clears selected rows');
-    await wp.locator('#wp-contest').selectOption('Retired');
+    await pick(current, 'contest', 'Retired', 'Retired');
     await current.waitForFunction(() => document.querySelector('#wp-hint').textContent.includes('已确认 1'));
     check(await go.isDisabled(), 'archived excluded by default');
-    await wp.locator('#wp-archive').selectOption('archived');
+    await pick(current, 'archive', '仅已归档', 'archived');
     check(await go.innerText() === '导出 1 篇' && await input.inputValue() === 'Winter', 'archived contest export is independent of board');
     await current.locator('#wp-close').click();
     state.challenges[4].wpState = 'new'; wpMissing = true;
@@ -151,6 +162,7 @@ module.exports = async page => {
     await input.fill('Typed Cup'); await input.blur();
     check(await badge.innerText() === '比赛：Typed Cup', 'typing a competition in the composer makes it current');
 
+    state.contests.push(...Array.from({ length: 12 }, (_, i) => 'Cup ' + i));
     const next = await context.newPage(); next.setDefaultTimeout(5000);
     next.on('pageerror', error => errors.push(error.message));
     await next.addInitScript(() => { window.EventSource = class { close() {} }; });
@@ -171,9 +183,21 @@ module.exports = async page => {
     check(await next.evaluate(() => localStorage.getItem('ops-contest')) === null, 'ungrouped is remembered too');
     await next.reload(); await next.waitForFunction(() => !!ST);
     check(await next.locator('#task-contest').inputValue() === 'unassigned', 'reload distinguishes unassigned from all contests');
-    await next.locator('#btn-wp').click(); await next.locator('#wp-contest').selectOption('Winter');
+    await next.locator('#btn-wp').click();
+    await next.locator('#wp-contest').click();
+    const search = next.locator('#combo-pop .combo-q');
+    check(await search.evaluate(e => document.activeElement === e), 'long competition list focuses search inside modal');
+    await search.fill('Wint');
+    await next.locator('#combo-pop').getByRole('option', { name: 'Winter', exact: true }).click();
+    check(await next.locator('#wp-contest').inputValue() === 'Winter', 'filtered competition is clickable on narrow screens');
     await next.locator('.wp-item').first().waitFor();
     check(await next.locator('#wp-dialog').evaluate(d => d.scrollWidth <= d.clientWidth && d.getBoundingClientRect().bottom <= innerHeight), 'WP filters and rows fit a narrow screen');
+    await pick(next, 'mode', '合并到原目录（覆盖同名）', 'merge');
+    await pick(next, 'state', '全部状态', 'all');
+    await pick(next, 'archive', '含已归档', 'all');
+    await next.locator('#wp-state').click(); await next.locator('#wp-title').click();
+    check(await next.locator('#combo-pop').isHidden(), 'click outside closes the dropdown');
+    await next.locator('#wp-close').click();
     await next.close();
     await current.reload(); await current.waitForFunction(() => !!ST);
     check(await current.locator('#task-contest').inputValue() === 'contest:Typed Cup', 'another tab cannot change this tab on reload');

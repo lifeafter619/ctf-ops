@@ -36,6 +36,8 @@ powershell -NoProfile -File start-console.ps1
 CTF 控制台已启动: http://localhost:7891/?token=xxxxxxxx
 ```
 
+启动窗口会一直保留：**关闭这个窗口就是停止控制台**（先落盘再退出，zcode 桌面里的会话不受影响）。窗口里能看到实时输出和自动重启提示，不必再去后台找进程。
+
 浏览器打开此地址即用。局域网访问时把 `localhost` 换成本机局域网 IP。URL 里没带 token 时会弹出登录框，输入 token 即可（token 存在 `data/config.json`，也可在设置页重置——重置后旧链接全部失效）。zcode 启动输出保存到 `data/zcode-startup.log` 和 `data/zcode-startup-error.log`；启动失败、桌面连接失败、控制台请求及后台派发错误详情保存到 `data/console-errors.log`，控制台写入超过 1 MiB 时保留一份 `.previous`。窗口和卡片只显示简短摘要；点击卡片的“错误详情”打开弹窗，完整错误在窗内滚动并可复制，按 Esc 或关闭按钮返回卡片。
 
 已有 zcode 进程不会被强制重启。如果提示原生接入未就绪，请完成桌面端当前工作、退出 zcode，再运行启动器。桌面端已通过启动器启动时，也可直接运行 `node console.js`。

@@ -8,7 +8,13 @@ const comboOptions = () => [...comboPop.querySelectorAll('.combo-opt:not([aria-d
 const fireChange = control => { for (const type of ['input', 'change']) control.dispatchEvent(new Event(type, { bubbles: true })); };
 function openCombo(anchor, { items, pick, note, search = false }) {
   closeCombo();
-  combo = { anchor, items, pick, note, query: '', active: -1 };
+  // showModal 会让弹窗外的节点不可交互,共享菜单必须跟随控件进入同一个弹窗。
+  const dialog = anchor.closest('dialog[open]');
+  if (dialog) {
+    dialog.append(comboPop);
+    dialog.addEventListener('close', closeDialogCombo);
+  }
+  combo = { anchor, items, pick, note, dialog, query: '', active: -1 };
   comboPop.replaceChildren();
   if (search) {
     const q = el('input', 'combo-q'); q.type = 'search'; q.placeholder = '输入关键字筛选'; q.autocomplete = 'off'; q.setAttribute('aria-label', '筛选选项');
@@ -21,10 +27,15 @@ function openCombo(anchor, { items, pick, note, search = false }) {
   renderCombo();
   if (search) comboPop.querySelector('.combo-q').focus({ preventScroll: true });
 }
+function closeDialogCombo() { closeCombo(); }
 function closeCombo(refocus) {
   if (!combo) return;
-  const { anchor } = combo; combo = null;
+  const { anchor, dialog } = combo; combo = null;
   comboPop.hidden = true; comboPop.replaceChildren(); anchor.removeAttribute('aria-expanded');
+  if (dialog) {
+    dialog.removeEventListener('close', closeDialogCombo);
+    document.body.append(comboPop);
+  }
   if (refocus && anchor.isConnected) anchor.focus({ preventScroll: true });
 }
 function renderCombo() {

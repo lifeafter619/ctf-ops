@@ -69,13 +69,18 @@ async function reconcile() {
           s.turnOpen = active; s.seenEventAt = now(); c._reconciledAt = now();
           if (!active) {
             s.turnPurpose = null;
-            if (unfinishedWriteup) { action.completedAt = now(); saveChallenges(); }
+            if (unfinishedWriteup) {
+              const current = () => same() && sameAction() && action.status === 'sent' && !action.completedAt
+                && s.turnGeneration === generation && s.eventCount === eventCount && !s.turnOpen;
+              await recoverWriteupArtifact(c, action, current);
+              if (!same() || !sameAction() || s.turnGeneration !== generation || s.eventCount !== eventCount) continue;
+            }
           }
           const status = c.flag ? 'solved' : active && idleStatus(c) !== 'review' ? 'running' : idleStatus(c);
           // 状态、回合、提醒都没变的卡片(历史题的绝大多数)不重发状态:每条 status 事件会让所有页面重拉一次状态,并各写一次 meta.json、同步一次标题
           if (c.status === status && turnWasOpen === active && !c.alert) markReleasable(c);
           else if (c.status !== 'queued') setStatus(c, status);
-          if (wasOpen && !active && c.remoteSession?.native) pullRemoteArtifacts(c, remoteExecutors.get(executorIdOf(c)));
+          if (wasOpen && !active && c.remoteSession?.native && !unfinishedWriteup) pullRemoteArtifacts(c, remoteExecutors.get(executorIdOf(c)));
           if (active) startSolve(c, s);
           autoWriteup(c);
         } catch (error) {
