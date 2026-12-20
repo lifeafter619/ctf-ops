@@ -516,6 +516,27 @@ test('subagent streams keep their identity and cannot finish their parent turn',
   assert.equal(disposed, 2);
 });
 
+test('completed subagents dispose listeners so long sessions can exceed 32 sequential subagents', async () => {
+  const listeners = new Map(), events = []; let disposed = 0;
+  const bridge = await bridgeFixture({}, true, { onDynamicSessionEvent: args => listener => {
+    listeners.set(args.sessionId, listener); return { dispose() { disposed++; listeners.delete(args.sessionId); } };
+  } }, { fixtureBinding: raw => events.push(JSON.parse(raw)) });
+  const request = { method: 'session/subscribe', params: { sessionId: 'sess_parent' }, workspace: { workspacePath: 'C:/fixture' } };
+  await bridge.request(request);
+  for (let i = 0; i < 40; i++) {
+    const id = 'sess_child_' + i;
+    listeners.get('sess_parent')({ type: 'session.event', event: { type: 'tool.updated', payload: {
+      source: 'subagent', agentId: 'sub-' + i, agentType: 'search', childSessionId: id,
+    } } });
+    assert.ok(listeners.has(id), `subagent ${i} should be subscribed`);
+    listeners.get(id)({ type: 'session.event', event: { type: i % 2 ? 'turn.failed' : 'turn.completed', payload: {} } });
+    assert.ok(!listeners.has(id), `subagent ${i} listener should be disposed on completion`);
+  }
+  assert.equal(disposed, 40);
+  await bridge.request({ ...request, method: 'session/unsubscribe' });
+  assert.equal(disposed, 41);
+});
+
 test('public history includes identified subagent summaries', async () => {
   const bridge = await bridgeFixture({}, true, { conversationRowsRangeV4: async () => ({ rows: [
     { kind: 'subagent', entityId: 'search-1', childSessionId: 'sess_child', subagentType: 'search', status: 'success', summaryText: 'Research result' },

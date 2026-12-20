@@ -185,10 +185,22 @@ function renderTermInc(t, box) {
         if (lastLn && lastLn.classList.contains('ln')) ln = lastLn;
       }
       if (ln) setLine(ln, (ln.dataset.raw || '') + frag);
-      else { content.append(makeLn(frag)); box._rows++; }
+      else {
+        const prev = content.lastElementChild;
+        if (prev?.dataset?.raw !== undefined && !flagHighlights.pending.has(prev) && flagHighlights.active?.line !== prev) delete prev.dataset.raw;
+        content.append(makeLn(frag)); box._rows++;
+      }
       t.r.atStart = j < parts.length - 1;
+      if (t.r.atStart) {
+        const cur = content.lastElementChild;
+        if (cur?.dataset?.raw !== undefined && !flagHighlights.pending.has(cur) && flagHighlights.active?.line !== cur) delete cur.dataset.raw;
+      }
     }
-    if (s.endsWith('\n')) t.r.atStart = true;
+    if (s.endsWith('\n')) {
+      t.r.atStart = true;
+      const cur = content.lastElementChild;
+      if (cur?.dataset?.raw !== undefined && !flagHighlights.pending.has(cur) && flagHighlights.active?.line !== cur) delete cur.dataset.raw;
+    }
     t.r.i = i; t.r.c = it.s.length; t.r.content = content;
     trimTermRows(box);
   }
@@ -276,6 +288,7 @@ function queueFlagHighlight(line, text) {
             paintFlagLine(job.line, job.text, data.ranges);
             if (follow) box.scrollTop = box.scrollHeight;
           }
+          if (job?.line?.dataset?.raw !== undefined && job.line.nextElementSibling && !state.pending.has(job.line)) delete job.line.dataset.raw;
         }
         pumpFlagHighlights();
       };

@@ -7827,3 +7827,41 @@ test('audit: server platform identity deduplicates while manual duplicates remai
   const manualOne = await create({ contest: 'Cup' }), manualTwo = await create({ contest: 'Cup' });
   assert.notEqual(manualOne.body.challenge.id, manualTwo.body.challenge.id);
 });
+
+test('audit: SSE stream caps concurrent clients at 64 and token reset drops them', async t => {
+  const app = harness(t);
+  const fake = () => {
+    let ended = false, destroyed = false;
+    const handlers = {};
+    return {
+      headersSent: false, writableEnded: false, destroyed: false,
+      writeHead() { this.headersSent = true; },
+      write() { return true; },
+      end() { ended = this.writableEnded = true; handlers.close?.(); },
+      destroy() { destroyed = this.destroyed = true; handlers.close?.(); },
+      on(ev, fn) { handlers[ev] = fn; },
+      get isDropped() { return ended || destroyed; },
+    };
+  };
+  const clients = [];
+  for (let i = 0; i < 64; i++) { const r = fake(); app.sseClients.add(r); clients.push(r); }
+  const blocked = await api(app, 'GET', '/api/stream');
+  assert.equal(blocked.status, 503);
+  const reset = await api(app, 'POST', '/api/config/reset-token', {});
+  assert.equal(reset.status, 200);
+  assert.equal(app.sseClients.size, 0);
+  assert.ok(clients.every(c => c.isDropped));
+});
+
+test('audit: output endpoint rejects symlinks outside task directory even past EOF', async t => {
+  const app = harness(t), c = app.add('symlink-output');
+  const outside = path.join(app.root, 'outside-secret.txt');
+  fs.writeFileSync(outside, 'secret-bytes-12345');
+  const logPath = path.join(app.root, 'tasks', c.dir, 'session.log');
+  try { fs.symlinkSync(outside, logPath); } catch (e) {
+    if (e.code === 'EPERM' || e.code === 'EACCES') { t.skip('symlinks require elevated privileges'); return; }
+    throw e;
+  }
+  const response = await api(app, 'GET', `/api/challenges/${c.id}/output?offset=999999`);
+  assert.equal(response.status, 403);
+});
