@@ -103,7 +103,7 @@ function trimLogTailCache() {
 }
 function diskLogTailCached(c, known) {
   try {
-    const file = sessionLogPath(c), st = fs.statSync(file);
+    const raw = sessionLogPath(c), st = fs.statSync(raw), file = checkedTaskFile(c, raw);
     const revision = JSON.stringify([file, st.dev, st.ino, st.ctimeMs, st.mtimeMs, st.size]);
     let entry = logTailCache.get(c.id);
     if (entry?.revision !== revision) {
@@ -125,7 +125,7 @@ function diskLogTailCached(c, known) {
     trimLogTailCache();
     return entry;
   } catch (e) {
-    if (e.code === 'ENOENT') { deleteLogTailCache(c.id); return { tail: '', streamId: 'disk-missing', logOffset: 0 }; }
+    if (e.code === 'ENOENT' || e.status === 404) { deleteLogTailCache(c.id); return { tail: '', streamId: 'disk-missing', logOffset: 0 }; }
     throw e;
   }
 }

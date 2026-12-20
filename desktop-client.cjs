@@ -332,7 +332,10 @@ async function installDesktopBridge(binding) {
                 if (message.type !== 'session.event') return;
                 const event = message.event, part = event.payload;
                 if (event.type === 'model.streaming' && part?.kind === 'text_delta') text(part, child);
-                else if (['turn.started', 'turn.completed', 'turn.failed'].includes(event.type)) forward('agent.status', { status: event.type.slice(5) }, child);
+                else if (['turn.started', 'turn.completed', 'turn.failed'].includes(event.type)) {
+                  forward('agent.status', { status: event.type.slice(5) }, child);
+                  if (event.type !== 'turn.started') { children.get(id)?.dispose(); children.delete(id); }
+                }
                 else if (event.type === 'model.streaming' || /tool/i.test(event.type)) activity(child);
                 else settle();
               });

@@ -148,11 +148,13 @@ async function download(url, headers) {
   let response;
   try { response = await fetch(url, { headers, signal: AbortSignal.timeout(600000) }); }
   catch (error) { throw new Error(`附件下载失败 ${url}：${error.cause?.message || error.message}`); }
-  if (!response.ok) throw new Error(`附件下载失败 ${url}：HTTP ${response.status}`);
+  if (!response.ok) { response.body?.cancel?.().catch(() => {}); throw new Error(`附件下载失败 ${url}：HTTP ${response.status}`); }
   const finalPath = new URL(response.url || url).pathname;
   // 没带登录态时平台多半回 200 的登录页:把网页当附件存下来只会让解题白跑一轮
-  if (/^text\/html/i.test(response.headers.get('content-type') || '') && !/\.x?html?$/i.test(finalPath))
+  if (/^text\/html/i.test(response.headers.get('content-type') || '') && !/\.x?html?$/i.test(finalPath)) {
+    response.body?.cancel?.().catch(() => {});
     throw new Error(`附件链接返回的是网页而不是文件（多半未登录）：${url}。请用 attachmentHeaders 带上 Cookie 或 Authorization`);
+  }
   const disposition = response.headers.get('content-disposition') || '';
   const encoded = /filename\*\s*=\s*UTF-8''([^;]+)/i.exec(disposition), plain = /filename\s*=\s*"?([^";]+)"?/i.exec(disposition);
   let name = '';
@@ -630,6 +632,7 @@ const TOOLS = [
       const body = { text: text(a.text, 'text', false), contest: text(a.contest, 'contest', false), wait: true, images: images.map(file => {
         const type = types[path.extname(file).toLowerCase()];
         if (!type) throw new Error('截图需为 PNG / JPEG / WebP / GIF：' + file);
+        if (fs.statSync(file).size > 5 * 1024 * 1024) throw new Error('单张截图不能超过 5 MB：' + file);
         return `data:${type};base64,` + fs.readFileSync(file).toString('base64');
       }) };
       // 作为原始请求体发送:等整段答案可能超过普通请求的 60 秒时限

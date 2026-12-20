@@ -22,11 +22,12 @@ route('GET', /^\/upload-hash\.js$/, (req, res) => {
 });
 
 route('GET', /^\/api\/stream$/, async (req, res, m, urlObj) => {
+  if (req.method !== 'HEAD' && sseClients.size >= 64) throw httpError(503, '实时连接数已达上限');
   res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store', Connection: 'keep-alive', 'X-Accel-Buffering': 'no' });
   if (req.method === 'HEAD') { res.end(); return; }
   res.write(': hello\n\n');
   sseClients.add(res);
-  req.on('close', () => sseClients.delete(res));
+  res.on('close', () => sseClients.delete(res));
 });
 
 // POST have (legacy GET X-Have): <id>~<streamId>~<offset>,...
@@ -473,12 +474,15 @@ route('GET', /^\/api\/challenges\/(c_[0-9a-f]+)\/output$/, (req, res, m, urlObj)
   const limit = Math.min(200000, Math.max(4, Math.trunc(Number(urlObj.searchParams.get('limit'))) || 20000));
   const offsetParam = urlObj.searchParams.get('offset');
   const rawOffset = offsetParam === null ? -limit : Math.trunc(Number(offsetParam)) || 0;
-  const stat = fs.statSync(sessionLogPath(c), { throwIfNoEntry: false });
+  let file;
+  try { file = checkedTaskFile(c, sessionLogPath(c)); }
+  catch (e) { if (e.status === 404) return json(res, 200, { size: 0, offset: 0, next: 0, text: '', eof: true }); throw e; }
+  const stat = fs.statSync(file, { throwIfNoEntry: false });
   let size = stat ? stat.size : 0;
   let from = Math.max(0, Math.min(size, rawOffset < 0 ? size - Math.min(-rawOffset, limit) : rawOffset));
   if (!stat || from >= size) return json(res, 200, { size, offset: from, next: size, text: '', eof: true });
   let buf = Buffer.alloc(Math.min(limit, size - from));
-  const fd = fs.openSync(checkedTaskFile(c, sessionLogPath(c)), 'r');
+  const fd = fs.openSync(file, 'r');
   let read = 0;
   try {
     while (read < buf.length) {
@@ -576,6 +580,7 @@ route('DELETE', /^\/api\/challenges\/(c_[0-9a-f]+)$/, async (req, res, m, urlObj
   if (!isAntigravityHistory(c)) zc.desktop?.forget?.(c.sessionId)?.catch(error => log('[zc] 订阅清理失败:', error.message));
   for (const [sid, s] of sessions) if (s.challengeId === c.id) sessions.delete(sid);
   deleteLogTailCache(c.id);
+  slotWaiters.delete(c.id);
   store.challenges = remaining;
   if (c.sessionId) sidIndex.delete(c.sessionId); // 数组删除点之一:重派发时也会清旧 sid(见 startSession),幽灵条目必须清干净
   if (urlObj.searchParams.get('purgeDir') === '1') purgeTaskDir(c);

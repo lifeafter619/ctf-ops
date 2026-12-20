@@ -202,8 +202,7 @@ route('POST', /^\/api\/config\/reset-token$/, async (req, res) => {
   store.config = config;
   invalidateTokenHash();
   json(res, 200, { ok: true, token: store.config.token, linkToken: linkToken() });
-  for (const client of sseClients) client.end();
-  sseClients.clear();
+  for (const client of [...sseClients]) sseDrop(client);
   for (const reader of stateReaders) reader.destroy();
   stateReaders.clear();
 });

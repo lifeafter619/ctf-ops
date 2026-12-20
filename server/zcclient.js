@@ -150,7 +150,7 @@ class ZcClient {
     setTimeout(() => { if (this.wantUp) this._spawn(); }, this._backoff);
     this._backoff = Math.min(this._backoff * 2, 60000);
   }
-  stop() { this.wantUp = false; this.desktop?.close(); if (this.proc) try { this.proc.kill(); } catch {} }
+  stop() { this.wantUp = false; clearTimeout(this._retryTimer); this.desktop?.close(); if (this.proc) try { this.proc.kill(); } catch {} }
   _handleLine(line) {
     let j; try { j = JSON.parse(line); } catch { return; }
     if (!j || typeof j !== 'object' || Array.isArray(j)) return;

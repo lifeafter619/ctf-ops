@@ -126,7 +126,7 @@ class UploadStore {
           const previous = s.offset; s.offset = offset + count;
           try { this.persist(s); } catch (e) { s.offset = previous; throw e; }
         }
-      } catch (e) { if (file) await file.truncate(s.offset); throw e; }
+      } catch (e) { if (file) try { await file.truncate(s.offset); } catch {} throw e; }
       finally { if (file) await file.close(); }
       return s;
     });

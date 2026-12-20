@@ -244,10 +244,7 @@ class RemoteCliExecutor {
     const agentsPath = checkedTaskWrite(c, 'AGENTS.md');
     fs.writeFileSync(agentsPath, REMOTE_AGENTS_MD); // 本地副本留档(每次刷新,远程版本一致)
     const files = ['AGENTS.md', ...c.attachments.map(a => path.basename(a.diskPath))];
-    if (this.engineOf(c) === 'zcode') {
-      const bridge = fs.readFileSync(path.join(__dirname, 'remote', 'zcode.py'), 'utf8');
-      await this.exec(`python3 -c ${shellQuote(bridge)} --prepare ${shellQuote(this.cfg.remoteRoot)} ${shellQuote(c.dir)} ${shellQuote(c.id)}`, 20000);
-    } else await this.exec(`mkdir -p -- ${dir}`, 20000);
+    await this.exec(`mkdir -p -- ${dir}`, 20000);
     // tar 管道:本地 tar -cf - files → ssh "tar -xf -";一次连接推全部附件
     await this.transfer('tar', ['-C', localDir, '-cf', '-', '--', ...files],
       'ssh', this.sshArgs(`tar -C ${dir} -xf -`));
