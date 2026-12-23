@@ -21,9 +21,10 @@ function openCombo(anchor, { items, pick, note, search = false }) {
     q.oninput = () => { combo.query = q.value; combo.active = -1; renderCombo(); };
     comboPop.append(q);
   }
-  const list = el('div', 'combo-list'); list.setAttribute('role', 'listbox');
+  const list = el('div', 'combo-list'); list.id = 'combo-listbox'; list.setAttribute('role', 'listbox');
   comboPop.append(list); comboPop.hidden = false;
   anchor.setAttribute('aria-expanded', 'true');
+  anchor.setAttribute('aria-controls', 'combo-listbox');
   renderCombo();
   if (search) comboPop.querySelector('.combo-q').focus({ preventScroll: true });
 }
@@ -31,7 +32,8 @@ function closeDialogCombo() { closeCombo(); }
 function closeCombo(refocus) {
   if (!combo) return;
   const { anchor, dialog } = combo; combo = null;
-  comboPop.hidden = true; comboPop.replaceChildren(); anchor.removeAttribute('aria-expanded');
+  comboPop.hidden = true; comboPop.replaceChildren();
+  anchor.removeAttribute('aria-expanded'); anchor.removeAttribute('aria-controls'); anchor.removeAttribute('aria-activedescendant');
   if (dialog) {
     dialog.removeEventListener('close', closeDialogCombo);
     document.body.append(comboPop);
@@ -48,9 +50,11 @@ function renderCombo() {
     rows.push(item);
   }
   const list = comboPop.querySelector('.combo-list');
+  let optionIndex = 0;
   list.replaceChildren(...rows.map(row => {
     if (row.group != null) return el('div', 'combo-g', esc(row.group));
-    const option = el('div', 'combo-opt', esc(row.label)); option.setAttribute('role', 'option'); option._item = row;
+    const option = el('div', 'combo-opt', esc(row.label)); option.id = 'combo-opt-' + (optionIndex++);
+    option.setAttribute('role', 'option'); option._item = row;
     if (row.disabled) option.setAttribute('aria-disabled', 'true');
     if (row.on) { option.dataset.on = 'true'; option.setAttribute('aria-selected', 'true'); }
     return option;
@@ -66,10 +70,14 @@ function renderCombo() {
   markCombo();
 }
 function markCombo() {
+  let activeId = '';
   comboOptions().forEach((option, index) => {
     if (index !== combo.active) { delete option.dataset.active; return; }
-    option.dataset.active = 'true'; option.scrollIntoView({ block: 'nearest' });
+    option.dataset.active = 'true'; activeId = option.id; option.scrollIntoView({ block: 'nearest' });
   });
+  const target = comboPop.querySelector('.combo-q') || combo.anchor;
+  if (activeId) target.setAttribute('aria-activedescendant', activeId);
+  else target.removeAttribute('aria-activedescendant');
 }
 function chooseCombo(item) {
   const { anchor, pick } = combo;
@@ -83,6 +91,7 @@ document.addEventListener('mouseover', e => {
   select.title = select.selectedOptions[0]?.textContent || ''; select.dataset.autoTitle = '';
 });
 function openSelectCombo(select) {
+  select._prepareOptions?.();
   const item = option => ({ value: option.value, label: option.textContent, disabled: option.disabled, on: option.selected });
   const items = [...select.children].flatMap(node => node.tagName === 'OPTGROUP' ? [{ group: node.label }, ...[...node.children].map(item)] : [item(node)]);
   const choices = items.filter(entry => entry.group == null && !entry.disabled);

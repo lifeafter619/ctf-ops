@@ -151,8 +151,10 @@ route('PUT', /^\/api\/config$/, async (req, res) => {
     cfg.linux = linuxHosts.validateLinux(body.linux, cfg.linux);
     if (Object.keys(cfg.linux.byBoard).some(id => !boardById(id))) throw httpError(400, 'Linux 分配包含不存在的题型');
     for (const c of store.challenges) {
-      if (c.linuxHostIds?.some(id => !cfg.linux.hosts.some(host => host.id === id)))
-        throw httpError(409, `主机仍被题目「${c.title}」选择，请先修改该题的 Linux 分配或停用主机`);
+      if (c.linuxHostIds?.some(id => !cfg.linux.hosts.some(host => host.id === id))) {
+        const where = [c.contest ? `比赛「${c.contest}」` : '', c.archived ? '已归档' : ''].filter(Boolean).join('，');
+        throw httpError(409, `主机仍被题目「${c.title}」${where ? `（${where}）` : ''}选择，请先修改该题的 Linux 分配或停用主机`);
+      }
     }
   }
   if (body.shortcuts !== undefined) {
@@ -231,7 +233,7 @@ function runProcess(file, args, options, timeout = 30000) {
     };
     const timer = setTimeout(() => {
       // Windows 上经 shell 启动时 kill 只结束 cmd 包装,真正的子进程会成孤儿继续写配置;整棵结束
-      try { if (process.platform === 'win32') runProcess(path.join(SYSTEM32, 'taskkill.exe'), ['/pid', String(child.pid), '/T', '/F'], {}, 10000); else child.kill('SIGKILL'); }
+      try { if (process.platform === 'win32') { if (child?.pid) runProcess(path.join(SYSTEM32, 'taskkill.exe'), ['/pid', String(child.pid), '/T', '/F'], {}, 10000); } else child.kill('SIGKILL'); }
       catch {}
       finish(-1);
     }, timeout);

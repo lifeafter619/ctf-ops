@@ -7,13 +7,17 @@ function syncCards() {
   if (ST.challenges.length && [...folded].some(cid => !ids.has(cid))) { for (const cid of folded) if (!ids.has(cid)) folded.delete(cid); localStorage.setItem('ops-folded', JSON.stringify([...folded])); }
   // 板块列只查一次:逐卡 querySelector 要从文档头扫到所在列,题越多、板块越靠后越慢
   const cols = new Map([...document.querySelectorAll('.col[data-bid]')].map(col => [col.dataset.bid, col]));
+  const byBoard = new Map();
   for (const c of ST.challenges) {
     const card = els.get(c.id);
     if (card && !cols.has(c.boardId)) card.remove();
+    let arr = byBoard.get(c.boardId);
+    if (!arr) { arr = []; byBoard.set(c.boardId, arr); }
+    arr.push(c);
   }
   for (const b of ST.boards) {
     const body = cols.get(b.id)?.querySelector('.col-b'); if (!body) continue;
-    const list = ST.challenges.filter(c => c.boardId === b.id);
+    const list = byBoard.get(b.id) || [];
     for (const c of list) {
       let card = els.get(c.id);
       if (!card) { card = buildCard(c); els.set(c.id, card); }
@@ -27,7 +31,10 @@ function syncCards() {
     if (ordered) for (let i = 0; i < existing.length; i++) if (existing[i] !== nodes[i]) { ordered = false; break; }
     if (!ordered) nodes.forEach(n => body.append(n));
   }
-  const context = JSON.stringify([ST.boards, ST.variants, ST.config, ST.executors?.map(e => [e.id, e.ok, e.restartRequired]), modelsVersion, linkAuth()]);
+  const cfg = ST.config || {};
+  const context = JSON.stringify([ST.boards, ST.variants, cfg.defaultModel, cfg.demo, cfg.workspace, cfg.executors, cfg.shortcuts?.feed,
+    cfg.linux?.hosts?.map(h => [h.id, h.name, h.enabled]), cfg.linux?.defaults, cfg.linux?.byBoard,
+    ST.executors?.map(e => [e.id, e.ok, e.restartRequired]), modelsVersion, linkAuth()]);
   for (const c of ST.challenges) {
     const card = els.get(c.id); if (!card) continue;
     // Log tails share their existing string; do not duplicate large logs in the render cache.
@@ -191,6 +198,7 @@ function buildCard(c) {
   const fillOnUse = () => fillModelSelect(cmodel, ST.config.demo?.enabled
     ? demoModelSelections.get(c.id) || (ST.config.demo.models?.length ? demoModelSelection(ST.config.demo.models[0], 0) : null)
     : editedValue(c, 'model', c.model));
+  cmodel._prepareOptions = fillOnUse;
   cmodel.addEventListener('focus', fillOnUse); cmodel.addEventListener('mousedown', fillOnUse);
   cmodel.onchange = () => saveModelOverride(c, card);
   detail.querySelector('[name=mr]').onchange = () => saveModelOverride(c, card);
@@ -571,12 +579,20 @@ function lastArtifactFailure(c) {
 }
 function renderArtifactStatus(c, card) {
   const bar = card.querySelector('.artifact-status'), failure = lastArtifactFailure(c);
-  if (!failure) { bar.replaceChildren(); return; }
+  if (!failure) {
+    if (bar.dataset.sig) { bar.dataset.sig = ''; bar.replaceChildren(); }
+    return;
+  }
   if (card._pulling) return;
+  const disabled = !!(c.archived || isRunning(c) || c.status === 'queued' || attachmentsPending(c) || dispatchBlock(c.executor));
+  const title = c.archived ? '请先恢复归档题目' : dispatchBlock(c.executor) || '只同步远程工件，不发送 AI 消息';
+  const sig = JSON.stringify([c.sessionId, failure.t, failure.note || '', disabled, title]);
+  if (bar.dataset.sig === sig) return;
+  bar.dataset.sig = sig;
   const retry = el('button', 'btn ghost', '重新回收'), sessionId = c.sessionId;
   retry.name = 'pull-artifacts';
-  retry.disabled = !!(c.archived || isRunning(c) || c.status === 'queued' || attachmentsPending(c) || dispatchBlock(c.executor));
-  retry.title = c.archived ? '请先恢复归档题目' : dispatchBlock(c.executor) || '只同步远程工件，不发送 AI 消息';
+  retry.disabled = disabled;
+  retry.title = title;
   retry.onclick = () => runAction(retry, async () => {
     if (sessionId !== c.sessionId || card._pulling) return;
     card._pulling = true; retry.textContent = '回收中…';
@@ -584,7 +600,7 @@ function renderArtifactStatus(c, card) {
       await api('POST', `/api/challenges/${c.id}/pull-artifacts`, { sessionId });
       if (sessionId === c.sessionId) toast(`「${c.title}」工件已同步`, 'ok');
     } finally {
-      card._pulling = false; fetchStateSoon(); renderArtifactStatus(c, card);
+      card._pulling = false; bar.dataset.sig = ''; fetchStateSoon(); renderArtifactStatus(c, card);
     }
   });
   const label = el('span', '', '工件回收失败'); label.title = failure.note || '';
@@ -636,13 +652,17 @@ function refreshCardShell(c) {
   archive.disabled = archive.getAttribute('aria-busy') === 'true' || (!c.archived && (isRunning(c) || c.status === 'queued' || !!card._dispatching || !!card._feeding || attachmentsPending(c)));
 
   const fb = card.querySelector('.flagbar');
-  if (c.flag && !(c.candidates || []).some(item => item.sessionId === c.sessionId && item.value === c.flag)) {
-    fb.style.display = ''; fb.className = 'flagbar';
-    fb.innerHTML = `<small>FLAG</small><span>${esc(c.flag)}</span><span class="copy-hint">点击复制</span>`;
-    fb.onclick = () => copyWithToast(c.flag, 'flag');
-    fb.tabIndex = 0; fb.setAttribute('role', 'button'); fb.setAttribute('aria-label', '复制 flag');
-    fb.onkeydown = e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); fb.click(); } };
-  } else fb.style.display = 'none';
+  const showFlag = c.flag && !(c.candidates || []).some(item => item.sessionId === c.sessionId && item.value === c.flag) ? c.flag : '';
+  if (fb.dataset.flag !== showFlag) {
+    fb.dataset.flag = showFlag;
+    if (showFlag) {
+      fb.style.display = ''; fb.className = 'flagbar';
+      fb.innerHTML = `<small>FLAG</small><span>${esc(showFlag)}</span><span class="copy-hint">点击复制</span>`;
+      fb.onclick = () => copyWithToast(c.flag, 'flag');
+      fb.tabIndex = 0; fb.setAttribute('role', 'button'); fb.setAttribute('aria-label', '复制 flag');
+      fb.onkeydown = e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); fb.click(); } };
+    } else fb.style.display = 'none';
+  }
 
   renderCandidates(c, card);
   renderArtifactStatus(c, card);
@@ -687,8 +707,13 @@ function refreshCardShell(c) {
   projectPath.textContent = [c.projectPath ? '题目录：' + c.projectPath : '', continuationBlocked(c)].filter(Boolean).join(' · ');
   if (c.projectPath) {
     projectPath.title = '点击复制题目录路径：' + c.projectPath;
+    projectPath.tabIndex = 0; projectPath.setAttribute('role', 'button'); projectPath.setAttribute('aria-label', '复制题目录路径');
     projectPath.onclick = () => copyWithToast(c.projectPath, '题目录路径');
-  } else { projectPath.title = ''; projectPath.onclick = null; }
+    projectPath.onkeydown = e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); copyWithToast(c.projectPath, '题目录路径'); } };
+  } else {
+    projectPath.title = ''; projectPath.onclick = null; projectPath.onkeydown = null;
+    projectPath.removeAttribute('tabindex'); projectPath.removeAttribute('role'); projectPath.removeAttribute('aria-label');
+  }
   // 自定义字段
   const b = ST.boards.find(x => x.id === c.boardId);
   const xf = detail.querySelector('.xflds');
@@ -853,24 +878,19 @@ function refreshCardShell(c) {
   const t = terms.get(c.id);
   const live = card.querySelector('.term-h .live');
   card.querySelector('.output-head h2').textContent = c.title + ' · 实时输出';
-  if (t && t.items.length) {
-    let text = '';
-    for (let i = t.items.length - 1; i >= 0 && text.length < 500; i--) text = (t.items[i].s || '') + text;
-    live.textContent = text.trimEnd().split('\n').pop().slice(-90);
-  } else if (c.logTail) live.textContent = c.logTail.trimEnd().split('\n').pop().slice(-90);
+  const preview = termPreviewLine(t, c.logTail);
+  if (preview || (!t && !c.logTail)) { if (live.textContent !== preview) live.textContent = preview; }
   termCaret(c, running);
 }
 function ensureStopBtn(card) {
   let b = card.querySelector('[name=stop]');
   if (!b) {
     b = el('button', 'btn red', '中断'); b.name = 'stop';
-    // 中断不删会话随时可续喂,所以不弹确认;顺带收一句可选卡点备注进时间线(2026-11 实战:放弃题零沉淀,赛后只能翻日志)
+    // 中断不删会话随时可续喂:直接非阻塞一键中断,避免弹窗冻结整个页面的实时流与后台上传
     b.onclick = () => runAction(b, async () => {
       const c = ST.challenges.find(x => x.id === b.closest('.card').dataset.cid);
       if (!c) return;
-      const note = prompt(`中断「${c.title}」。\n可选：一句话卡点备注（留空直接中断，取消则不中断）`) ?? null;
-      if (note === null) return;
-      await api('POST', `/api/challenges/${c.id}/stop`, { note }); await fetchState(true);
+      await api('POST', `/api/challenges/${c.id}/stop`, {}); await fetchState(true);
     });
     card.querySelector('.dispatchrow').append(b);
   }
@@ -910,6 +930,7 @@ function fmtTimer(totalSeconds) {
 setInterval(() => {
   if (document.hidden) return;
   for (const c of ST?.challenges || []) {
+    if (!c.solveStartedAt && !c.stall && !isRunning(c)) continue;
     const card = els.get(c.id); if (!card) continue;
     if (c.solveStartedAt) updateSolveTimer(c, card);
     if (c.stall) renderAlert(c, card); // 卡住的分钟数随时间更新

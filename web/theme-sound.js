@@ -12,13 +12,20 @@ function renderSoundButton() {
   const b = $('#btn-sound');
   b.innerHTML = svg(BELL + (soundOn ? '' : '<path d="M3 3l18 18"/>'));
   b.title = soundOn ? '提醒：开（声音 + 系统通知；flag、中断、卡住时提醒）' : '提醒：关（点击开启声音与系统通知）';
+  b.setAttribute('aria-label', soundOn ? '关闭 flag 提示音与系统通知' : '开启 flag 提示音与系统通知');
+  b.setAttribute('aria-pressed', String(soundOn));
   b.classList.toggle('on', soundOn);
 }
 function applyTheme() {
   document.documentElement.removeAttribute('data-theme');
   if (theme === 'light' || theme === 'dark') document.documentElement.dataset.theme = theme;
   const b = $('#btn-theme');
-  if (b) { b.innerHTML = THEME_ICON[theme]; b.title = '主题：' + THEME_BTN[theme] + '（点击切换）'; b.classList.toggle('on', theme !== 'auto'); }
+  if (b) {
+    b.innerHTML = THEME_ICON[theme];
+    b.title = '主题：' + THEME_BTN[theme] + '（点击切换）';
+    b.setAttribute('aria-label', '切换主题，当前：' + THEME_BTN[theme]);
+    b.classList.toggle('on', theme !== 'auto');
+  }
 }
 $('#btn-theme').onclick = () => {
   theme = theme === 'auto' ? 'light' : theme === 'light' ? 'dark' : 'auto';

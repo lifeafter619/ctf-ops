@@ -82,7 +82,7 @@ function diskLogTail(c) {
 }
 
 // Keep recent tail text bounded; revision metadata lets synced clients avoid rereading evicted tails.
-const LOG_TAIL_CACHE_CHAR_LIMIT = 256 * 1024, LOG_TAIL_CACHE_ENTRY_LIMIT = 128;
+const LOG_TAIL_CACHE_CHAR_LIMIT = 256 * 1024, LOG_TAIL_CACHE_ENTRY_LIMIT = 128, LOG_TAIL_CACHE_META_LIMIT = 2048;
 const logTailCache = new Map(); // challengeId → {revision, tail?, streamId, logOffset?}
 const logTailTextCache = new Map(); // LRU containing only entries whose tail is retained
 let logTailCacheChars = 0;
@@ -100,6 +100,11 @@ function trimLogTailCache() {
     if (!oldest) break;
     dropCachedLogTail(oldest[0], oldest[1]);
   }
+  while (logTailCache.size > LOG_TAIL_CACHE_META_LIMIT) {
+    const oldest = logTailCache.keys().next().value;
+    if (oldest === undefined) break;
+    deleteLogTailCache(oldest);
+  }
 }
 function diskLogTailCached(c, known) {
   try {
@@ -109,10 +114,13 @@ function diskLogTailCached(c, known) {
     if (entry?.revision !== revision) {
       deleteLogTailCache(c.id);
       entry = { revision, tail: undefined, streamId: 'disk-' + rid(16) };
-      logTailCache.set(c.id, entry);
+    } else {
+      logTailCache.delete(c.id); // Refresh metadata LRU position.
     }
+    logTailCache.set(c.id, entry);
     if (known?.streamId === entry.streamId && entry.logOffset !== undefined && known.offset >= entry.logOffset) {
       dropCachedLogTail(c.id, entry);
+      trimLogTailCache();
       return entry;
     }
     if (entry.tail === undefined) {

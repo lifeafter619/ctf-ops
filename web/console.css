@@ -20,7 +20,7 @@
   :root:not([data-theme="light"]){
     --bg0:#0b0d11; --bg1:#13161d; --bg2:#0e1016; --bg3:#1b202a;
     --line:#242936; --line2:#343b4d;
-    --tx:#f1f5f9; --dim:#a0aec0; --faint:#7b879c;
+    --tx:#f1f5f9; --dim:#a0aec0; --faint:#8e9bb0;
     --acc:#f8fafc; --acc-ink:#0b0d11; --focus:#60a5fa; --ring:rgba(96,165,250,.28);
     --c-draft:#64748b; --c-queued:#f59e0b; --c-running:#3b82f6; --c-idle:#94a3b8; --c-review:#fb923c;
     --c-solved:#22c55e; --c-failed:#f87171; --c-interrupted:#f87171;
@@ -319,10 +319,10 @@ details.adv summary:hover,details.tline summary:hover{color:var(--tx)}
 .alertbar time{font:11.5px var(--mono);opacity:.8;flex:none}
 .alertbar .x{color:inherit;flex:none}
 .alertbar [name=error-details]{flex:none;white-space:nowrap}
-#report-content{margin-top:14px;line-height:1.8;overflow-wrap:anywhere;white-space:pre-line;font-size:14px}
+#report-content{margin-top:14px;min-height:0;overflow:auto;line-height:1.8;overflow-wrap:anywhere;white-space:pre-line;font-size:14px}
 #report-dialog,#error-dialog,#contest-dialog,#wp-dialog{margin:auto;width:min(760px,calc(100vw - 32px));max-height:calc(100dvh - 32px);padding:20px;border:1px solid var(--line2);border-radius:12px;background:var(--bg1);color:var(--tx);box-shadow:0 16px 64px #0004}
-#error-dialog[open],#contest-dialog[open],#wp-dialog[open]{display:flex;flex-direction:column;gap:12px}
-#error-dialog::backdrop,#contest-dialog::backdrop,#wp-dialog::backdrop{background:#0006}
+#report-dialog[open],#error-dialog[open],#contest-dialog[open],#wp-dialog[open]{display:flex;flex-direction:column;gap:12px}
+#report-dialog::backdrop,#error-dialog::backdrop,#contest-dialog::backdrop,#wp-dialog::backdrop{background:#0006}
 #contest-dialog{width:min(460px,calc(100vw - 32px))}
 #wp-dialog{width:min(700px,calc(100vw - 32px));overflow:auto}
 .wp-tools,#wp-dialog .error-dialog-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
@@ -464,10 +464,10 @@ details.adv summary:hover,details.tline summary:hover{color:var(--tx)}
 #boot h1 i{font-style:normal;color:var(--faint)}
 #boot p{font-size:12.5px;color:var(--dim)}
 #toasts{position:fixed;left:50%;top:18px;transform:translateX(-50%);width:min(520px,calc(100vw - 24px));display:flex;flex-direction:column;gap:10px;z-index:70;pointer-events:none}
-.toast{--notice:var(--dim);pointer-events:none;display:grid;grid-template-columns:24px minmax(0,1fr) 28px;gap:10px;align-items:start;background:var(--bg1);color:var(--tx);border:1px solid color-mix(in srgb,var(--notice) 32%,var(--line));border-radius:12px;padding:14px;box-shadow:0 10px 35px rgba(0,0,0,.15);animation:tin .18s ease-out;overflow-wrap:anywhere}
+.toast{--notice:var(--dim);pointer-events:auto;display:grid;grid-template-columns:24px minmax(0,1fr) 28px;gap:10px;align-items:start;background:var(--bg1);color:var(--tx);border:1px solid color-mix(in srgb,var(--notice) 32%,var(--line));border-radius:12px;padding:14px;box-shadow:0 10px 35px rgba(0,0,0,.15);animation:tin .18s ease-out;overflow-wrap:anywhere}
 .toast.ok{--notice:var(--c-solved)}
 .toast.err{--notice:var(--c-failed)}
-.toast.warn{--notice:#b45309}
+.toast.warn{--notice:var(--c-queued)}
 .toast-icon{width:24px;height:24px;display:grid;place-items:center;border:1px solid var(--notice);border-radius:50%;color:var(--notice);font-weight:700}
 .toast-title{font-size:13px;font-weight:700;margin-bottom:4px;color:var(--notice)}
 .toast-message{font-size:13px;line-height:1.55;white-space:pre-wrap;max-height:180px;overflow:auto}

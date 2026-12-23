@@ -397,4 +397,4 @@ function startupRemoteExecutors() {
   reconcileRemote();
   for (const ex of remoteExecutors.values()) ex.probeAlive();
 }
-setInterval(() => { for (const ex of remoteExecutors.values()) ex.probeAlive(); }, 60000);
+addInterval(() => { for (const ex of remoteExecutors.values()) ex.probeAlive(); }, 60000);

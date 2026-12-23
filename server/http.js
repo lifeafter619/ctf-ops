@@ -16,7 +16,7 @@ function sseSend(obj) {
     } catch { sseDrop(res); }
   }
 }
-setInterval(() => {
+addInterval(() => {
   for (const res of sseClients) {
     try {
       res.write(': ping\n\n');
