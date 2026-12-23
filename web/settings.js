@@ -12,16 +12,23 @@ document.querySelectorAll('.d-tabs button').forEach((button, index) => button.on
   if (next < 0) return;
   event.preventDefault(); tabs[next].focus(); tabs[next].click();
 });
-let drawerReturnFocus = null, drawerVersion = 0;
+let drawerReturnFocus = null, drawerVersion = 0, tplSaves = Promise.resolve();
 const drawerBackground = () => document.querySelectorAll('#top,#workspace-nav,#app,#quiz,#health');
+function flushDrawerTab() {
+  $('#d-body .d-content')?._flush?.();
+}
 function closeDrawer() {
+  flushDrawerTab();
+  closeCombo();
   drawerVersion++;
+  if (!linuxSaveCount && !linuxDeleting) linuxSettingsDraft = null;
   $('#drawer').classList.remove('open'); $('#drawer-backdrop').hidden = true;
   drawerBackground().forEach(element => element.inert = false);
   (drawerReturnFocus?.isConnected ? drawerReturnFocus : $('#btn-set')).focus();
 }
 document.addEventListener('keydown', event => {
   if (!$('#drawer').classList.contains('open')) return;
+  if (combo) return;
   if (event.key === 'Escape') { event.preventDefault(); closeDrawer(); return; }
   if (event.key !== 'Tab') return;
   const controls = [...$('#drawer').querySelectorAll('button,input,textarea,select,a[href],[tabindex]')]
@@ -49,6 +56,8 @@ function drawerError(body, error, retry) {
   body.replaceChildren(el('div', 'hint', esc('设置读取失败：' + error.message)), button);
 }
 async function renderDrawer(tab) {
+  flushDrawerTab();
+  closeCombo();
   drawerTab = tab;
   const version = ++drawerVersion;
   document.querySelectorAll('.d-tabs button').forEach(button => {
@@ -78,13 +87,15 @@ function renderTplTab(body) {
   body.append(tabIntro('派发题目时发给解题 Agent 的开场白 = <b>全局约定</b> + 该题型的<b>解题方式</b>。一般不用改；<b>改动自动保存</b>。'));
   // 停止输入片刻或离开输入框就保存。保存排队执行(后改的一定后到),并且只认本次打开时读到的这份模板
   const tpl = TPL;
-  let timer = 0, queue = Promise.resolve();
+  let timer = 0;
   const save = () => {
     clearTimeout(timer); timer = 0;
-    queue = queue.then(() => api('PUT', '/api/templates', tpl)).then(() => savedNote('提示词已保存'), error => toast(error.message, 'err'));
+    const snapshot = structuredClone(tpl);
+    tplSaves = tplSaves.then(() => api('PUT', '/api/templates', snapshot)).then(() => savedNote('提示词已保存'), error => toast(error.message, 'err'));
   };
   const saveSoon = () => { clearTimeout(timer); timer = setTimeout(save, 800); };
   const saveNow = () => { if (timer) save(); };
+  body._flush = saveNow;
   const g = el('div', 'sec');
   g.innerHTML = `<div class="sec-t">全局约定 <span class="hint rt">所有题目共用</span></div>`;
   const ga = el('textarea'); ga.rows = 11; ga.value = tpl.global; ga.className = 'mono'; ga.setAttribute('aria-label', '全局提示词');
@@ -173,7 +184,7 @@ function renderBoardTab(body) {
     del.title = '删除板块';
     del.onclick = async () => {
       if (!confirm(`删除板块「${b.name}」？（板块内须无题目）`)) return;
-      try { await api('DELETE', '/api/boards/' + b.id); TPL = null; await fetchState(true); renderCurrent(); } catch (e) { toast(e.message, 'err'); }
+      try { await tplSaves; await api('DELETE', '/api/boards/' + b.id); TPL = null; await fetchState(true); renderCurrent(); } catch (e) { toast(e.message, 'err'); }
     };
     h.append(nm, vis, del);
     const orderRow = el('div', 'boardrow');
@@ -229,7 +240,7 @@ function renderBoardTab(body) {
   const addb = el('button', 'btn ghost', '+ 新建题型');
   addb.onclick = async () => {
     const name = prompt('新题型名称（如 Malbio）'); if (!name) return;
-    try { await api('POST', '/api/boards', { name }); TPL = null; await fetchState(true); renderCurrent(); } catch (e) { toast(e.message, 'err'); }
+    try { await tplSaves; await api('POST', '/api/boards', { name }); TPL = null; await fetchState(true); renderCurrent(); } catch (e) { toast(e.message, 'err'); }
   };
   body.append(addb);
 }

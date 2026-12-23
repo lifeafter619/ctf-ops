@@ -3,7 +3,8 @@
 // 渠道、密钥、每个模型支持的思考档位都读 zcode 自己的配置(只取带 API Key 的渠道);密钥只在服务端使用,任何接口都不返回。
 const QUIZ_DIR = path.join(DATA_DIR, 'quiz');
 const QUIZ_IMAGE_TYPES = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp', 'image/gif': 'gif' };
-const QUIZ_MAX_IMAGES = 8, QUIZ_MAX_IMAGE_BYTES = 5 * 1024 * 1024;
+const QUIZ_MAX_IMAGES = 8, QUIZ_MAX_IMAGE_BYTES = 5 * 1024 * 1024, QUIZ_MAX_CONCURRENT = 6;
+const quizRunning = new Map(); // item.id → { abort() }
 // 题型不由操作员选:模型按固定的「答案：」行作答,parseQuizAnswers 从这一行判断题型
 const QUIZ_PROMPT = `你是答题助手。直接作答用户给出的题目（文字或截图），题型自行判断：单选、多选、判断、填空、简答等。
 每道题先单独一行输出「答案：…」：选择题只写选项字母，多选连写（如 ACD）；判断题写「正确」或「错误」；填空、简答直接写内容。
@@ -14,7 +15,7 @@ function quizStore() {
   let data = { items: [] };
   try { data = JSON.parse(fs.readFileSync(path.join(DATA_DIR, 'quiz.json'), 'utf8')); }
   catch (e) { if (e.code !== 'ENOENT') throw httpError(500, '无法读取 data/quiz.json，请修复文件后重试: ' + e.message); }
-  if (!Array.isArray(data.items)) throw httpError(500, 'data/quiz.json 格式非法');
+  if (!data || typeof data !== 'object' || !Array.isArray(data.items)) throw httpError(500, 'data/quiz.json 格式非法');
   // 上次运行中断的请求不会再有结果
   for (const item of data.items) if (item.status === 'running') { item.status = 'failed'; item.error = '控制台重启时请求被中断，请重试'; }
   return store.quiz = data;
@@ -160,11 +161,12 @@ function quizRequest(channel, modelId, params, text, images) {
       { role: 'user', content: images.length ? [...images.map(image => ({ type: 'image_url', image_url: { url: `data:${image.type};base64,${image.data}` } })), { type: 'text', text: prompt }] : prompt }] },
     read: data => { const content = data.choices?.[0]?.message?.content; return Array.isArray(content) ? content.map(part => part.text || '').join('') : content || ''; } };
 }
-async function quizAsk(channel, modelId, params, text, images) {
+async function quizAsk(channel, modelId, params, text, images, signal) {
   const send = async levelParams => {
     const request = quizRequest(channel, modelId, levelParams, text, images);
+    const timeout = AbortSignal.timeout(300000);
     // ponytail: 非流式,整段答案一次返回;思考很久被中间网关掐断时改成流式读取
-    const response = await fetch(request.url, { method: 'POST', signal: AbortSignal.timeout(300000),
+    const response = await fetch(request.url, { method: 'POST', signal: signal ? AbortSignal.any([timeout, signal]) : timeout,
       headers: { 'Content-Type': 'application/json', ...request.headers }, body: JSON.stringify(request.body) });
     const raw = await response.text();
     let data = null; try { data = JSON.parse(raw); } catch {}
@@ -190,9 +192,10 @@ function quizSessionEvent(p) { // sessions.js 的通知入口先问这里;理论
   else if (p.type === 'turn.failed') turn.reject(new Error(p.payload?.message || p.payload?.error?.message || 'zcode 回合失败'));
   return true;
 }
-async function quizAskDesktop(model, text, images) {
+async function quizAskDesktop(model, text, images, cancel) {
   const desktop = zc.desktop;
   if (!desktop || zc.down) throw new Error('这个渠道用的是 zcode 账号登录（如 Start Plan），要经 zcode 桌面作答，但桌面没有连接：请完全退出 zcode 后用「启动控制台.cmd」启动，或改选带 API Key 的渠道');
+  if (cancel?.aborted) throw Object.assign(new Error('题目已删除，作答已取消'), { name: 'AbortError' });
   fs.mkdirSync(QUIZ_DIR, { recursive: true });
   // 会话工作区就是截图目录;放一份规则文件,免得 zcode 沿目录向上读到仓库根的 CTF 解题规则
   const rules = path.join(QUIZ_DIR, 'AGENTS.md');
@@ -213,9 +216,12 @@ async function quizAskDesktop(model, text, images) {
   quizTurns.set(sid, turn);
   const timer = setTimeout(() => turn.reject(Object.assign(new Error('timeout'), { name: 'TimeoutError' })), 300000);
   const dropped = () => turn.reject(new Error('zcode 桌面连接中断，答案没有收完，请重试'));
+  const aborted = () => turn.reject(Object.assign(new Error('题目已删除，作答已取消'), { name: 'AbortError' }));
   desktop.socket?.addEventListener?.('close', dropped, { once: true });
+  if (cancel) cancel.onAbort = aborted;
   let finished = false;
   try {
+    if (cancel?.aborted) throw Object.assign(new Error('题目已删除，作答已取消'), { name: 'AbortError' });
     await call('session/subscribe', { sessionId: sid, deliveryKind: 'desktop-continuous' }, 15000);
     await call('session/send', { sessionId: sid, content: QUIZ_PROMPT + '\n不要使用任何工具，直接作答。\n\n题目：\n' + (text || '见附图。'),
       // 字段名以 zcode 自己的写法为准(kind / filename / mimeType / localPath):session/send 只认这一种,
@@ -227,6 +233,7 @@ async function quizAskDesktop(model, text, images) {
     return reply;
   } finally {
     clearTimeout(timer); quizTurns.delete(sid); desktop.socket?.removeEventListener?.('close', dropped);
+    if (cancel && cancel.onAbort === aborted) cancel.onAbort = null;
     // 尽力收尾:没答完的先停掉回合,再释放会话运行时;会话记录留在 zcode 里
     (async () => {
       try {
@@ -238,17 +245,26 @@ async function quizAskDesktop(model, text, images) {
 }
 async function quizRun(item) {
   const started = now();
+  const controller = typeof AbortController === 'function' ? new AbortController() : null;
+  const cancel = { aborted: false, onAbort: null, abort() { this.aborted = true; controller?.abort(); this.onAbort?.(); } };
+  quizRunning.set(item.id, cancel);
   try {
     const channel = (await quizChannels()).find(value => value.providerId === item.model.providerId), spec = channel?.models.find(entry => entry.id === item.model.modelId);
     if (!spec) throw new Error('所选渠道或模型已不可用，请重新选择模型');
+    if (cancel.aborted) return;
     const files = item.images.map(image => path.join(QUIZ_DIR, image.file));
-    item.reply = channel.via === 'zcode' ? await quizAskDesktop(item.model, item.text, item.images.map((image, index) => ({ file: files[index], type: image.type })))
+    item.reply = channel.via === 'zcode'
+      ? await quizAskDesktop(item.model, item.text, item.images.map((image, index) => ({ file: files[index], type: image.type })), cancel)
       : await quizAsk(channel, item.model.modelId, quizLevelParams(spec.map, item.model.reasoningLevel), item.text,
-        item.images.map((image, index) => ({ type: image.type, data: fs.readFileSync(files[index]).toString('base64') })));
+        await Promise.all(item.images.map(async (image, index) => ({ type: image.type, data: (await fs.promises.readFile(files[index])).toString('base64') }))),
+        controller?.signal);
     item.answers = parseQuizAnswers(item.reply); item.status = 'done'; item.error = '';
   } catch (error) {
+    if (cancel.aborted) return;
     item.status = 'failed';
     item.error = error.name === 'TimeoutError' ? '模型 5 分钟内没有答复' : String(error.cause?.message || error.message).slice(0, 400);
+  } finally {
+    if (quizRunning.get(item.id) === cancel) quizRunning.delete(item.id);
   }
   item.ms = now() - started; item.rev = (item.rev || 0) + 1;
   if (!quizStore().items.includes(item)) return; // 作答期间已被删除
@@ -273,10 +289,12 @@ route('GET', /^\/api\/quiz$/, async (req, res) => {
       models: models.map(({ id, levels, image }) => ({ id, levels, image })) })) });
 });
 route('POST', /^\/api\/quiz$/, async (req, res, m, urlObj) => {
+  if (quizRunning.size >= QUIZ_MAX_CONCURRENT) throw httpError(429, `同时作答的理论题已达上限（${QUIZ_MAX_CONCURRENT}），请稍后再试`);
   const buffer = await readBody(req, Math.ceil(QUIZ_MAX_IMAGES * QUIZ_MAX_IMAGE_BYTES * 4 / 3) + 1048576); // 截图以 base64 随请求体提交:上限按「张数 × 单张」算
   if (!checkToken(req, urlObj)) throw httpError(401, '未授权：token 已失效');
-  let body; try { body = JSON.parse(buffer.toString('utf8')); } catch { throw httpError(400, 'JSON 解析失败'); }
+  let body; try { body = JSON.parse(buffer.toString('utf8'), (key, value) => typeof value === 'string' ? value.toWellFormed() : value); } catch { throw httpError(400, 'JSON 解析失败'); }
   if (!body || typeof body !== 'object' || Array.isArray(body)) throw httpError(400, '请求体必须为 JSON 对象');
+  if (quizRunning.size >= QUIZ_MAX_CONCURRENT) throw httpError(429, `同时作答的理论题已达上限（${QUIZ_MAX_CONCURRENT}），请稍后再试`);
   const text = body.text === undefined ? '' : body.text, images = body.images === undefined ? [] : body.images;
   if (typeof text !== 'string' || text.length > 100000) throw httpError(400, 'text 需为不超过 10 万字的文本');
   if (!Array.isArray(images) || images.length > QUIZ_MAX_IMAGES) throw httpError(400, `截图最多 ${QUIZ_MAX_IMAGES} 张`);
@@ -297,24 +315,29 @@ route('POST', /^\/api\/quiz$/, async (req, res, m, urlObj) => {
       item.images.push({ type: image.type, file });
       fs.writeFileSync(path.join(QUIZ_DIR, file), image.bytes);
     });
-  } catch (error) { quizRemove(item); throw error; } // 写到一半失败(磁盘满):已写的截图一并清掉
+  } catch (error) { quizRemove(item, true); throw error; } // 写到一半失败(磁盘满):已写的截图一并清掉
   quizStore().items.push(item);
   try { await quizBegin(item); }
-  catch (error) { quizRemove(item); throw error; }
+  catch (error) { quizRemove(item, true); throw error; }
   const done = quizRun(item);
   if (body.wait === true) await done; // MCP 等整段答案;页面不等,靠 SSE 回显
   json(res, 200, { ok: true, item });
 });
-function quizRemove(item) {
-  const data = quizStore();
-  data.items = data.items.filter(value => value !== item);
+function quizRemove(item, rollback = false) {
+  const data = quizStore(), previous = data.items;
+  data.items = previous.filter(value => value !== item);
+  if (!rollback && !quizSave()) {
+    data.items = previous;
+    throw httpError(507, '理论题保存失败，未删除；请检查磁盘后重试');
+  }
+  if (rollback) quizSave();
   for (const image of item.images) try { fs.unlinkSync(path.join(QUIZ_DIR, image.file)); } catch {}
-  quizSave();
 }
 route('POST', /^\/api\/quiz\/(q_[0-9a-f]+)\/retry$/, async (req, res, m) => {
   await readJsonBody(req);
   const item = quizItem(m[1]); if (!item) throw httpError(404, '题目不存在');
   if (item.status === 'running') throw httpError(409, '正在作答，请稍候');
+  if (quizRunning.size >= QUIZ_MAX_CONCURRENT) throw httpError(429, `同时作答的理论题已达上限（${QUIZ_MAX_CONCURRENT}），请稍后再试`);
   // 先占位再等桌面:否则两个并发的重试都能通过上面的检查,同一题跑两次模型
   const prior = item.status; item.status = 'running';
   try { await quizBegin(item); } catch (error) { item.status = prior; throw error; }
@@ -323,14 +346,23 @@ route('POST', /^\/api\/quiz\/(q_[0-9a-f]+)\/retry$/, async (req, res, m) => {
 });
 route('DELETE', /^\/api\/quiz\/(q_[0-9a-f]+)$/, async (req, res, m) => {
   const item = quizItem(m[1]); if (!item) throw httpError(404, '题目不存在');
-  quizRemove(item); sseSend({ type: 'quiz', removed: item.id });
+  quizRemove(item);
+  quizRunning.get(item.id)?.abort();
+  sseSend({ type: 'quiz', removed: item.id });
   json(res, 200, { ok: true });
 });
 route('GET', /^\/api\/quiz\/(q_[0-9a-f]+)\/images\/(\d+)$/, async (req, res, m) => {
   const image = quizItem(m[1])?.images[Number(m[2])]; if (!image) throw httpError(404, '截图不存在');
-  const bytes = fs.readFileSync(path.join(QUIZ_DIR, image.file)); // 文件名由服务端生成,不含请求输入
-  res.writeHead(200, { 'Content-Type': image.type, 'Content-Length': bytes.length, 'Cache-Control': 'private, max-age=86400', 'X-Content-Type-Options': 'nosniff' });
-  res.end(req.method === 'HEAD' ? undefined : bytes);
+  const file = path.join(QUIZ_DIR, image.file); // 文件名由服务端生成,不含请求输入
+  let stat;
+  try { stat = await fs.promises.stat(file); } catch (e) { if (e.code === 'ENOENT') throw httpError(404, '截图不存在'); throw e; }
+  if (!stat.isFile()) throw httpError(404, '截图不存在');
+  const stream = fs.createReadStream(file);
+  try { await new Promise((resolve, reject) => { stream.once('open', resolve); stream.once('error', reject); }); }
+  catch (e) { stream.destroy(); if (e.code === 'ENOENT') throw httpError(404, '截图不存在'); throw e; }
+  res.writeHead(200, { 'Content-Type': image.type, 'Content-Length': stat.size, 'Cache-Control': 'private, max-age=86400', 'X-Content-Type-Options': 'nosniff' });
+  if (req.method === 'HEAD') { stream.destroy(); res.end(); return; }
+  await pipeline(stream, res);
 });
 route('PUT', /^\/api\/quiz\/model$/, async (req, res) => {
   if (quizDemo()) throw httpError(409, '演示模式使用设置中的默认模型');

@@ -11,6 +11,8 @@
  */
 const fs = require('node:fs');
 const path = require('node:path');
+const dns = require('node:dns').promises;
+const net = require('node:net');
 const { clipText, sanitizeFileName } = require('./attachment-name.cjs');
 
 function settings() {
@@ -26,12 +28,12 @@ function settings() {
 }
 
 // 每次调用重读配置:控制台重置令牌或改端口后不必重启 MCP 服务
-async function api(method, route, body, raw) {
+async function api(method, route, body, raw, timeoutMs) {
   const { url, token } = settings();
   let response;
   try {
     response = await fetch(url + route, {
-      method, signal: AbortSignal.timeout(raw ? 600000 : 60000),
+      method, signal: AbortSignal.timeout(timeoutMs || (raw ? 600000 : 60000)),
       headers: { Authorization: 'Bearer ' + token, ...(raw ? {} : { 'Content-Type': 'application/json' }) },
       ...(raw && typeof raw.getReader === 'function' ? { duplex: 'half' } : {}),
       body: raw || (body === undefined ? undefined : JSON.stringify(body)),
@@ -144,12 +146,79 @@ const checkHeaders = headers => {
     throw new Error('attachmentHeaders 需为字符串键值对象，如 {"Cookie": "session=..."}');
   return headers;
 };
-async function download(url, headers) {
-  let response;
-  try { response = await fetch(url, { headers, signal: AbortSignal.timeout(600000) }); }
-  catch (error) { throw new Error(`附件下载失败 ${url}：${error.cause?.message || error.message}`); }
-  if (!response.ok) { response.body?.cancel?.().catch(() => {}); throw new Error(`附件下载失败 ${url}：HTTP ${response.status}`); }
-  const finalPath = new URL(response.url || url).pathname;
+function classifyIp(address) {
+  let ip = String(address || '').toLowerCase();
+  const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(ip);
+  if (mapped) ip = mapped[1];
+  if (net.isIPv4(ip)) {
+    const [a, b] = ip.split('.').map(Number);
+    if (a === 127) return 'loopback';
+    if (a === 0 || (a === 169 && b === 254)) return 'blocked';
+    return 'ok';
+  }
+  if (net.isIPv6(ip)) {
+    if (ip === '::1') return 'loopback';
+    if (ip === '::' || /^fe[89ab]/.test(ip)) return 'blocked';
+    return 'ok';
+  }
+  return 'blocked';
+}
+async function validateDownloadUrl(rawUrl, allowLoopback, blockedLoopbackPorts) {
+  let parsed;
+  try { parsed = new URL(rawUrl); } catch { throw new Error('附件链接格式非法：' + rawUrl); }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') throw new Error('附件链接仅支持 http(s)：' + rawUrl);
+  const host = parsed.hostname.replace(/^\[|\]$/g, '');
+  const port = Number(parsed.port || (parsed.protocol === 'https:' ? 443 : 80));
+  let addresses;
+  if (net.isIP(host)) addresses = [{ address: host }];
+  else {
+    try { addresses = await dns.lookup(host, { all: true }); }
+    catch (error) { throw new Error(`附件域名解析失败 ${rawUrl}：${error.message}`); }
+  }
+  let hasLoopback = false;
+  for (const { address } of addresses) {
+    const kind = classifyIp(address);
+    if (kind === 'blocked') throw new Error(`拒绝访问保留/元数据地址（${address}）：${rawUrl}`);
+    if (kind === 'loopback') hasLoopback = true;
+  }
+  if (hasLoopback) {
+    if (process.env.CTF_OPS_BLOCK_LOOPBACK_DOWNLOADS === '1' || !allowLoopback)
+      throw new Error(`拒绝访问本机回环地址：${rawUrl}`);
+    if (blockedLoopbackPorts.has(port))
+      throw new Error(`拒绝访问本机敏感端口 ${port}：${rawUrl}`);
+  }
+  return { parsed, isLoopback: hasLoopback };
+}
+async function download(url, headers, maxBytes) {
+  let consolePort = 7891;
+  try {
+    const u = new URL(settings().url);
+    consolePort = Number(u.port || (u.protocol === 'https:' ? 443 : 80));
+  } catch {}
+  const blockedLoopbackPorts = new Set([9231, consolePort]);
+  const initial = await validateDownloadUrl(url, true, blockedLoopbackPorts);
+  const initialOrigin = initial.parsed.origin;
+  let current = initial.parsed, response;
+  for (let hops = 0; ; hops++) {
+    const sameOrigin = current.origin === initialOrigin;
+    try { response = await fetch(current.href, { headers: sameOrigin ? headers : {}, redirect: 'manual', signal: AbortSignal.timeout(600000) }); }
+    catch (error) { throw new Error(`附件下载失败 ${current.href}：${error.cause?.message || error.message}`); }
+    if (response.status >= 300 && response.status < 400 && response.headers.get('location')) {
+      response.body?.cancel?.().catch(() => {});
+      if (hops >= 5) throw new Error(`附件下载重定向次数过多：${url}`);
+      const nextUrl = new URL(response.headers.get('location'), current).href;
+      current = (await validateDownloadUrl(nextUrl, initial.isLoopback, blockedLoopbackPorts)).parsed;
+      continue;
+    }
+    break;
+  }
+  if (!response.ok) { response.body?.cancel?.().catch(() => {}); throw new Error(`附件下载失败 ${current.href}：HTTP ${response.status}`); }
+  const contentLength = Number(response.headers.get('content-length'));
+  if (maxBytes && Number.isFinite(contentLength) && contentLength > maxBytes) {
+    response.body?.cancel?.().catch(() => {});
+    throw new Error(`附件超过上限 ${Math.round(maxBytes / 1048576)}MB：${current.href}`);
+  }
+  const finalPath = current.pathname;
   // 没带登录态时平台多半回 200 的登录页:把网页当附件存下来只会让解题白跑一轮
   if (/^text\/html/i.test(response.headers.get('content-type') || '') && !/\.x?html?$/i.test(finalPath)) {
     response.body?.cancel?.().catch(() => {});
@@ -163,8 +232,13 @@ async function download(url, headers) {
 }
 const uploadFiles = async (id, files, headers) => {
   const used = new Set();
+  let maxBytes = 0;
+  if (files.some(isUrl)) {
+    try { maxBytes = Math.max(1, Number((await api('GET', '/api/config')).maxUploadMB) || 4096) * 1048576; }
+    catch { maxBytes = 4096 * 1048576; }
+  }
   for (const file of files) {
-    const { name: sourceName, body } = isUrl(file) ? await download(file, headers) : { name: path.basename(file), body: await fs.openAsBlob(file) };
+    const { name: sourceName, body } = isUrl(file) ? await download(file, headers, maxBytes) : { name: path.basename(file), body: await fs.openAsBlob(file) };
     const original = sanitizeFileName(sourceName);
     // Reserve room for the suffix so server-side truncation cannot erase it.
     const { name: stem, ext } = path.parse(original);
@@ -628,15 +702,18 @@ const TOOLS = [
     async run(a) {
       const images = a.images === undefined ? [] : a.images;
       if (!Array.isArray(images) || images.some(file => typeof file !== 'string' || !path.isAbsolute(file))) throw new Error('images 需为本机绝对路径的数组');
+      if (images.length > 8) throw new Error('截图最多 8 张');
       const types = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif' };
       const body = { text: text(a.text, 'text', false), contest: text(a.contest, 'contest', false), wait: true, images: images.map(file => {
         const type = types[path.extname(file).toLowerCase()];
         if (!type) throw new Error('截图需为 PNG / JPEG / WebP / GIF：' + file);
-        if (fs.statSync(file).size > 5 * 1024 * 1024) throw new Error('单张截图不能超过 5 MB：' + file);
+        const stat = fs.statSync(file, { throwIfNoEntry: false });
+        if (!stat?.isFile()) throw new Error('截图不存在或不是文件：' + file);
+        if (stat.size > 5 * 1024 * 1024) throw new Error('单张截图不能超过 5 MB：' + file);
         return `data:${type};base64,` + fs.readFileSync(file).toString('base64');
       }) };
-      // 作为原始请求体发送:等整段答案可能超过普通请求的 60 秒时限
-      const { item } = await api('POST', '/api/quiz', undefined, JSON.stringify(body));
+      // 等整段答案可能超过普通请求的 60 秒时限,保留 JSON Content-Type 并单独拉长超时
+      const { item } = await api('POST', '/api/quiz', body, undefined, 600000);
       if (item.status !== 'done') throw new Error('作答失败：' + (item.error || item.status));
       return quizBrief(item);
     } },
@@ -683,10 +760,23 @@ async function handle(message) {
 // stdout 只能出现 MCP 消息;任何诊断走 stderr
 const send = message => { if (message) process.stdout.write(JSON.stringify(message) + '\n'); };
 // 只按换行符分帧:readline 把 U+2028 / U+2029 也当换行,题目描述里带这两个字符(网页、PDF 复制来的常见)的消息会被拆成两半,调用方永远等不到应答
-let inbox = '';
+const MCP_MAX_LINE_CHARS = 64 * 1024 * 1024;
+let inbox = '', droppingLine = false;
 process.stdin.setEncoding('utf8').on('data', chunk => {
   inbox += chunk;
-  for (let end; (end = inbox.indexOf('\n')) >= 0; inbox = inbox.slice(end + 1)) onLine(inbox.slice(0, end));
+  let pos = 0, end;
+  while ((end = inbox.indexOf('\n', pos)) >= 0) {
+    if (droppingLine || end - pos > MCP_MAX_LINE_CHARS) {
+      droppingLine = false;
+      send({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Message too large' } });
+    } else onLine(inbox.slice(pos, end));
+    pos = end + 1;
+  }
+  inbox = pos ? inbox.slice(pos) : inbox;
+  if (inbox.length > MCP_MAX_LINE_CHARS) { inbox = ''; droppingLine = true; }
+}).on('end', () => {
+  if (!droppingLine && inbox.trim()) onLine(inbox);
+  inbox = '';
 });
 function onLine(line) {
   if (!line.trim()) return;

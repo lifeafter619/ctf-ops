@@ -468,11 +468,12 @@ function flushAllLogs(final = false) {
     if (c && sid !== c.sessionId && !s.logBuf && !starting.has(c.id)) sessions.delete(sid);
   }
 }
-setInterval(flushAllLogs, 200);
-setInterval(() => {
+addInterval(flushAllLogs, 200);
+addInterval(() => {
   let changed = false;
-  for (const c of store.challenges) if (c.solveStartedAt != null && !isAntigravityHistory(c)) {
-    pauseSolve(c); c.solveStartedAt = now(); changed = true;
+  const t = now();
+  for (const c of store.challenges) if (c.solveStartedAt != null && !isAntigravityHistory(c) && t - c.solveStartedAt >= 60000) {
+    pauseSolve(c); c.solveStartedAt = t; changed = true;
   }
   if (changed) saveChallenges();
 }, 15000);
@@ -512,6 +513,7 @@ function turnStarted(c) {
   s.seenEventAt = now();
   if (s.turnOpen) { startSolve(c, s); return; }
   s.turnPurpose = 'solve';
+  delete s.writeupStartOffset;
   // A restored turn may acquire its writeup purpose after the start event.
   s.writeupAction = c.pendingAction?.kind === 'writeup' && ['sending', 'sent', 'uncertain'].includes(c.pendingAction.status)
     ? c.pendingAction : null;
@@ -544,18 +546,31 @@ function turnCompleted(c, payload) {
   pushLine(c, line);
   flushLogBuf(c); // 回合边界立即落盘:崩溃恢复时日志完整到回合末尾
   const action = takeWriteupAction(c, s);
+  const startOffset = s.writeupStartOffset;
+  delete s.writeupStartOffset;
   if (action) {
-    const tail = s.rb.tail(Math.min(s.rb.cap, 200000)), ex = remoteExecutors.get(executorIdOf(c));
-    // 只看本次收尾指令之后的输出:缓冲里还留着上一轮收尾回复的围栏,不能当成这一轮的。
-    // 指令回显带着本次的 inputId;回显不在缓冲里(回复超长、控制台重启过)时退回整段尾部
+    const tail = s.rb.tail(Math.min(s.rb.cap, 200000)), base = s.rb.total - tail.length, ex = remoteExecutors.get(executorIdOf(c));
+    // 优先按发送收尾指令前记录的缓冲偏移截取本轮输出(避免 session/send 回显晚于首字到达时截断回复);
+    // 其次按 inputId 回显定位;若本轮起始已被环形缓冲挤出或重连丢失,且桌面在线并保留了 prompt,则通过原生历史恢复本轮回复,
+    // 绝不拿上一轮残留的围栏冒充本轮 writeup。
     const from = action.inputId ? tail.lastIndexOf('ctf-ops-action:' + action.inputId) : -1;
-    const reply = from < 0 ? (action.inputId ? '' : tail) : tail.slice(from);
-    action.completedAt = now();
-    // 远程写的 writeup 要等产物拉回本机才看得到:拉完再核验,否则每次都误判成未落盘。
-    // 原生远程题上一回合结束时发起的拉取可能还没完,它早于本轮的 writeup:等它结束后再拉一次,不拿它的结果下结论
-    if (ex) Promise.resolve(c.remoteSession?.native ? artifactPulls.get(c.id) : null).then(() => pullRemoteArtifacts(c, ex))
-      .then(() => verifyWriteupArtifact(c, action, reply));
-    else verifyWriteupArtifact(c, action, reply);
+    const hasStart = Number.isFinite(startOffset) && startOffset >= base;
+    const needHistory = !hasStart && from < 0 && !!action.inputId && !!action.prompt && !!zc.desktop && !zc.down;
+    if (needHistory) {
+      const sid = c.sessionId, generation = s.turnGeneration;
+      const current = () => challengeById(c.id) === c && c.sessionId === sid && c.pendingAction === action
+        && action.sessionId === sid && action.revision === c.verdictRevision && !action.completedAt
+        && sessions.get(sid) === s && s.turnGeneration === generation && !s.turnOpen;
+      recoverWriteupArtifact(c, action, current).catch(e => log('[writeup] 历史恢复失败:', e.message));
+    } else {
+      const reply = hasStart ? tail.slice(startOffset - base) : from >= 0 ? tail.slice(from) : (action.inputId ? '' : tail);
+      action.completedAt = now();
+      // 远程写的 writeup 要等产物拉回本机才看得到:拉完再核验,否则每次都误判成未落盘。
+      // 原生远程题上一回合结束时发起的拉取可能还没完,它早于本轮的 writeup:等它结束后再拉一次,不拿它的结果下结论
+      if (ex) Promise.resolve(c.remoteSession?.native ? artifactPulls.get(c.id) : null).then(() => pullRemoteArtifacts(c, ex))
+        .then(() => verifyWriteupArtifact(c, action, reply));
+      else verifyWriteupArtifact(c, action, reply);
+    }
   }
   s.turnPurpose = null;
   if (['running', 'solved', 'review'].includes(c.status)) setStatus(c, idleStatus(c), 'turn-completed');
@@ -628,7 +643,7 @@ function scheduleConnectionRetry(c, s, message) {
 function turnFailed(c, payload) {
   const s = sessions.get(c.sessionId);
   if (!s?.turnOpen) return;
-  pauseSolve(c); s.turnOpen = false; delete s.awaitingTurnStart;
+  pauseSolve(c); s.turnOpen = false; delete s.awaitingTurnStart; delete s.writeupStartOffset;
   const message = String(payload?.error?.message || payload?.error || payload?.message || '模型回合失败');
   const action = takeWriteupAction(c, s);
   if (action && ['sending', 'sent'].includes(action.status)) {

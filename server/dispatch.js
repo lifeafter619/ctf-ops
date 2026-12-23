@@ -168,6 +168,7 @@ async function startSession(c) {
       if (readiness.workspacePath) workspace.workspacePath = readiness.workspacePath;
     }
     if (ex !== zc) { if (artifactPulls.has(c.id)) await artifactPulls.get(c.id); await ex.prepareWorkspace(c); }
+    const prompt = ex === zc ? renderPrompt(c) : renderPrompt(c, remotePromptCtx(ex, c)) + REMOTE_PROMPT_APPENDIX;
     if (native && (zc.desktop !== desktop || zc.down)) throw httpError(409, '桌面连接已改变，本次消息尚未发送，请重新派发。', { code: zc.down ? 'PROC_DOWN' : undefined });
     // Like the desktop's own creation, carry the initial model and mode so the snapshot usually needs no setter round trips.
     const initial = native ? { model: modelSelection(m), thoughtLevel: m.reasoningLevel || 'high', mode: c.mode || 'yolo' } : {};
@@ -183,7 +184,6 @@ async function startSession(c) {
     ]);
 
     if (!unchanged()) throw httpError(409, '原会话已出现新回合，取消重新派发');
-    const prompt = ex === zc ? renderPrompt(c) : renderPrompt(c, remotePromptCtx(ex, c)) + REMOTE_PROMPT_APPENDIX;
     resetWorkflow(c);
     c.sessionId = sid; c.sessionDir = c.dir; c.nativeSession = native;
     if (ex !== zc) c.remoteSession = { id: sid, executor: ex.id, engine: 'zcode', dir: c.dir, root: ex.cfg.remoteRoot, native: true,
@@ -492,6 +492,7 @@ async function feedRemote(c, ex, text, options = {}) {
     if (!sameTurn() || !validAction()) return;
     await ex.prepareWorkspace(c);
     if (!sameTurn() || !validAction()) return;
+    if (s.turnPurpose === 'writeup') s.writeupStartOffset = s.rb.total;
     const spawned = await ex.spawnTurn(c, text, s.remoteSid); // --resume 新进程;resume 失败表现为非零退出+stderr 横幅
     if (!sameTurn() || !validAction()) { try { spawned.proc.kill(); } catch {} return; }
     watchRemoteRun(c, ex, { ...spawned, remoteSid: s.remoteSid });
@@ -547,7 +548,7 @@ function markSessionDead(c) {
   const s = sessions.get(c.sessionId);
   if (s) {
     s.turnOpen = false; s.turnGeneration = (s.turnGeneration || 0) + 1;
-    delete s.awaitingTurnStart; s.flagwin.reset();
+    delete s.awaitingTurnStart; delete s.writeupStartOffset; s.flagwin.reset();
   }
   setStatus(c, c.flag ? 'solved' : 'interrupted', 'session-dead', '会话已不存在，请重新派发');
   flushLogBuf(c);
@@ -631,6 +632,7 @@ async function feedChallenge(c, text, options = {}) {
         setStatus(c, idleStatus(c)); autoWriteup(c); return;
       }
       eventCount = s.eventCount || 0; // Configuration notifications do not prove prompt delivery.
+      if (s.turnPurpose === 'writeup') s.writeupStartOffset = s.rb.total;
       sendAttempted = true;
       r = await zc.req('session/send', { sessionId: sid, content: text, ...(options.action ? { inputId: options.action.inputId } : {}),
         ...(warm ? { modelSelection: cached.selection } : {}) }, 15000);
@@ -714,7 +716,7 @@ async function stopChallenge(c, note) {
       ex?.killRun(c);
       if (c.sessionId) {
         const s = sessions.get(c.sessionId);
-        if (s) { s.turnOpen = false; s.turnGeneration = (s.turnGeneration || 0) + 1; s.flagwin.reset(); }
+        if (s) { s.turnOpen = false; s.turnGeneration = (s.turnGeneration || 0) + 1; delete s.writeupStartOffset; s.flagwin.reset(); }
         setStatus(c, 'failed', 'stopped', noteText || 'SSH 已断开，远端监督进程将清理本回合进程组');
         pushLine(c, '\n■ 已手动停止' + (noteText ? '：' + noteText : '') + '\n');
         flushLogBuf(c);
@@ -742,7 +744,7 @@ async function stopChallenge(c, note) {
       throw httpError(502, '停止失败: ' + (r.error.message || r.error.code));
     }
     const s = sessions.get(sid), wasOpen = !!s?.turnOpen;
-    if (s) { s.turnOpen = false; s.turnGeneration = (s.turnGeneration || 0) + 1; s.flagwin.reset(); }
+    if (s) { s.turnOpen = false; s.turnGeneration = (s.turnGeneration || 0) + 1; delete s.writeupStartOffset; s.flagwin.reset(); }
     setStatus(c, 'failed', 'stopped', procDown ? 'app-server 未运行，本地停止' : noteText);
     if (wasOpen && !procDown && c.remoteSession?.native) pullRemoteArtifacts(c, remoteExecutors.get(executorIdOf(c)));
     if (s) { pushLine(c, '\n■ 已手动停止' + (noteText ? '：' + noteText : '') + '\n'); flushLogBuf(c); }
