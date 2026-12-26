@@ -95,6 +95,7 @@ const indexer = {
     return undefined; // 设计§10:索引失败不影响会话本身
   },
   insertTask(c, sessionId, traceId, modelLabel, model = c.model || store.config.defaultModel) {
+    if (c.executor && c.executor !== 'local' && isLocalExecutor(c)) return;
     if (!zc.desktop && (c.nativeSession || c.remoteSession?.native)) return;
     if (zc.desktop && (executorIdOf(c) === 'local' || c.remoteSession?.native)) { this.updateTask(c); return; }
     if (!sessionId || !sessionId.startsWith('sess_')) return;
@@ -133,6 +134,31 @@ const indexer = {
   },
   updateTask(c) {
     const sid = c.sessionId;
+    if (c.executor && c.executor !== 'local' && isLocalExecutor(c)) {
+      if (sid && desktopClientFor(c).desktop && !desktopClientFor(c).down && !sessions.get(sid)?.unpersisted) {
+        const client = desktopClientFor(c), desktop = client.desktop, title = this._title(c);
+        let update = this._updates.get(sid);
+        if (update?.desktop !== desktop) { update = { desktop }; this._updates.set(sid, update); }
+        update.title = title;
+        if (update.pending || update.sent === title) return;
+        update.pending = true;
+        Promise.resolve().then(async () => {
+          try {
+            while (this._updates.get(sid) === update && client.desktop === desktop && challengeById(c.id) === c && c.sessionId === sid) {
+              const next = update.title;
+              const response = await client.req('session/rename', { sessionId: sid, title: next });
+              if (response.error) throw new Error(response.error.message);
+              update.sent = next;
+              if (update.title === next) break;
+            }
+          } catch (error) {
+            if (this._updates.get(sid) === update) this._updates.delete(sid);
+            console.error(`[idx] ${client.kind} 标题同步失败:`, error.message);
+          } finally { update.pending = false; }
+        });
+      }
+      return;
+    }
     if (!zc.desktop && (c.nativeSession || c.remoteSession?.native)) return;
     if (zc.desktop && (executorIdOf(c) === 'local' || c.remoteSession?.native) && sid) {
       c.nativeSession = true;
@@ -182,6 +208,7 @@ const indexer = {
   forgetNativeTitle(sid) { if (this._updates.get(sid)?.desktop) this._updates.delete(sid); },
   deleteTask(c) {
     const sid = c.sessionId;
+    if (c.executor && c.executor !== 'local' && isLocalExecutor(c)) { this._updates.delete(sid); return; }
     if (c.nativeSession || c.remoteSession?.native) { this._updates.delete(sid); return; }
     if (zc.desktop && (executorIdOf(c) === 'local' || c.remoteSession?.native)) { this._updates.delete(sid); return; }
     if (!sid || !sid.startsWith('sess_')) return;

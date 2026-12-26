@@ -5,6 +5,7 @@
 // 同 provider/model 60s 内复用成功结论;失败不缓存,下一题仍现查
 const precheckCache = { key: '', at: 0, epoch: 0, pending: new Map() };
 async function precheckModel(c) {
+  const zc = desktopClientFor(c);
   if (zc.desktop) return { ok: true, skipped: true }; // Native send validates the selection; avoid an extra model generation before it.
   if (executorIdOf(c) !== 'local') return { ok: true }; // provider 预检是 zcode app-server 专属;远程引擎用 ssh 探活
   const m = requestModel(c);
@@ -58,7 +59,7 @@ function renderPrompt(c, rctx) {
     '根规则': rctx ? rctx.ruleFile : path.join(ROOT, 'AGENTS.md'),
     '附件清单': rctx ? rctx.attachments : (c.attachments && c.attachments.length)
       ? c.attachments.map(a => '- ' + path.join(challengeDir(c), path.basename(a.diskPath))).join('\n') : '（本题无附件）',
-    '模式': c.mode || 'yolo', '工作区': rctx ? rctx.root : c.workspace || store.config.workspace,
+    '模式': requestMode(c), '工作区': rctx ? rctx.root : c.workspace || store.config.workspace,
   };
   const render = s => String(s || '').replace(/\{\{([^}]+)\}\}/g, (_, k) => {
     const key = String(k).trim();
@@ -81,24 +82,25 @@ function renderPrompt(c, rctx) {
 
 const modelKey = model => JSON.stringify([model.providerId, model.modelId, model.reasoningLevel || 'high']);
 const modelSelection = model => ({ providerId: model.providerId, modelId: model.modelId, options: { reasoningLevel: model.reasoningLevel || 'high' } });
-const currentReadiness = ex => zc.down
-  ? { ok: false, msg: zc.error || 'zcode 桌面未连接，请恢复连接后重新检查。', code: 'PROC_DOWN', checkedAt: ex?.readiness?.checkedAt,
+const currentReadiness = (ex, client = zc) => client.down
+  ? { ok: false, msg: client.error || `${client.kind} 桌面未连接，请恢复连接后重新检查。`, code: 'PROC_DOWN', checkedAt: ex?.readiness?.checkedAt,
     ...(ex?.retryUntil > now() ? { pending: true } : {}) }
   : ex?.readiness;
 async function checkNativeReadiness(c = { executor: 'local' }, workspace) {
-  const ex = executorIdOf(c) === 'local' ? zc : remoteExecutors.get(executorIdOf(c));
-  const checkedConfig = store.config, checkedDesktop = zc.desktop;
+  const id = executorIdOf(c), client = desktopClientFor(c);
+  const ex = isLocalExecutorId(id) ? client : remoteExecutors.get(id);
+  const checkedConfig = store.config, checkedDesktop = client.desktop;
   let result;
   try {
-    if (executorIdOf(c) !== 'local' && executorRestartRequired(executorIdOf(c))) throw Object.assign(new Error('远程连接配置已保存但尚未生效，请重启控制台后重新检查。'), { code: 'EXECUTOR_RESTART_REQUIRED' });
-    if (!zc.desktop || zc.down) throw Object.assign(new Error(zc.error || '尚未连接 zcode 桌面；请通过启动控制台.cmd 启动，已有 zcode 需退出后再打开。'), { code: 'PROC_DOWN' });
-    const response = await zc.req('workspace/check', { workspace: workspace || nativeWorkspace(c), model: modelSelection(requestModel(c)) }, 15000);
+    if (!isLocalExecutorId(id) && executorRestartRequired(id)) throw Object.assign(new Error('远程连接配置已保存但尚未生效，请重启控制台后重新检查。'), { code: 'EXECUTOR_RESTART_REQUIRED' });
+    if (!client.desktop || client.down) throw Object.assign(new Error(client.error || `尚未连接 ${client.kind} 桌面。`), { code: 'PROC_DOWN' });
+    const response = await client.req('workspace/check', { workspace: workspace || nativeWorkspace(c), model: modelSelection(requestModel(c)) }, 15000);
     if (response.error) throw Object.assign(new Error(response.error.message), { code: response.error.code });
     if (response.result?.ok !== true) throw new Error('桌面未返回有效的检查结果，请更新并重启控制台。');
     result = { ...response.result, checkedAt: now(), msg: '项目和模型设置已核对；尚未测试模型实际回复。' };
   } catch (error) { result = { ok: false, checkedAt: now(), msg: error.message || String(error), code: error.code }; }
-  if (store.config !== checkedConfig || zc.desktop !== checkedDesktop) return { ok: false, msg: '配置或桌面连接已改变，请重新检查。',
-    code: result.code || (zc.down ? 'PROC_DOWN' : undefined) };
+  if (store.config !== checkedConfig || client.desktop !== checkedDesktop) return { ok: false, msg: '配置或桌面连接已改变，请重新检查。',
+    code: result.code || (client.down ? 'PROC_DOWN' : undefined) };
   // 暂时性失败(桌面未连、远程项目还在加载)按"重试中"处理:每次失败把宽限滚动顺延,
   // 直到成功或整段连续失败用满 5 分钟;成功后宽限刷新,之后的短暂抖动同样自动恢复
   if (ex) {
@@ -119,7 +121,8 @@ async function checkNativeReadiness(c = { executor: 'local' }, workspace) {
   return result;
 }
 // Returns the settings the runtime accepted; warm native continuations reuse them instead of reading before each send.
-async function configureSession(sessionId, model, mode, current, settings) {
+async function configureSession(sessionId, model, mode, current, settings, client = zc) {
+  const zc = client;
   const plain = { providerId: model.providerId, modelId: model.modelId };
   let selection = modelSelection(model);
   const actual = settings?.model?.current;
@@ -145,10 +148,12 @@ async function configureSession(sessionId, model, mode, current, settings) {
 
 async function startSession(c) {
   assertPrepared(c);
+  const zc = desktopClientFor(c);
   const ex = resolveExecutor(c);
   const remoteZcode = ex !== zc && ex.engineOf(c) === 'zcode';
   if (remoteZcode && !zc.desktop && zc.down) throw httpError(503, 'zcode 桌面未连接，请先恢复桌面连接再派发远程项目。');
   if (ex !== zc && !zc.desktop) return startRemoteSession(c, ex);
+  if (isLocalExecutor(c) && zc.kind !== 'zcode' && (!zc.desktop || zc.down)) throw httpError(503, zc.error || `${zc.kind} 桌面未连接，请先启动对应桌面再派发。`);
   const desktop = zc.desktop, native = !!desktop;
   const previous = { sessionId: c.sessionId, sessionDir: c.sessionDir, nativeSession: c.nativeSession, status: c.status, flag: c.flag, dispatchedAt: c.dispatchedAt, wpFed: c.wpFed,
     pendingAction: c.pendingAction, verdictRevision: c.verdictRevision, solveMs: c.solveMs, solveStartedAt: c.solveStartedAt, remoteSession: c.remoteSession, approval: c.approval, approvalSentAt: c.approval?.sentAt, flaggedAt: c.flaggedAt };
@@ -173,7 +178,7 @@ async function startSession(c) {
     if (ex !== zc) { if (artifactPulls.has(c.id)) await artifactPulls.get(c.id); await ex.prepareWorkspace(c); }
     if (native && (zc.desktop !== desktop || zc.down)) throw httpError(409, '桌面连接已改变，本次消息尚未发送，请重新派发。', { code: zc.down ? 'PROC_DOWN' : undefined });
     // Like the desktop's own creation, carry the initial model and mode so the snapshot usually needs no setter round trips.
-    const initial = native ? { model: modelSelection(m), thoughtLevel: m.reasoningLevel || 'high', mode: c.mode || 'yolo' } : {};
+    const initial = native ? { model: modelSelection(m), thoughtLevel: m.reasoningLevel || 'high', mode: requestMode(c), title: c.title } : {};
     assertPrepared(c);
     const r = await zc.req('session/create', { workspace, ...initial }, 30000);
     if (r.error) throw Object.assign(new Error('session/create: ' + (r.error.message || r.error.code)), { code: r.error.code });
@@ -183,7 +188,7 @@ async function startSession(c) {
     if (!unchanged()) throw httpError(409, '原会话已出现新回合，取消重新派发');
     const [, applied] = await Promise.all([
       zc.subscribe(sid),
-      configureSession(sid, m, c.mode, unchanged, native ? r.result?.settings : undefined),
+      configureSession(sid, m, requestMode(c), unchanged, native ? r.result?.settings : undefined, zc),
     ]);
 
     if (!unchanged()) throw httpError(409, '原会话已出现新回合，取消重新派发');
@@ -518,7 +523,8 @@ async function feedRemote(c, ex, text, options = {}) {
 
 function assertDispatchable(c) {
   if (c.archived) throw httpError(409, '题目已归档，请恢复后再派发');
-  if (nativeRecoveries || zc.connecting) throw httpError(503, '正在恢复桌面会话，请稍后派发。');
+  const client = desktopClientFor(c);
+  if (nativeRecoveries || client.connecting) throw httpError(503, '正在恢复桌面会话，请稍后派发。');
 }
 async function dispatchChallenge(c, force) {
   assertDispatchable(c);
@@ -562,6 +568,7 @@ function markSessionDead(c) {
 }
 
 async function feedChallenge(c, text, options = {}) {
+  const zc = desktopClientFor(c);
   if (!options.purpose || options.purpose === 'solve') assertPrepared(c);
   if (typeof text === 'string') text = text.toWellFormed(); // 同 renderPrompt:不把半个表情发给模型
   if (c.archived) throw httpError(409, '题目已归档，请恢复后再续喂');
@@ -569,7 +576,7 @@ async function feedChallenge(c, text, options = {}) {
   if (hasPendingUploads(c)) throw httpError(409, '附件仍在上传，请上传完成后续喂');
   if (!c.sessionId) throw { status: 409, message: '尚未派发过' };
   if (c.remoteSession?.native && (!zc.desktop || zc.down)) throw httpError(503, '原生桌面连接不可用，请恢复连接后继续');
-  if (c.status === 'interrupted' && !zc.desktop && !(executorIdOf(c) !== 'local' && c.remoteSession?.id))
+  if (c.status === 'interrupted' && !zc.desktop && !(executorIdOf(c) !== 'local' && !isLocalExecutor(c) && c.remoteSession?.id))
     throw { status: 409, message: '原会话已中断，请重新派发' };
   if (c.status === 'draft' || c.status === 'queued') throw { status: 409, message: '卡片未在会话中' };
   const ex = resolveExecutor(c);
@@ -595,7 +602,7 @@ async function feedChallenge(c, text, options = {}) {
   // Warm local sessions skip the status read: runtime admission rejects concurrent prompts itself,
   // and the inline selection keeps the card's model like the desktop composer does.
   let warm = native && ex === zc && !s.connectionLost && cached?.desktop === zc.desktop && cached.key === modelKey(model)
-    && cached.mode === (c.mode || 'yolo') && !!zc.desktop.subscribed?.has(sid);
+    && cached.mode === requestMode(c) && !!zc.desktop.subscribed?.has(sid);
   const prepare = async () => {
     let settings;
     if (zc.desktop) {
@@ -617,7 +624,7 @@ async function feedChallenge(c, text, options = {}) {
       settings = response.result?.settings;
     }
     if (sameTurn() && s.turnOpen) {
-      const applied = await configureSession(sid, model, c.mode, () => sameTurn() && s.turnOpen, settings);
+      const applied = await configureSession(sid, model, requestMode(c), () => sameTurn() && s.turnOpen, settings, zc);
       if (native && sameTurn()) s.nativeSettings = applied;
     }
   };
@@ -716,7 +723,7 @@ async function stopChallenge(c, note) {
     if (dropped?.action.status !== 'pending' || challengeById(c.id) !== c || c.sessionId !== dropped.action.sessionId || c.pendingAction || c.verdictRevision !== revision) return;
     dropped.action.revision = revision; c.pendingAction = dropped.action; c.wpFed = dropped.wpFed;
   };
-  if (executorIdOf(c) !== 'local' && !c.remoteSession?.native) { // Headless SSH owns a separate process group.
+  if (!isLocalExecutor(c) && !c.remoteSession?.native) { // Headless SSH owns a separate process group.
     const ex = remoteExecutors.get(executorIdOf(c));
     stopping.add(c.id);
     try {
@@ -731,6 +738,7 @@ async function stopChallenge(c, note) {
     } finally { stopping.delete(c.id); pump(); }
     return;
   }
+  const zc = desktopClientFor(c);
   stopping.add(c.id);
   const sid = c.sessionId, generation = sessions.get(sid)?.turnGeneration || 0;
   try {
@@ -763,7 +771,7 @@ async function stopChallenge(c, note) {
 function reconcileRemote() {
   for (const c of store.challenges) {
     if (c.remoteSession?.native) continue;
-    if (executorIdOf(c) === 'local' || remoteExecutors.get(executorIdOf(c))?.runs.has(c.id) || starting.has(c.id)) continue;
+    if (isLocalExecutor(c) || remoteExecutors.get(executorIdOf(c))?.runs.has(c.id) || starting.has(c.id)) continue;
     if (c.status === 'queued' && executionPauseReason(c)) {
       const qi = queue.indexOf(c.id); if (qi >= 0) queue.splice(qi, 1);
       setStatus(c, queuedReturnStatus(c), 'unqueued', '自建 SSH Claude/Codex 已暂停');

@@ -1,8 +1,9 @@
 'use strict';
 // 启动对账、断线恢复、卡住回合校正
 // --- 启动对账与自愈 ---
-async function reconcile() {
-  log('[reconcile] 开始对账', store.challenges.filter(c => c.sessionId).length, '张有会话的卡片');
+async function reconcile(client = zc) {
+  const zc = client;
+  log('[reconcile] 开始对账', client.kind, store.challenges.filter(c => c.sessionId && ownsNativeSession(client, c)).length, '张有会话的卡片');
   for (const c of store.challenges) {
     if (c.status === 'running' && !c.sessionId && !starting.has(c.id)) setStatus(c, 'draft', 'dispatch-failed', '启动时会话初始化未完成，请重新派发');
   }
@@ -10,12 +11,12 @@ async function reconcile() {
   // (重启必杀孤儿 app-server,全会话皆死,若纳入对账会把已解出的题回退成「已中断」)
   // 远程执行器的回合进程随控制台退出而死亡(ssh 子进程被杀,远程 CLI 收 SIGHUP):
   // 重启时运行中的回合标 interrupted(已验旗保留 solved);远程引擎支持 resume,续喂即可带着上下文恢复
-  reconcileRemote();
+  if (client.kind === 'zcode') reconcileRemote();
   if (zc.desktop) {
     nativeRecoveries++;
     try {
     for (const c of store.challenges) if (c.status === 'queued' && !queue.includes(c.id)) queue.push(c.id);
-    const jobs = store.challenges.filter(c => c.sessionId && (executorIdOf(c) === 'local' || c.remoteSession?.native)
+    const jobs = store.challenges.filter(c => c.sessionId && ownsNativeSession(client, c)
       && c.status !== 'draft' && !starting.has(c.id)
       && (!c.archived || c.status === 'running' || c.status === 'queued' || (!c.pendingAction?.completedAt && c.pendingAction?.sessionId === c.sessionId && c.pendingAction?.revision === c.verdictRevision && ['sending', 'sent', 'uncertain'].includes(c.pendingAction?.status))));
     // 在跑、排队和有后续指令在途的卡片先对账:历史题再多,也不让活着的回合排在它们后面等恢复跟踪
@@ -153,22 +154,23 @@ async function checkStaleRunning() {
     const c = cards[next++];
     const s = sessions.get(c.sessionId);
     if (c.status !== 'running' && !(['solved', 'review'].includes(c.status) && s?.turnOpen)) continue;
-    if (executorIdOf(c) !== 'local' && !c.remoteSession?.native) continue; // Headless process close is authoritative.
+    if (!isLocalExecutor(c) && !c.remoteSession?.native) continue; // Headless process close is authoritative.
     if (starting.has(c.id) || stopping.has(c.id)) continue;
     if (s && now() - s.seenEventAt <= 120000) continue;
     if (c._reconciledAt && now() - c._reconciledAt <= 120000) continue;
     if (challengeById(c.id) !== c) continue;
     if (s?.turnOpen) {
       if (s.checkingStale) continue;
+      const client = desktopClientFor(c);
       const sid = c.sessionId, generation = s.turnGeneration, eventCount = s.eventCount;
       const stillCurrent = () => challengeById(c.id) === c && c.sessionId === sid && sessions.get(sid) === s
         && s.turnGeneration === generation && s.eventCount === eventCount && s.turnOpen && ['running', 'solved', 'review'].includes(c.status)
         && !starting.has(c.id) && !stopping.has(c.id);
       s.checkingStale = true;
       // Silence is normal during long tools; only the CLI can confirm a missing completion.
-      const read = policy => zc.req('session/read', { sessionId: sid, contentProfile: 'index', messageLimit: 1, ...policy }, 10000);
+      const read = policy => client.req('session/read', { sessionId: sid, contentProfile: 'index', messageLimit: 1, ...policy }, 10000);
       // The cheap poll must not start a runtime; a refusal is confirmed with the normal policy before declaring the session dead.
-      await read(zc.desktop ? { runtimePolicy: 'existing-only' } : {}).then(r => r.error && zc.desktop ? read({}) : r).then(r => {
+      await read(client.desktop ? { runtimePolicy: 'existing-only' } : {}).then(r => r.error && client.desktop ? read({}) : r).then(r => {
         if (r.error) throw r.error;
         if (!stillCurrent()) return;
         delete s.connectionLost; // The session answered: a recovery that failed earlier no longer blocks stop or timing.
@@ -185,7 +187,7 @@ async function checkStaleRunning() {
         if (isDeadSessionError(e, 'session/read')) { markSessionDead(c); pump(); }
         // 状态读不出来(远程项目断开、桌面繁忙)同样提醒:否则这张卡一直「运行中」,既没有输出也没有任何提示
         // 桌面整个断开时不逐卡提醒:顶部状态栏已经在报连接问题
-        else if (!zc.down && now() - s.seenEventAt > STALL_SILENT_MS) setStall(c, s, 'silent');
+        else if (!client.down && now() - s.seenEventAt > STALL_SILENT_MS) setStall(c, s, 'silent');
       }).finally(() => { s.checkingStale = false; });
     } else {
       c._reconciledAt = 0;

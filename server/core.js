@@ -226,7 +226,7 @@ const store = {
       c.tasksRoot ||= TASKS_DIR;
       c.workspace ||= path.dirname(c.tasksRoot);
       // Existing local sessions are adopted by the native desktop; preserve history even before reconnecting.
-      if (c.sessionId && c.nativeSession == null && ((!c.executor || c.executor === 'local') || c.remoteSession?.native)) c.nativeSession = true;
+      if (c.sessionId && c.nativeSession == null && (isLocalExecutor(c) || c.remoteSession?.native)) c.nativeSession = true;
       restoreWorkflow(c);
     }
     // Preserve an unavailable remote route and its session; dispatch must fail closed.
@@ -267,7 +267,10 @@ const store = {
   },
 };
 
-const requestModel = c => store.config.demo?.enabled ? store.config.defaultModel : c.model || store.config.defaultModel;
+const requestModel = c => c.executor === 'antigravity' ? c.model || { providerId: 'antigravity', modelId: 'default' }
+  : c.executor === 'codex' ? c.model || { providerId: 'codex', modelId: 'default' }
+  : store.config.demo?.enabled ? store.config.defaultModel : c.model || store.config.defaultModel;
+const requestMode = c => c.executor === 'antigravity' ? 'desktop' : c.mode || 'yolo';
 
 const boardById = id => store.boards.find(b => b.id === id);
 const challengeById = id => store.challenges.find(c => c.id === id);

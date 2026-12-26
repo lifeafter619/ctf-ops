@@ -148,7 +148,7 @@ route('PUT', /^\/api\/config$/, async (req, res) => {
   if (body.autoWriteup !== undefined) { if (typeof body.autoWriteup !== 'boolean') throw httpError(400, 'autoWriteup 必须为布尔值'); cfg.autoWriteup = body.autoWriteup; }
   if (body.executors !== undefined) {
     cfg.executors = validateExecutors(body.executors);
-    for (const c of store.challenges) if (executorIdOf(c) !== 'local' && !cfg.executors.some(e => e.id === c.executor))
+    for (const c of store.challenges) if (!isLocalExecutor(c) && !cfg.executors.some(e => e.id === c.executor))
       throw httpError(409, `执行器仍被题目「${c.title}」使用，请先明确调整题目归属`);
   }
   if (body.dispatchRouting !== undefined) {
@@ -157,7 +157,7 @@ route('PUT', /^\/api\/config$/, async (req, res) => {
   if (body.dispatchRouting !== undefined || body.executors !== undefined) {
     for (const rule of [cfg.dispatchRouting, ...Object.values(cfg.dispatchRouting.contests)]) {
       for (const id of [rule.default, ...Object.values(rule.byBoard)].filter(Boolean))
-        if (id !== 'local' && !cfg.executors.some(e => e.id === id)) throw httpError(400, '派发规则引用未配置的执行器');
+        if (!isLocalExecutorId(id) && !cfg.executors.some(e => e.id === id)) throw httpError(400, '派发规则引用未配置的执行器');
       if (Object.keys(rule.byBoard).some(id => !boardById(id))) throw httpError(400, '派发规则引用不存在的题型');
     }
   }
@@ -309,46 +309,59 @@ route('POST', /^\/api\/mcp\/install$/, async (req, res) => {
 // --- 渠道/模型清单(读 provider_config.json,不含密钥) ---
 route('GET', /^\/api\/models$/, async (req, res) => {
   try {
-    if (zc.desktop && !zc.down) {
-      const native = await zc.desktop.models({ workspacePath: store.config.workspace });
-      if (native.error) throw new Error(native.error.message);
-      const providers = (native.result?.providers || []).map(p => ({
-        providerId: p.providerId, providerName: p.providerName || p.name || p.providerId,
-        models: (p.models || []).map(m => typeof m === 'string' ? m : m.modelId),
-        modelNames: Object.fromEntries((p.models || []).filter(m => typeof m === 'object').map(m => [m.modelId, m.modelName || m.name || m.modelId])),
-        reasoningLevels: Object.fromEntries((p.models || []).filter(m => typeof m === 'object').map(m => [m.modelId, m.config?.optionSpecs?.reasoningLevel?.values || []])),
+    const connected = [zc, cx, ag].filter(client => client.desktop && !client.down);
+    const providers = [];
+    const errors = [];
+    if (connected.length) {
+      const results = await Promise.allSettled(connected.map(async client => {
+        const native = await client.desktop.models({ workspacePath: store.config.workspace });
+        if (native.error) throw new Error(native.error.message);
+        return (native.result?.providers || []).map(p => ({
+          providerId: p.providerId, providerName: p.providerName || p.name || p.providerId,
+          models: (p.models || []).map(m => typeof m === 'string' ? m : m.modelId),
+          modelNames: Object.fromEntries((p.models || []).filter(m => typeof m === 'object').map(m => [m.modelId, m.modelName || m.name || m.modelId])),
+          reasoningLevels: Object.fromEntries((p.models || []).filter(m => typeof m === 'object').map(m => [m.modelId, m.config?.optionSpecs?.reasoningLevel?.values || []])),
+        }));
       }));
-      return json(res, 200, { providers });
-    }
-    const raw = JSON.parse(fs.readFileSync(PROVIDER_CONFIG, 'utf8'));
-    const cfgAll = raw.config || raw;
-    const order = cfgAll.providerOrder || [];
-    const ruleEntries = [];
-    const rules = cfgAll.providerConfigRules || {};
-    for (const v of Object.values(rules)) {
-      if (v && typeof v === 'object' && (v.providerId !== undefined)) ruleEntries.push(v);
-      else for (const v2 of Object.values(v || {})) if (v2 && v2.providerId !== undefined) ruleEntries.push(v2);
-    }
-    const byId = new Map();
-    const names = new Map();
-    for (const r of ruleEntries) {
-      const models = new Set((r.config && r.config.personalModelIds) || []);
-      byId.set(r.providerId, models);
-      names.set(r.providerId, r.providerName || r.displayName || r.name || r.providerId);
-    }
-    for (const r of Object.values((cfgAll.modelConfigRules || {}).providerModelRules || {})) {
-      if (r && r.providerId && r.modelId) {
-        if (!byId.has(r.providerId)) byId.set(r.providerId, new Set());
-        byId.get(r.providerId).add(r.modelId);
+      for (const r of results) {
+        if (r.status === 'fulfilled') providers.push(...r.value);
+        else errors.push(r.reason?.message || String(r.reason));
       }
     }
-    const out = [];
-    const pushProvider = pid => {
-      if (out.some(x => x.providerId === pid)) return;
-      out.push({ providerId: pid, providerName: names.get(pid) || pid, models: [...(byId.get(pid) || [])].sort() });
-    };
-    for (const pid of order) pushProvider(pid);
-    for (const pid of byId.keys()) pushProvider(pid);
-    json(res, 200, { providers: out.filter(p => p.models.length || p.providerId === 'zai-api') });
+    if (!zc.desktop || zc.down) {
+      try {
+        const raw = JSON.parse(fs.readFileSync(PROVIDER_CONFIG, 'utf8'));
+        const cfgAll = raw.config || raw;
+        const order = cfgAll.providerOrder || [];
+        const ruleEntries = [];
+        const rules = cfgAll.providerConfigRules || {};
+        for (const v of Object.values(rules)) {
+          if (v && typeof v === 'object' && (v.providerId !== undefined)) ruleEntries.push(v);
+          else for (const v2 of Object.values(v || {})) if (v2 && v2.providerId !== undefined) ruleEntries.push(v2);
+        }
+        const byId = new Map();
+        const names = new Map();
+        for (const r of ruleEntries) {
+          const models = new Set((r.config && r.config.personalModelIds) || []);
+          byId.set(r.providerId, models);
+          names.set(r.providerId, r.providerName || r.displayName || r.name || r.providerId);
+        }
+        for (const r of Object.values((cfgAll.modelConfigRules || {}).providerModelRules || {})) {
+          if (r && r.providerId && r.modelId) {
+            if (!byId.has(r.providerId)) byId.set(r.providerId, new Set());
+            byId.get(r.providerId).add(r.modelId);
+          }
+        }
+        const out = [];
+        const pushProvider = pid => {
+          if (out.some(x => x.providerId === pid)) return;
+          out.push({ providerId: pid, providerName: names.get(pid) || pid, models: [...(byId.get(pid) || [])].sort() });
+        };
+        for (const pid of order) pushProvider(pid);
+        for (const pid of byId.keys()) pushProvider(pid);
+        providers.push(...out.filter(p => p.models.length || p.providerId === 'zai-api'));
+      } catch (e) { if (!providers.length) errors.push(e.message); }
+    }
+    json(res, 200, { providers, ...(errors.length ? { error: errors.join('; ') } : {}) });
   } catch (e) { json(res, 200, { providers: [], error: e.message }); }
 });

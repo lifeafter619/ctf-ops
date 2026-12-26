@@ -3,9 +3,12 @@ const { randomUUID } = require('node:crypto');
 
 // Keep dispatch inside the desktop host, which owns both the live UI and account providers.
 class DesktopClient {
-  constructor({ port = 9231, onNotification = () => {}, onClose = () => {} } = {}) {
+  constructor({ port = 9231, onNotification = () => {}, onClose = () => {},
+    targetMatches = t => t.type === 'page' && /^file:/i.test(t.url) && /(?:app\.asar|Zcode).*renderer/i.test(t.url),
+    installBridge = installDesktopBridge } = {}) {
     if (!Number.isInteger(port) || port < 1024 || port > 65535) throw new Error('Invalid desktop port');
     this.port = port; this.onNotification = onNotification; this.onClose = onClose;
+    this.targetMatches = targetMatches; this.installBridge = installBridge;
     this.pending = new Map(); this.workspaces = new Map(); this.aliases = new Map(); this.subscribed = new Set(); this.serial = 0;
     this.binding = 'ctfOps_' + randomUUID().replaceAll('-', '');
   }
@@ -13,8 +16,10 @@ class DesktopClient {
     const response = await fetch(`http://127.0.0.1:${this.port}/json/list`, { signal: AbortSignal.timeout(3000) });
     if (!response.ok) throw new Error('zcode desktop debugger is unavailable');
     const targets = await response.json();
-    const target = targets.find(t => t.type === 'page' && /^file:/i.test(t.url) && /(?:app\.asar|Zcode).*renderer/i.test(t.url));
-    if (!target) throw new Error('zcode desktop window is not ready');
+    const matching = targets.filter(this.targetMatches);
+    if (matching.length > 1) throw new Error('Multiple matching desktop windows; cannot choose an account safely');
+    const target = matching[0];
+    if (!target) throw new Error('Desktop window is not ready');
     const url = new URL(target.webSocketDebuggerUrl);
     if (url.protocol !== 'ws:' || !['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname)) throw new Error('Desktop debugger must be local');
     this.socket = new WebSocket(url);
@@ -31,7 +36,7 @@ class DesktopClient {
     });
     await this.call('Runtime.enable');
     await this.call('Runtime.addBinding', { name: this.binding });
-    await this.evaluate(`(${installDesktopBridge.toString()})(${JSON.stringify(this.binding)})`);
+    await this.evaluate(`(${this.installBridge.toString()})(${JSON.stringify(this.binding)})`);
     this.startHeartbeat();
     return this;
   }

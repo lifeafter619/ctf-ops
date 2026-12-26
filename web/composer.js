@@ -17,7 +17,11 @@ function syncProjectDestination() {
     ? `远程解题目录：${remote.remoteRoot.replace(/\/+$/, '')}/tasks\n附件本机留存：${localTasks}`
     : `本机题目目录：${localTasks}`;
 }
-composer.querySelector('[name=executor]').onchange = syncProjectDestination;
+composer.querySelector('[name=executor]').onchange = () => {
+  syncProjectDestination();
+  const b = composerBoard();
+  if (b) syncQuickConfig(composer, b);
+};
 // 粘贴推进到下一个空栏;回车推进到紧邻下一栏;最后一栏之后落到附件区
 function nextEntryTarget(from, emptyOnly) {
   const list = entryFields(), rest = list.slice(list.indexOf(from) + 1);
@@ -80,12 +84,18 @@ function syncQuickConfig(f, b) {
   if (f._submitting) return;
   syncComposerLinux(b);
   const variants = ST.variants[b.id] || [];
-  const demo = ST.config.demo?.enabled, displayModels = ST.config.demo?.models || [];
+  const ex = f.querySelector('[name=executor]').value || 'local';
+  const antigravity = ex === 'antigravity', codex = ex === 'codex';
+  const demo = !antigravity && !codex && ST.config.demo?.enabled, displayModels = ST.config.demo?.models || [];
+  const providers = MODELS.filter(p => antigravity ? p.providerId === 'antigravity' : codex ? p.providerId === 'codex' : !['antigravity', 'codex'].includes(p.providerId));
+  const defaultLabel = antigravity ? 'Antigravity · 桌面默认模型'
+    : codex ? 'Codex · 默认模型'
+    : '跟随默认' + (demo ? '' : ' · ' + esc(ST.config.defaultModel?.modelId || '未配置'));
   const options = {
     variant: variants.length ? variants.map(v => `<option value="${esc(v.id)}">${esc(v.name)}</option>`).join('') : '<option value="">默认解题</option>',
-    qmodel: `<option value="">跟随默认${demo ? '' : ' · ' + esc(ST.config.defaultModel?.modelId || '未配置')}</option>` + (demo
+    qmodel: `<option value="">${defaultLabel}</option>` + (demo
       ? displayModels.map((item, i) => `<option value="${esc(JSON.stringify(demoModelSelection(item, i)))}">${esc(demoModelLabel(item))}</option>`).join('')
-      : MODELS.flatMap(p => p.models.map(m => {
+      : providers.flatMap(p => p.models.map(m => {
         const model = modelWithReasoning({ providerId: p.providerId, modelId: m }, ST.config.defaultModel?.reasoningLevel || 'high');
         return `<option value="${esc(JSON.stringify(model))}">${esc(p.providerName || p.providerId)} · ${esc(p.modelNames?.[m] || m)}</option>`;
       })).join('')),
@@ -95,10 +105,11 @@ function syncQuickConfig(f, b) {
     if (select.dataset.options === html) continue;
     const previous = select.value, label = select.selectedOptions[0]?.textContent;
     const demoAlias = name === 'qmodel' && previous && JSON.parse(previous).providerId?.startsWith('demo:');
-    // 切换题型时变体随板块重置;同板块的列表刷新(或模型列表)保留已选值
-    const keep = name === 'qmodel' || select.dataset.bid === b.id;
-    select.innerHTML = html; select.dataset.options = html; select.dataset.bid = b.id;
-    if (name === 'qmodel' && demo) select.value = '';
+    const exChanged = name === 'qmodel' && select.dataset.ex !== ex;
+    // 切换题型时变体随板块重置;切换执行器时模型随执行器重置;同板块/同执行器的列表刷新保留已选值
+    const keep = name === 'qmodel' ? !exChanged : select.dataset.bid === b.id;
+    select.innerHTML = html; select.dataset.options = html; select.dataset.bid = b.id; select.dataset.ex = ex;
+    if (name === 'qmodel' && (demo || exChanged)) select.value = '';
     else if ([...select.options].some(option => option.value === previous)) select.value = previous;
     else if (previous && keep && !demoAlias) { const option = new Option(label, previous); select.add(option); select.value = previous; }
   }
@@ -176,17 +187,19 @@ async function qSubmit(f, b, start = false) {
   try {
     const model = f.querySelector('[name=qmodel]').value;
     const variant = f.querySelector('[name=variant]').value;
+    const ex = f.querySelector('[name=executor]').value || 'local';
+    const demo = !['antigravity', 'codex'].includes(ex) && ST.config.demo?.enabled;
     let selectedModel = model ? JSON.parse(model) : null;
-    if (ST.config.demo?.enabled) selectedModel = cid ? f._submittedFields?.model ?? null : null;
+    if (demo) selectedModel = cid ? f._submittedFields?.model ?? null : null;
     else if (selectedModel?.providerId?.startsWith('demo:')) selectedModel = null;
-    const fields = { boardId: b.id, title, desc, url, extra, linuxHostIds: f.querySelector('.linux-selection')._value ?? null, executor: f.querySelector('[name=executor]').value,
+    const fields = { boardId: b.id, title, desc, url, extra, linuxHostIds: f.querySelector('.linux-selection')._value ?? null, executor: ex,
       contest: f.querySelector('[name=contest]').value.trim(),
       variantId: variant === ST.variants[b.id]?.[0]?.id ? null : variant || null,
       model: selectedModel };
     if (!cid) {
       const created = await api('POST', '/api/challenges', fields);
       cid = created.challenge.id; f._createdChallenge = cid;
-      if (ST.config.demo?.enabled && model) demoModelSelections.set(cid, JSON.parse(model));
+      if (demo && model) demoModelSelections.set(cid, JSON.parse(model));
       if (created.dirWarning) toast(created.dirWarning, 'err');
       if (fields.model || fields.variantId) await api('PUT', '/api/challenges/' + cid, { model: fields.model, variantId: fields.variantId });
     }

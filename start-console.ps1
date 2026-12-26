@@ -101,6 +101,12 @@ try {
     if ($CheckOnly) {
         Write-Host "Node.js: $nodeVersion"
         Write-Host "zcode: $desktopExe"
+        $codexCmd = Get-Command codex -ErrorAction SilentlyContinue
+        Write-Host ('codex: ' + $(if ($codexCmd) { $codexCmd.Source } else { 'not found (optional)' }))
+        $agExe = Join-Path $env:LOCALAPPDATA 'Programs\antigravity\Antigravity.exe'
+        $agPortFile = Join-Path $env:APPDATA 'Antigravity\DevToolsActivePort'
+        $agPort = if (Test-Path -LiteralPath $agPortFile -PathType Leaf) { (Get-Content -LiteralPath $agPortFile -TotalCount 1 -ErrorAction SilentlyContinue).Trim() } else { '' }
+        Write-Host ('antigravity: ' + $(if (Test-Path -LiteralPath $agExe -PathType Leaf) { "$agExe" + $(if ($agPort) { " (CDP port $agPort)" } else { ' (no active CDP port file)' }) } else { 'not found (optional)' }))
         Write-Host ('SSH: ' + $(if (Get-Command ssh -CommandType Application -ErrorAction SilentlyContinue) { 'available' } else { 'not installed (optional)' }))
         Write-Host '安装路径检查通过；未启动桌面或控制台，未验证登录、模型与桌面协议。'
         exit 0

@@ -433,12 +433,13 @@ async function renderDispTab(body) {
 function renderConnTab(body) {
   const cfg = { ...ST.config, executors: ST.config.savedExecutors || ST.config.executors };
   const diagnostics = el('div', 'sec');
-  diagnostics.innerHTML = '<div class="sec-t">派发检查 <span class="hint rt">不会真的发题</span></div><div name="checks" role="status" aria-live="polite"></div><div class="hint">核对 zcode 桌面是否连上、默认模型和推理等级是否可用；远程机器另查 SSH 是否连得上。</div>';
+  diagnostics.innerHTML = '<div class="sec-t">派发检查 <span class="hint rt">不会真的发题</span></div><div name="checks" role="status" aria-live="polite"></div><div class="hint">分别核对 ZCode、Codex App、Antigravity 的连接和模型。三个桌面共用 local-ctf 目录；远程机器另查 SSH 是否连得上。Antigravity 权限跟随桌面设置。</div>';
   const showChecks = () => {
     diagnostics.querySelector('[name=checks]').replaceChildren(...(ST.executors || []).map(ex => {
       const check = ex.readiness;
+      const isDown = ex.connected === false;
       const message = ex.restartRequired ? '配置已保存，请重启控制台后重新检查'
-        : !ST.serverOk ? readableError(ST.serverError || 'zcode 桌面未连接，请恢复连接后重新检查')
+        : isDown ? readableError(ex.error || check?.msg || '桌面未连接，请启动对应应用后重新检查')
         : `${check?.pending ? '远程项目连接中，正在自动重试' : check ? check.ok && ex.ok !== false ? '设置已核对' : '无法派发' : '尚未检查'}${check?.msg ? ' · ' + readableError(check.msg) : ''}`;
       return el('p', '', esc(`${ex.name || ex.id}：${message}`));
     }));

@@ -227,7 +227,7 @@ const PUSH_PROPS = {
   attachments: { type: 'array', items: { type: 'string' }, description: '附件：本机绝对路径，或 http(s) 下载链接（由本服务下载后转存到题目录）' },
   attachmentHeaders: { type: 'object', description: '下载附件链接时附带的请求头，如 {"Cookie": "session=..."}；平台附件需要登录时使用', additionalProperties: { type: 'string' } },
   extra: { type: 'object', description: '板块自定义字段（key 见 get_status 的 boards[].fields）', additionalProperties: { type: 'string' } },
-  executor: { type: 'string', description: '执行器 id，默认 local；可用值见 get_status' },
+  executor: { type: 'string', description: '执行器 id：local（本机 ZCode）/ codex（本机 Codex App）/ antigravity（本机 Antigravity）或远程执行器 id，可用值见 get_status' },
   linuxHostIds: { type: ['array', 'null'], items: { type: 'string' }, description: '本题 Linux 主机 ID；null/不传继承题型及全局默认，[] 不使用 Linux。可用 ID 见 get_config 的 linux.hosts' },
   attachmentLinks: { type: 'array', items: { type: 'object', properties: { name: { type: 'string' }, url: { type: 'string' } }, required: ['url'] }, description: 'Original attachment links retained for human download; no automatic fetch' },
   preparation: { type: 'object', description: '材料/靶机需求：materials unknown/none/required/ready，target {kind: unknown/none/static/dynamic,state: unknown/stopped/starting/running/expired,expiresAt?,instanceId?}；重建靶机时更换 instanceId，必须由操作员在控制台审批后开跑' },

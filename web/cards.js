@@ -173,9 +173,13 @@ function buildCard(c) {
   project.querySelector('[name=eng]').onchange = e => saveField(c, { engine: e.target.value });
   // 模型下拉懒加载:点开/聚焦时才填完整列表,平时只有当前项
   const cmodel = disp.querySelector('[name=cmodel]');
-  const fillOnUse = () => fillModelSelect(cmodel, ST.config.demo?.enabled
-    ? demoModelSelections.get(c.id) || (ST.config.demo.models?.length ? demoModelSelection(ST.config.demo.models[0], 0) : null)
-    : editedValue(c, 'model', c.model));
+  const fillOnUse = () => {
+    const curEx = editedValue(c, 'executor', c.executor || 'local');
+    const useDemo = !['antigravity', 'codex'].includes(curEx) && ST.config.demo?.enabled;
+    fillModelSelect(cmodel, useDemo
+      ? demoModelSelections.get(c.id) || (ST.config.demo.models?.length ? demoModelSelection(ST.config.demo.models[0], 0) : null)
+      : editedValue(c, 'model', c.model), curEx);
+  };
   cmodel.addEventListener('focus', fillOnUse); cmodel.addEventListener('mousedown', fillOnUse);
   cmodel.onchange = () => saveModelOverride(c, card);
   detail.querySelector('[name=mr]').onchange = () => saveModelOverride(c, card);
@@ -293,7 +297,7 @@ async function writeField(c, patch, submitted) {
     if (keys.has('title')) { keys.add('dir'); keys.add('sessionDir'); keys.add('attachments'); keys.add('projectPath'); }
     if (keys.has('boardId')) keys.add('variantId');
     if (keys.has('executor') || keys.has('engine'))
-      for (const key of ['engine', 'status', 'sessionId', 'remoteSession', 'flag', 'wpFed', 'executionPaused', 'projectPath']) keys.add(key);
+      for (const key of ['engine', 'model', 'mode', 'status', 'sessionId', 'remoteSession', 'flag', 'wpFed', 'executionPaused', 'projectPath']) keys.add(key);
     for (const key of keys) edits.set(key, { revision, value: c[key] });
     savedEdits.set(c.id, edits);
     const drafts = unsavedEdits.get(c.id);
@@ -305,7 +309,8 @@ async function writeField(c, patch, submitted) {
 }
 function saveModelOverride(c, card) {
   const value = card.querySelector('[name=cmodel]').value, reasoningLevel = card.querySelector('[name=mr]').value;
-  if (ST.config.demo?.enabled) {
+  const curEx = editedValue(c, 'executor', c.executor || 'local');
+  if (!['antigravity', 'codex'].includes(curEx) && ST.config.demo?.enabled) {
     const selection = value ? JSON.parse(value) : null;
     if (demoModelIndex(selection) >= 0) demoModelSelections.set(c.id, selection); else demoModelSelections.delete(c.id);
     syncCards(); return;
@@ -328,7 +333,7 @@ async function uploadFiles(c, files) {
         if (result?.duplicateOf) toast(`「${f.name}」与已上传的「${result.duplicateOf}」内容相同，清单已保留两份；确认无用可删除其一`, 'warn');
       } catch (e) { failed.push(f); toast(f.name + ' 上传失败: ' + e.message, 'err'); }
     }));
-    if (batch.length > failed.length) toast(`已上传 ${batch.length - failed.length} 个附件到「${c.title}」${c.executor && c.executor !== 'local' ? '，远端已校验' : ''}`, 'ok');
+    if (batch.length > failed.length) toast(`已上传 ${batch.length - failed.length} 个附件到「${c.title}」${c.executor && !['local', 'antigravity', 'codex'].includes(c.executor) ? '，远端已校验' : ''}`, 'ok');
     const retained = (failedUploads.get(c.id) || []).filter(file => !batch.includes(file)).concat(failed);
     if (retained.length && ST.challenges.includes(c)) failedUploads.set(c.id, retained); else failedUploads.delete(c.id);
   } finally {
@@ -371,9 +376,9 @@ async function doDispatch(c, reveal = true) {
     if (go) { go.disabled = false; refreshCardShell(c); }
   }
 }
-const continuationBlocked = c => (c.archived ? '题目已归档，请恢复后继续' : '') || c.executionPaused || ((!c.executor || c.executor === 'local') && c.sessionDir && c.sessionDir !== c.dir ? '题目录已改名，请重新派发' : '');
+const continuationBlocked = c => (c.archived ? '题目已归档，请恢复后继续' : '') || c.executionPaused || ((!c.executor || ['local', 'antigravity', 'codex'].includes(c.executor)) && c.sessionDir && c.sessionDir !== c.dir ? '题目录已改名，请重新派发' : '');
 const canFeed = c => !continuationBlocked(c) && !c.turnActive && !['draft', 'queued', 'running'].includes(c.status)
-  && (c.status !== 'interrupted' || !!(c.executor && c.executor !== 'local' && c.remoteSession?.id));
+  && (c.status !== 'interrupted' || !!(['local', 'antigravity', 'codex'].includes(c.executor) || (c.executor && c.remoteSession?.id)));
 // 运行中也能输入:发送 = 先中断当前回合,再在同一会话发新指令
 const canRedirect = c => !continuationBlocked(c) && isRunning(c) && !!c.sessionId;
 // 「换思路」固定指令:停止重计算 + 回退主假设 + 列备选路径(实战中 make_stego 卡 43 分钟,
@@ -554,12 +559,22 @@ function refreshCardShell(c) {
   updateBeat(c, card);
   const desc = detail.querySelector('[name=desc]');
   if (document.activeElement !== desc) desc.value = editedValue(c, 'desc', c.desc || '');
-  if (document.activeElement !== card.querySelector('[name=mode]')) card.querySelector('[name=mode]').value = editedValue(c, 'mode', c.mode || 'yolo');
+  const modeSel = card.querySelector('[name=mode]');
+  const curEx = editedValue(c, 'executor', c.executor || 'local');
+  const isAG = curEx === 'antigravity';
+  if (isAG) {
+    if (![...modeSel.options].some(o => o.value === 'desktop')) modeSel.add(new Option('跟随桌面设置', 'desktop'));
+    modeSel.value = 'desktop'; modeSel.disabled = true;
+  } else {
+    const deskOpt = [...modeSel.options].find(o => o.value === 'desktop');
+    if (deskOpt) deskOpt.remove();
+    modeSel.disabled = false;
+    if (document.activeElement !== modeSel) modeSel.value = editedValue(c, 'mode', c.mode === 'desktop' ? (ST.config.defaultMode || 'yolo') : (c.mode || 'yolo'));
+  }
   // 执行器/引擎选择(远程执行器配置变化时重建选项;回合/排队中禁用)
   const exSel = card.querySelector('[name=ex]'), engSel = card.querySelector('[name=eng]');
   const exCfgs = ST.config.executors || [];
-  const curEx = editedValue(c, 'executor', c.executor || 'local');
-  const unavailable = curEx !== 'local' && !exCfgs.some(e => e.id === curEx);
+  const unavailable = !['local', 'codex', 'antigravity'].includes(curEx) && !exCfgs.some(e => e.id === curEx);
   const exOptions = JSON.stringify([curEx, ...exCfgs.map(e => [e.id, e.engines])]);
   if (exSel.dataset.options !== exOptions) {
     exSel.dataset.options = exOptions;
@@ -681,7 +696,7 @@ function refreshCardShell(c) {
     uploadState.dataset.sig = uploadSig;
     uploadState.replaceChildren(); uploadState.hidden = !pendingUploads.has(c.id) && !c.uploadProgress && !c.pendingUploads?.length && !failed.length && !c.attachmentSyncError;
     if (c.uploadProgress) uploadState.textContent = uploadProgressText(c.uploadProgress);
-    else if (pendingUploads.has(c.id)) uploadState.textContent = c.executor && c.executor !== 'local' ? '正在上传并校验远端附件，请等待完成…' : '附件上传中，请等待全部完成…';
+    else if (pendingUploads.has(c.id)) uploadState.textContent = c.executor && !['local', 'antigravity', 'codex'].includes(c.executor) ? '正在上传并校验远端附件，请等待完成…' : '附件上传中，请等待全部完成…';
     else if (failed.length) {
       const retry = el('button', 'btn ghost', '重试上传'); retry.name = 'retry-upload';
       retry.onclick = () => uploadFiles(c, failedUploads.get(c.id));
@@ -732,7 +747,7 @@ function refreshCardShell(c) {
   stopBtn.style.display = (running || queued) ? '' : 'none';
   stopBtn.textContent = queued ? '取消排队' : '中断';
   stopBtn.title = queued ? '移出队列，恢复排队前状态' : '中断当前回合；会话保留，可继续续喂';
-  const interrupted = c.status === 'interrupted' && !(c.executor && c.executor !== 'local' && c.remoteSession?.id);
+  const interrupted = c.status === 'interrupted' && !(['local', 'antigravity', 'codex'].includes(c.executor) || (c.executor && c.remoteSession?.id));
   feedInp.disabled = (!card._feeding && !(canFeed(c) || canRedirect(c))) || attachmentsPending(c);
   feedInp.readOnly = !!card._feeding;
   feedInp.placeholder = card._feeding ? '发送中：' + card._feeding.slice(0, 60) : continuationBlocked(c) || (running ? `输入新指令，${shortcuts().feed} = 中断当前回合并发送` : queued ? '排队中…' : interrupted ? '会话已丢失 · 请重新派发' :
@@ -907,33 +922,48 @@ function modelName(m) {
 // 卡片平时只放当前模型一项:题数 × 模型数的 option 节点常驻 DOM 很浪费,点开时由 fillModelSelect 补全
 function fillModelControls(c, card) {
   const select = card.querySelector('[name=cmodel]'), mr = card.querySelector('[name=mr]');
+  const curEx = editedValue(c, 'executor', c.executor || 'local');
+  const isAG = curEx === 'antigravity', isCX = curEx === 'codex';
+  const useDemo = !isAG && !isCX && ST.config.demo?.enabled;
   const displayModels = ST.config.demo?.models || [];
-  const model = ST.config.demo?.enabled
+  const model = useDemo
     ? demoModelSelections.get(c.id) || (displayModels.length ? demoModelSelection(displayModels[0], 0) : null)
     : editedValue(c, 'model', c.model), value = modelKey(model);
+  const labelFor = m => m ? modelName(m) : isAG ? 'Antigravity · 桌面默认模型' : isCX ? 'Codex · 默认模型' : modelName(null);
   if (document.activeElement !== select) {
-    if (select.dataset.full !== String(modelsVersion)) {
-      if (select.dataset.value !== value || select.dataset.full || select.options[0]?.textContent !== modelName(model)) {
-        select.replaceChildren(new Option(modelName(model), value)); delete select.dataset.full;
+    if (select.dataset.full !== String(modelsVersion) || select.dataset.ex !== curEx) {
+      if (select.dataset.value !== value || select.dataset.full || select.dataset.ex !== curEx || select.options[0]?.textContent !== labelFor(model)) {
+        select.replaceChildren(new Option(labelFor(model), value)); delete select.dataset.full;
       }
-    } else if (![...select.options].some(option => option.value === value)) select.add(new Option(modelName(model), value));
-    if (select.dataset.full === String(modelsVersion) && select.options[0].textContent !== modelName(null)) select.options[0].textContent = modelName(null);
-    select.dataset.value = value; select.value = value;
-    select.title = ST.config.demo?.enabled ? '展示模型：' + modelName(model) + '（实际请求使用默认模型）'
-      : '派发和续喂使用的模型：' + modelName(model);
+    } else if (![...select.options].some(option => option.value === value)) select.add(new Option(labelFor(model), value));
+    if (select.dataset.full === String(modelsVersion) && select.options[0].textContent !== labelFor(null)) select.options[0].textContent = labelFor(null);
+    select.dataset.value = value; select.dataset.ex = curEx; select.value = value;
+    select.title = useDemo ? '展示模型：' + labelFor(model) + '（实际请求使用默认模型）'
+      : '派发和续喂使用的模型：' + labelFor(model);
   }
-  if (document.activeElement !== mr) fillReasoningSelect(mr, ST.config.demo?.enabled ? ST.config.defaultModel
-    : { ...(model || ST.config.defaultModel), reasoningLevel: model?.reasoningLevel || ST.config.defaultModel?.reasoningLevel || 'high' });
-  mr.disabled = ST.config.demo?.enabled || !model;
+  if (isAG) {
+    mr.hidden = true; mr.disabled = true;
+  } else {
+    mr.hidden = false;
+    if (document.activeElement !== mr) fillReasoningSelect(mr, useDemo ? ST.config.defaultModel
+      : { ...(model || ST.config.defaultModel), reasoningLevel: model?.reasoningLevel || ST.config.defaultModel?.reasoningLevel || 'high' });
+    mr.disabled = useDemo || !model;
+  }
 }
-function fillModelSelect(select, model) {
-  if (select.dataset.full === String(modelsVersion)) return;
-  const value = modelKey(model), options = [new Option(modelName(null), '')];
-  if (ST.config.demo?.enabled) for (const [index, item] of (ST.config.demo.models || []).entries())
+function fillModelSelect(select, model, executor = 'local') {
+  if (select.dataset.full === String(modelsVersion) && select.dataset.ex === executor) return;
+  const isAG = executor === 'antigravity', isCX = executor === 'codex';
+  const useDemo = !isAG && !isCX && ST.config.demo?.enabled;
+  const defaultLabel = isAG ? 'Antigravity · 桌面默认模型' : isCX ? 'Codex · 默认模型' : modelName(null);
+  const value = modelKey(model), options = [new Option(defaultLabel, '')];
+  if (useDemo) for (const [index, item] of (ST.config.demo.models || []).entries())
     options.push(new Option(demoModelLabel(item), modelKey(demoModelSelection(item, index))));
-  else for (const p of MODELS) for (const m of p.models)
-    options.push(new Option(`${p.providerName || p.providerId} · ${p.modelNames?.[m] || m}`, modelKey({ providerId: p.providerId, modelId: m })));
+  else {
+    const providers = MODELS.filter(p => isAG ? p.providerId === 'antigravity' : isCX ? p.providerId === 'codex' : !['antigravity', 'codex'].includes(p.providerId));
+    for (const p of providers) for (const m of p.models)
+      options.push(new Option(`${p.providerName || p.providerId} · ${p.modelNames?.[m] || m}`, modelKey({ providerId: p.providerId, modelId: m })));
+  }
   if (value && !options.some(option => option.value === value)) options.push(new Option(modelName(model), value));
-  select.replaceChildren(...options); select.value = value; select.dataset.full = String(modelsVersion);
+  select.replaceChildren(...options); select.value = value; select.dataset.full = String(modelsVersion); select.dataset.ex = executor;
 }
 

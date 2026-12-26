@@ -33,7 +33,7 @@ function markPreparationSent(c) {
 }
 function preparationRoute(c) {
   const id = executorIdOf(c);
-  return { id, engine: id === 'local' ? null : selectedRemoteEngine(c, executorConfig(id) || {}), linux: store.config.linux, rule: c.routeManual ? null : preparation.route(c, store.config.dispatchRouting), config: id === 'local' ? store.config.workspace : executorConfig(id), model: requestModel(c),
+  return { id, engine: isLocalExecutorId(id) ? null : selectedRemoteEngine(c, executorConfig(id) || {}), linux: store.config.linux, rule: c.routeManual ? null : preparation.route(c, store.config.dispatchRouting), config: isLocalExecutorId(id) ? store.config.workspace : executorConfig(id), model: requestModel(c),
     templates: [store.templates.global, (store.templates.byBoard[c.boardId] || []).find(v => v.id === c.variantId) || store.templates.byBoard[c.boardId]?.[0]] };
 }
 function preparationKey(c, phase) { return preparation.fingerprint(c, phase, preparationRoute(c)); }

@@ -54,7 +54,7 @@ function rememberFileHash(file, stat, sha256) {
 const PAUSED_REMOTE_ENGINES = new Set(['claude', 'codex']);
 const activeRemoteEngines = cfg => (cfg?.engines || []).filter(engine => !PAUSED_REMOTE_ENGINES.has(engine));
 const selectedRemoteEngine = (c, cfg) => c.engine || c.remoteSession?.engine || activeRemoteEngines(cfg)[0] || cfg?.engines[0];
-const executionPauseReason = c => executorIdOf(c) !== 'local' && PAUSED_REMOTE_ENGINES.has(selectedRemoteEngine(c, executorConfig(executorIdOf(c))))
+const executionPauseReason = c => !isLocalExecutor(c) && PAUSED_REMOTE_ENGINES.has(selectedRemoteEngine(c, executorConfig(executorIdOf(c))))
   ? '自建 SSH Claude/Codex 已暂停；历史记录保留，请选择本机 zcode 或远程 zcode 项目' : '';
 
 class RemoteCliExecutor {

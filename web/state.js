@@ -283,7 +283,10 @@ function droppedFiles(transfer) {
   return Array.from(transfer?.files || []);
 }
 function projectOptions() {
-  return '<option value="local">local-ctf（本机 zcode）</option>' + (ST.config.executors || []).map(e =>
-    `<option value="${esc(e.id)}">${esc(e.id)}（远程 ${esc(e.engines.join('/'))}）</option>`).join('');
+  return '<option value="local">local-ctf（本机 ZCode）</option>'
+    + '<option value="codex">local-ctf（本机 Codex App）</option>'
+    + '<option value="antigravity">local-ctf（本机 Antigravity）</option>'
+    + (ST.config.executors || []).map(e =>
+      `<option value="${esc(e.id)}">${esc(e.id)}（远程 ${esc(e.engines.join('/'))}）</option>`).join('');
 }
 
