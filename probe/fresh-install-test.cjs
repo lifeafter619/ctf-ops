@@ -18,7 +18,7 @@ test('a clean source copy starts with a new Windows profile and serves config, U
   for (const name of ['server', 'web', 'remote']) fs.cpSync(path.join(source, name), path.join(root, name), { recursive: true, filter: name => !name.includes('__pycache__') });
   // Keep the real startup code but prevent any connection to the operator's desktop.
   const preload = path.join(directory, 'offline.cjs');
-  fs.writeFileSync(preload, "const Module = require('module'); const original = Module._load; Module._load = function(name, ...args) { if (name.endsWith('desktop-client.cjs')) return { DesktopClient: class { async connect() { throw new Error('fixture offline desktop'); } close() {} } }; return original.call(this, name, ...args); };\n");
+  fs.writeFileSync(preload, "const Module = require('module'); const original = Module._load; Module._load = function(name, ...args) { if (/(?:desktop|antigravity|codex)-client\\.cjs$/.test(name)) return { DesktopClient: class { async connect() { throw new Error('fixture offline desktop'); } close() {} } }; return original.call(this, name, ...args); };\n");
   const reservation = net.createServer();
   await new Promise(resolve => reservation.listen(0, '127.0.0.1', resolve));
   const port = reservation.address().port; await new Promise(resolve => reservation.close(resolve));

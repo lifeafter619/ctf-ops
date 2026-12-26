@@ -837,8 +837,9 @@ test('diagnostics distinguish SSH access from native remote project readiness wi
   let response = await api(app, 'POST', '/api/diagnostics', {});
   assert.equal(response.body.ok, false);
   let state = (await api(app, 'GET', '/api/state')).body;
-  assert.equal(state.executors[1].sshOk, true); assert.equal(state.executors[1].ok, false);
-  assert.match(state.executors[1].readiness.msg, /Native project/);
+  const remote = state.executors.find(e => e.id === cfg.id);
+  assert.equal(remote.sshOk, true); assert.equal(remote.ok, false);
+  assert.match(remote.readiness.msg, /Native project/);
   available = true;
   response = await api(app, 'POST', '/api/diagnostics', {});
   assert.equal(response.body.ok, true);
@@ -875,7 +876,7 @@ test('saved remote changes cannot pass diagnostics against the old running confi
   assert.equal((await api(app, 'POST', '/api/diagnostics', {})).body.ok, true);
   assert.equal((await api(app, 'PUT', '/api/config', { executors: [{ ...cfg, host: 'new.example.test' }] })).status, 200);
   assert.equal((await api(app, 'POST', '/api/diagnostics', {})).body.ok, false);
-  const remote = (await api(app, 'GET', '/api/state')).body.executors[1];
+  const remote = (await api(app, 'GET', '/api/state')).body.executors.find(e => e.id === cfg.id);
   assert.equal(remote.restartRequired, true); assert.equal(remote.ok, false);
   const c = app.add('pending-remote-config'); c.executor = cfg.id;
   await assert.rejects(app.dispatchChallenge(c, true), /重启/);

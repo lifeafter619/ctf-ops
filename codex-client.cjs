@@ -535,6 +535,15 @@ class DesktopClient {
     this.subscribed.clear();
     this.workspaces.clear();
     if (proc) {
+      try { proc.stdin?.end(); } catch {}
+      if (process.platform === 'win32' && proc.pid) {
+        try {
+          const taskkill = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'taskkill.exe');
+          const killer = spawn(taskkill, ['/pid', String(proc.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
+          killer.on('error', () => {});
+          killer.unref();
+        } catch {}
+      }
       try { proc.kill(); } catch {}
     }
   }
