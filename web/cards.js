@@ -919,6 +919,17 @@ function modelName(m) {
   if (!m) return '默认 · ' + (ST.config.defaultModel?.modelId || '未配置');
   return MODELS.find(p => p.providerId === m.providerId)?.modelNames?.[m.modelId] || m.modelId;
 }
+function defaultModelLabelFor(executor) {
+  if (executor === 'antigravity') {
+    const m = ST.config.defaultModels?.antigravity;
+    return '默认 · ' + (m?.modelId && m.modelId !== 'default' ? m.modelId : '桌面默认模型');
+  }
+  if (executor === 'codex') {
+    const m = ST.config.defaultModels?.codex;
+    return '默认 · ' + (m?.modelId && m.modelId !== 'default' ? m.modelId : 'Codex 默认模型');
+  }
+  return modelName(null);
+}
 // 卡片平时只放当前模型一项:题数 × 模型数的 option 节点常驻 DOM 很浪费,点开时由 fillModelSelect 补全
 function fillModelControls(c, card) {
   const select = card.querySelector('[name=cmodel]'), mr = card.querySelector('[name=mr]');
@@ -929,7 +940,7 @@ function fillModelControls(c, card) {
   const model = useDemo
     ? demoModelSelections.get(c.id) || (displayModels.length ? demoModelSelection(displayModels[0], 0) : null)
     : editedValue(c, 'model', c.model), value = modelKey(model);
-  const labelFor = m => m ? modelName(m) : isAG ? 'Antigravity · 桌面默认模型' : isCX ? 'Codex · 默认模型' : modelName(null);
+  const labelFor = m => m ? modelName(m) : defaultModelLabelFor(curEx);
   if (document.activeElement !== select) {
     if (select.dataset.full !== String(modelsVersion) || select.dataset.ex !== curEx) {
       if (select.dataset.value !== value || select.dataset.full || select.dataset.ex !== curEx || select.options[0]?.textContent !== labelFor(model)) {
@@ -945,8 +956,9 @@ function fillModelControls(c, card) {
     mr.hidden = true; mr.disabled = true;
   } else {
     mr.hidden = false;
+    const defModel = isCX ? (ST.config.defaultModels?.codex || { providerId: 'codex', modelId: 'default', reasoningLevel: 'high' }) : ST.config.defaultModel;
     if (document.activeElement !== mr) fillReasoningSelect(mr, useDemo ? ST.config.defaultModel
-      : { ...(model || ST.config.defaultModel), reasoningLevel: model?.reasoningLevel || ST.config.defaultModel?.reasoningLevel || 'high' });
+      : { ...(model || defModel), reasoningLevel: model?.reasoningLevel || defModel?.reasoningLevel || 'high' });
     mr.disabled = useDemo || !model;
   }
 }
@@ -954,7 +966,7 @@ function fillModelSelect(select, model, executor = 'local') {
   if (select.dataset.full === String(modelsVersion) && select.dataset.ex === executor) return;
   const isAG = executor === 'antigravity', isCX = executor === 'codex';
   const useDemo = !isAG && !isCX && ST.config.demo?.enabled;
-  const defaultLabel = isAG ? 'Antigravity · 桌面默认模型' : isCX ? 'Codex · 默认模型' : modelName(null);
+  const defaultLabel = defaultModelLabelFor(executor);
   const value = modelKey(model), options = [new Option(defaultLabel, '')];
   if (useDemo) for (const [index, item] of (ST.config.demo.models || []).entries())
     options.push(new Option(demoModelLabel(item), modelKey(demoModelSelection(item, index))));

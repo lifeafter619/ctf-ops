@@ -394,18 +394,44 @@ async function renderDispTab(body) {
   if (!MODELS.length) await loadModels();
   const cfg = ST.config;
   const s = el('div', 'sec');
-  s.innerHTML = `<div class="sec-t">默认模型 <span class="hint rt">新题默认用它 · 单题可在卡片上另选</span></div>
-    <div class="row3"><select name="dm" aria-label="默认模型"></select><select name="dr" aria-label="默认推理等级" title="推理等级：越高想得越久" style="flex:0 0 110px"></select></div>
-    <div class="hint">右侧是推理等级：越高想得越久、越慢，难题再调高。</div>`;
+  s.innerHTML = `<div class="sec-t">默认模型（按 App 分别管理） <span class="hint rt">新题默认用它 · 单题可在卡片上另选</span></div>
+    <div class="fld" style="margin-bottom:8px"><label>ZCode（本机 / 远程）</label><div class="row3"><select name="dm" aria-label="ZCode 默认模型"></select><select name="dr" aria-label="ZCode 默认推理等级" title="推理等级：越高想得越久" style="flex:0 0 110px"></select></div></div>
+    <div class="fld" style="margin-bottom:8px"><label>Codex App</label><div class="row3"><select name="dm-codex" aria-label="Codex 默认模型"></select><select name="dr-codex" aria-label="Codex 默认推理等级" title="推理等级：越高想得越久" style="flex:0 0 110px"></select></div></div>
+    <div class="fld"><label>Antigravity</label><div class="row3"><select name="dm-ag" aria-label="Antigravity 默认模型"></select></div></div>
+    <div class="hint">右侧是推理等级：越高想得越久、越慢，难题再调高。Antigravity 权限和推理设置跟随桌面版。</div>`;
+  const fillAppSelect = (select, providers, saved, fallbackLabel) => {
+    for (const p of providers) for (const m of p.models)
+      select.add(new Option(`${p.providerName || p.providerId} · ${p.modelNames?.[m] || m}`, modelKey({ providerId: p.providerId, modelId: m })));
+    const cur = modelKey(saved);
+    if (saved && ![...select.options].some(o => o.value === cur))
+      select.add(new Option((saved.modelId === 'default' ? fallbackLabel : saved.modelId) + (providers.length ? '（不在模型列表中）' : ''), cur));
+    select.value = cur;
+  };
   const dm = s.querySelector('[name=dm]'), dr = s.querySelector('[name=dr]');
-  for (const p of MODELS) for (const m of p.models)
-    dm.add(new Option(`${p.providerName || p.providerId} · ${p.modelNames?.[m] || m}`, modelKey({ providerId: p.providerId, modelId: m })));
-  const current = modelKey(cfg.defaultModel);
-  if (![...dm.options].some(option => option.value === current)) dm.add(new Option(cfg.defaultModel.modelId + '（不在模型列表中）', current));
-  dm.value = current; fillReasoningSelect(dr, cfg.defaultModel);
-  const saveModel = () => saveSetting({ defaultModel: { ...JSON.parse(dm.value), reasoningLevel: dr.value } }, '默认模型已保存');
+  fillAppSelect(dm, MODELS.filter(p => !['codex', 'antigravity'].includes(p.providerId)), cfg.defaultModel, '默认模型');
+  fillReasoningSelect(dr, cfg.defaultModel);
+  const saveModel = () => saveSetting({ defaultModel: { ...JSON.parse(dm.value), reasoningLevel: dr.value } }, 'ZCode 默认模型已保存');
   dm.onchange = () => { fillReasoningSelect(dr, modelWithReasoning(JSON.parse(dm.value), dr.value)); saveModel(); };
   dr.onchange = saveModel;
+
+  const dmCodex = s.querySelector('[name=dm-codex]'), drCodex = s.querySelector('[name=dr-codex]');
+  const savedCodex = cfg.defaultModels?.codex || { providerId: 'codex', modelId: 'default', reasoningLevel: 'high' };
+  fillAppSelect(dmCodex, MODELS.filter(p => p.providerId === 'codex'), savedCodex, 'Codex 默认模型');
+  fillReasoningSelect(drCodex, savedCodex);
+  const saveCodexModel = () => {
+    const next = { ...JSON.parse(dmCodex.value), reasoningLevel: drCodex.value };
+    saveSetting({ defaultModels: { ...(ST.config.defaultModels || {}), codex: next } }, 'Codex 默认模型已保存');
+  };
+  dmCodex.onchange = () => { fillReasoningSelect(drCodex, modelWithReasoning(JSON.parse(dmCodex.value), drCodex.value)); saveCodexModel(); };
+  drCodex.onchange = saveCodexModel;
+
+  const dmAg = s.querySelector('[name=dm-ag]');
+  const savedAg = cfg.defaultModels?.antigravity || { providerId: 'antigravity', modelId: 'default' };
+  fillAppSelect(dmAg, MODELS.filter(p => p.providerId === 'antigravity'), savedAg, '桌面默认模型');
+  dmAg.onchange = () => {
+    const next = JSON.parse(dmAg.value);
+    saveSetting({ defaultModels: { ...(ST.config.defaultModels || {}), antigravity: next } }, 'Antigravity 默认模型已保存');
+  };
 
   const s2 = el('div', 'sec');
   s2.innerHTML = `<div class="sec-t">并行与收尾</div>

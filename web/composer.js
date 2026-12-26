@@ -88,8 +88,10 @@ function syncQuickConfig(f, b) {
   const antigravity = ex === 'antigravity', codex = ex === 'codex';
   const demo = !antigravity && !codex && ST.config.demo?.enabled, displayModels = ST.config.demo?.models || [];
   const providers = MODELS.filter(p => antigravity ? p.providerId === 'antigravity' : codex ? p.providerId === 'codex' : !['antigravity', 'codex'].includes(p.providerId));
-  const defaultLabel = antigravity ? 'Antigravity · 桌面默认模型'
-    : codex ? 'Codex · 默认模型'
+  const agDef = ST.config.defaultModels?.antigravity?.modelId;
+  const cxDef = ST.config.defaultModels?.codex?.modelId;
+  const defaultLabel = antigravity ? '跟随默认 · ' + esc(agDef && agDef !== 'default' ? agDef : '桌面默认模型')
+    : codex ? '跟随默认 · ' + esc(cxDef && cxDef !== 'default' ? cxDef : 'Codex 默认模型')
     : '跟随默认' + (demo ? '' : ' · ' + esc(ST.config.defaultModel?.modelId || '未配置'));
   const options = {
     variant: variants.length ? variants.map(v => `<option value="${esc(v.id)}">${esc(v.name)}</option>`).join('') : '<option value="">默认解题</option>',

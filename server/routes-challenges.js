@@ -137,7 +137,7 @@ async function stateResponse(req, res, m, urlObj) {
     // Cards are serialized in batches after this point; events stamped later belong to the next read.
     timelineAt,
     boards: store.boards, variants, contests: store.contests,
-    config: { port: cfg.port, zcodeCli: cfg.zcodeCli, workspace: cfg.workspace, defaultModel: cfg.defaultModel,
+    config: { port: cfg.port, zcodeCli: cfg.zcodeCli, workspace: cfg.workspace, defaultModel: cfg.defaultModel, defaultModels: cfg.defaultModels,
       demo: cfg.demo, defaultMode: cfg.defaultMode, maxConcurrent: cfg.maxConcurrent, flagRegex: cfg.flagRegex, flagFormats: cfg.flagFormats, flagAuto: cfg.flagAuto !== false, ringBufferKB: cfg.ringBufferKB,
       autoWriteup: cfg.autoWriteup, maxUploadMB: cfg.maxUploadMB, resumableUploads: true, shortcuts: cfg.shortcuts, executors: executorConfigs(), savedExecutors: cfg.executors || [], dispatchRouting: cfg.dispatchRouting,
       linux: cfg.linux, monitoring: { ...taskMonitor.defaults, ...cfg.monitoring }, mcp: { node: process.execPath, server: MCP_SERVER },

@@ -157,6 +157,10 @@ function defaultConfig() {
     zcodeCli: process.env.CTF_OPS_ZCODE_CLI || '',
     workspace: ROOT,
     defaultModel: { providerId: 'zai-api', modelId: 'GLM-5.3-Flash', reasoningLevel: 'high' },
+    defaultModels: {
+      codex: { providerId: 'codex', modelId: 'default', reasoningLevel: 'high' },
+      antigravity: { providerId: 'antigravity', modelId: 'default' },
+    },
     demo: { enabled: false, title: '', models: [] },
     defaultMode: 'yolo',
     shortcuts: { dispatch: 'Enter', save: 'Ctrl+S', nextField: 'Ctrl+Enter', search: 'Ctrl+K', feed: 'Enter', bulk: 'Ctrl+Enter' },
@@ -195,6 +199,11 @@ const store = {
     };
     const savedConfig = readJsonFrom(DATA_DIR, 'config.json', {});
     this.config = Object.assign(defaultConfig(), savedConfig);
+    this.config.defaultModels = {
+      codex: { providerId: 'codex', modelId: 'default', reasoningLevel: 'high' },
+      antigravity: { providerId: 'antigravity', modelId: 'default' },
+      ...(savedConfig.defaultModels && typeof savedConfig.defaultModels === 'object' ? savedConfig.defaultModels : {}),
+    };
     if (this.config.sharedDataDir && typeof this.config.sharedDataDir === 'string' && path.isAbsolute(this.config.sharedDataDir)) {
       const candidate = path.resolve(this.config.sharedDataDir);
       if (fs.existsSync(candidate) && fs.statSync(candidate).isDirectory()) {
@@ -285,8 +294,13 @@ const store = {
   },
 };
 
-const requestModel = c => c.executor === 'antigravity' ? c.model || { providerId: 'antigravity', modelId: 'default' }
-  : c.executor === 'codex' ? c.model || { providerId: 'codex', modelId: 'default' }
+const defaultModelFor = executor => executor === 'antigravity'
+  ? (store.config.defaultModels?.antigravity || { providerId: 'antigravity', modelId: 'default' })
+  : executor === 'codex'
+  ? (store.config.defaultModels?.codex || { providerId: 'codex', modelId: 'default', reasoningLevel: 'high' })
+  : store.config.defaultModel;
+const requestModel = c => c.executor === 'antigravity' ? c.model || defaultModelFor('antigravity')
+  : c.executor === 'codex' ? c.model || defaultModelFor('codex')
   : store.config.demo?.enabled ? store.config.defaultModel : c.model || store.config.defaultModel;
 const requestMode = c => c.executor === 'antigravity' ? 'desktop' : c.mode || 'yolo';
 

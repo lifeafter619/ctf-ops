@@ -132,6 +132,25 @@ route('PUT', /^\/api\/config$/, async (req, res) => {
       || (d.reasoningLevel != null && typeof d.reasoningLevel !== 'string')) throw httpError(400, 'defaultModel 需有效的 providerId/modelId/reasoningLevel');
     cfg.defaultModel = { providerId: d.providerId.trim(), modelId: d.modelId.trim(), reasoningLevel: d.reasoningLevel || 'high' };
   }
+  if (body.defaultModels !== undefined) {
+    if (!body.defaultModels || typeof body.defaultModels !== 'object' || Array.isArray(body.defaultModels))
+      throw httpError(400, 'defaultModels 需为对象');
+    const next = { ...(cfg.defaultModels || {}) };
+    for (const key of Object.keys(body.defaultModels)) {
+      if (!['codex', 'antigravity'].includes(key)) throw httpError(400, `defaultModels 不支持的应用: ${key}`);
+      const d = body.defaultModels[key];
+      if (!d || typeof d !== 'object' || typeof d.providerId !== 'string' || d.providerId.trim() !== key
+        || typeof d.modelId !== 'string' || !d.modelId.trim()
+        || (d.reasoningLevel != null && typeof d.reasoningLevel !== 'string'))
+        throw httpError(400, `defaultModels.${key} 需有效的 providerId(${key})/modelId`);
+      next[key] = {
+        providerId: key,
+        modelId: d.modelId.trim(),
+        ...(key === 'codex' ? { reasoningLevel: d.reasoningLevel || 'high' } : {}),
+      };
+    }
+    cfg.defaultModels = next;
+  }
   if (body.demo !== undefined) {
     const demo = body.demo;
     const validText = (value, max) => typeof value === 'string' && value.length <= max && !/[\r\n]/.test(value);
@@ -183,8 +202,8 @@ route('PUT', /^\/api\/config$/, async (req, res) => {
       throw httpError(400, '同一区域的快捷键不能重复，请重新录制');
   }
   if (!store._save('config.json', cfg)) throw httpError(507, '配置保存失败，请检查磁盘；本次修改未生效');
-  if (['defaultModel', 'executors', 'workspace'].some(key => JSON.stringify(cfg[key]) !== JSON.stringify(store.config[key]))) {
-    zc.readiness = null;
+  if (['defaultModel', 'defaultModels', 'executors', 'workspace'].some(key => JSON.stringify(cfg[key]) !== JSON.stringify(store.config[key]))) {
+    zc.readiness = null; cx.readiness = null; ag.readiness = null;
     for (const ex of remoteExecutors.values()) ex.readiness = null;
   }
   const flagRegexChanged = cfg.flagRegex !== store.config.flagRegex || cfg.flagAuto !== store.config.flagAuto || JSON.stringify(cfg.flagFormats) !== JSON.stringify(store.config.flagFormats);
