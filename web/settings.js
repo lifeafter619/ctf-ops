@@ -392,7 +392,7 @@ function renderDemoSection() {
 }
 
 async function renderDispTab(body) {
-  if (!MODELS.length) await loadModels();
+  await loadModels(); // 默认模型在这里选:每次打开都重新拉取,不读启动时的旧快照
   const cfg = ST.config;
   const s = el('div', 'sec');
   s.innerHTML = `<div class="sec-t">默认模型 <span class="hint rt">新题默认用它 · 单题可在卡片上另选</span></div>

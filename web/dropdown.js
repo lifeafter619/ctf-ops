@@ -198,9 +198,22 @@ panelSplitter.onkeydown = event => {
 };
 let MODELS = [];
 let modelsVersion = 0;
+let modelsLoadedAt = 0, modelsLoading = null;
+const MODELS_TTL = 10000;
 function loadModels() {
-  return api('GET', '/api/models').then(result => { MODELS = result.providers || []; modelsVersion++; if (ST) { syncBoards(); syncCards(); } }).catch(() => {});
+  // 失败保留旧清单:modelsLoadedAt 不前进,下一次 refreshModels 会自动重试
+  return modelsLoading ||= api('GET', '/api/models').then(result => {
+    MODELS = result.providers || []; modelsLoadedAt = Date.now(); modelsVersion++;
+    if (ST) { syncBoards(); syncCards(); }
+  }).catch(() => {}).finally(() => { modelsLoading = null; });
 }
+// zcode 渠道/模型随时会在桌面端增改:只在页面启动拉一次的话,下拉永远读启动时的旧快照;
+// 打开选择器的时机按 TTL 补拉,更新后 syncBoards/syncCards 会重建派发器与卡片选项
+function refreshModels() {
+  if (modelsLoading || (MODELS.length && Date.now() - modelsLoadedAt < MODELS_TTL)) return modelsLoading || Promise.resolve();
+  return loadModels();
+}
+document.addEventListener('visibilitychange', () => { if (!document.hidden && ST) refreshModels(); });
 let soundOn = localStorage.getItem('ops-sound') === '1';
 
 function toast(msg, kind) {

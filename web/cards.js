@@ -188,9 +188,21 @@ function buildCard(c) {
   project.querySelector('[name=eng]').onchange = e => saveField(c, { engine: e.target.value });
   // 模型下拉懒加载:点开/聚焦时才填完整列表,平时只有当前项
   const cmodel = disp.querySelector('[name=cmodel]');
-  const fillOnUse = () => fillModelSelect(cmodel, ST.config.demo?.enabled
+  const modelSelection = () => ST.config.demo?.enabled
     ? demoModelSelections.get(c.id) || (ST.config.demo.models?.length ? demoModelSelection(ST.config.demo.models[0], 0) : null)
-    : editedValue(c, 'model', c.model));
+    : editedValue(c, 'model', c.model);
+  // 先用快照立即填(不阻塞弹开),再按 TTL 补拉最新清单后重填:zcode 新加的模型点开就能看到
+  const fillOnUse = () => {
+    fillModelSelect(cmodel, modelSelection());
+    refreshModels().then(() => { if (document.activeElement === cmodel) fillModelSelect(cmodel, modelSelection()); });
+  };
+  // 收起时回到只留当前项:题数 × 模型数的 option 节点不常驻 DOM;
+  // dataset.value 一并清掉,让 fillModelControls 的重建启发式必定命中(展开首项文本可能与当前项相同)
+  cmodel.addEventListener('blur', () => {
+    if (cmodel.dataset.full === undefined) return;
+    delete cmodel.dataset.full; delete cmodel.dataset.value;
+    fillModelControls(c, card);
+  });
   cmodel.addEventListener('focus', fillOnUse); cmodel.addEventListener('mousedown', fillOnUse);
   cmodel.onchange = () => saveModelOverride(c, card);
   detail.querySelector('[name=mr]').onchange = () => saveModelOverride(c, card);
