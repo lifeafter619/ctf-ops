@@ -440,3 +440,21 @@ test('an unavailable executor rejects a new upload up front and never blocks can
   const cancelled = await request('DELETE', '/uploads/' + started.body.upload.id);
   assert.deepEqual([cancelled.status, cancelled.body.ok], [200, true], 'the pending upload can always be released');
 });
+
+test('a corrupt saved upload receipt does not break the state endpoint or new uploads', async t => {
+  const { app, c, request } = await setup(t); c.executor = 'local';
+  const uploads = path.join(app.root, 'data', 'uploads');
+  fs.mkdirSync(uploads, { recursive: true });
+  fs.writeFileSync(path.join(uploads, 'f'.repeat(64) + '.json'), '{"id": broken');
+  const port = app.server.address().port;
+  const state = await fetch('http://127.0.0.1:' + port + '/api/state', { headers: { Authorization: 'Bearer ' + app.store.config.token } });
+  assert.equal(state.status, 200, 'one unreadable receipt must not fail the whole state snapshot');
+  const snapshot = await state.json();
+  assert.deepEqual(snapshot.challenges.find(item => item.id === c.id).pendingUploads, []);
+  const data = Buffer.from('bytes'), init = await request('POST', '/uploads', JSON.stringify(descriptor('after-corrupt.bin', data)));
+  assert.equal(init.status, 200, JSON.stringify(init.body));
+  const id = init.body.upload.id;
+  assert.equal((await request('PUT', '/uploads/' + id + '?offset=0', data)).status, 200);
+  assert.equal((await request('POST', '/uploads/' + id + '/complete', '{}')).status, 200);
+  assert.ok(fs.existsSync(path.join(uploads, 'f'.repeat(64) + '.json')), 'the corrupt receipt is left on disk for inspection');
+});

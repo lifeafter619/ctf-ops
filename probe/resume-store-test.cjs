@@ -184,3 +184,44 @@ test('chunk initialization failure closes its file and releases the upload lock'
   await store.chunk(s, 0, Readable.from(data));
   assert.equal(s.offset, data.length, 'retry must work after initialization recovers');
 });
+
+test('a corrupt saved receipt is skipped without breaking the rest of the store', t => {
+  const f = fixture(t), store = f.make(), input = f.input('input.bin', [Buffer.from('one')]);
+  const valid = store.init('c_fixture', input, f.dir, 2 ** 32);
+  const uploads = path.join(f.dir, '..', 'uploads');
+  const brokenName = 'a'.repeat(64) + '.json', invalidName = 'b'.repeat(64) + '.json';
+  fs.writeFileSync(path.join(uploads, brokenName), '{"id": "truncated');
+  fs.writeFileSync(path.join(uploads, invalidName), JSON.stringify({
+    id: 'b'.repeat(64), owner: 'c_fixture', dir: f.dir, name: 'bad.bin', size: 1, hashes: ['not-a-hash'], offset: 0,
+  }));
+  const reopened = f.make(), errors = [], original = console.error;
+  console.error = (...args) => errors.push(args.join(' '));
+  try { assert.doesNotThrow(() => reopened.load()); }
+  finally { console.error = original; }
+  assert.equal(errors.length, 2, 'each unreadable receipt is logged');
+  assert.ok(errors.some(line => line.includes(brokenName)) && errors.some(line => line.includes(invalidName)));
+  assert.equal(reopened.get('c_fixture', valid.id).name, 'input.bin');
+  assert.deepEqual(reopened.pending('c_fixture').map(item => item.name), ['input.bin']);
+  assert.ok(fs.existsSync(path.join(uploads, brokenName)), 'the unreadable receipt stays on disk for inspection');
+  const next = reopened.init('c_fixture', f.input('other.bin', [Buffer.from('two')]), f.dir, 1024);
+  assert.equal(next.offset, 0);
+  assert.equal(reopened.pending('c_fixture').length, 2, 'new uploads still work after skipping corrupt receipts');
+});
+
+test('large uploads stream content verification during completion', async t => {
+  const f = fixture(t), store = f.make();
+  const parts = [Buffer.alloc(f.chunk, 7), Buffer.alloc(f.chunk, 9), Buffer.from('x')]; // 16 MiB + 1 byte: above the inline limit
+  const input = f.input('big.bin', parts), final = path.join(f.dir, 'big.bin');
+  const upload = async s => {
+    for (let i = 0; i < parts.length; i++) await store.chunk(s, i * f.chunk, Readable.from(parts[i]));
+    await store.install(s, final, false);
+  };
+  let s = store.init('c_fixture', input, f.dir, 2 ** 32);
+  await upload(s);
+  const fd = fs.openSync(final, 'r+'); fs.writeSync(fd, Buffer.from([0]), 0, 1, 0); fs.closeSync(fd); // same size, in place
+  await assert.rejects(store.finish(s), /changed/i);
+  assert.deepEqual([s.offset, !!s.done, store.pending('c_fixture').length], [0, false, 1], 'a changed file resets the receipt');
+  await upload(s);
+  await store.finish(s);
+  assert.deepEqual([s.done, store.pending('c_fixture').length, s.offset], [true, 0, s.size]);
+});

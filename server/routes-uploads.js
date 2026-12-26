@@ -140,7 +140,7 @@ route('POST', /^\/api\/challenges\/(c_[0-9a-f]+)\/uploads\/([0-9a-f]{64})\/compl
         throw httpError(502, '附件已保存在本机，可继续同步远端：' + c.attachmentSyncError);
       } finally { mirrorMeta(c); saveChallenges(); }
     }
-    uploadStore.finish(s);
+    await uploadStore.finish(s);
     json(res, 200, { ok: true, remote: !!ex, attachments: c.attachments, ...(duplicateOf ? { duplicateOf } : {}) });
   });
   sseSend({ type: 'refresh' });
