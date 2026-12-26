@@ -2,7 +2,7 @@
 const taskGraph = require('./task-graph.cjs');
 function graphPath(c, suffix = '') {
   if (!/^c_[0-9a-f]+$/.test(c.id)) throw httpError(400, 'Invalid task identity');
-  const directory = path.join(DATA_DIR, 'task-graphs');
+  const directory = path.join(stateDir(), 'task-graphs');
   fs.mkdirSync(directory, { recursive: true });
   if (fs.lstatSync(directory).isSymbolicLink()) throw httpError(403, '执行图目录不能是链接');
   const file = path.join(directory, c.id + '.json' + suffix), entry = fs.lstatSync(file, { throwIfNoEntry: false });

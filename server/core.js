@@ -20,6 +20,8 @@ const taskMonitor = require('./task-monitor.cjs');
 
 const ROOT = __dirname;
 const DATA_DIR = path.join(ROOT, 'data');
+let STATE_DIR = DATA_DIR;
+const stateDir = () => STATE_DIR;
 const TASKS_DIR = path.join(ROOT, 'tasks');
 const EXPORT_DIR = path.join(ROOT, 'exports');
 const BACKUP_DIR = path.join(DATA_DIR, 'index-backups');
@@ -184,15 +186,30 @@ const store = {
     fs.mkdirSync(DATA_DIR, { recursive: true });
     fs.mkdirSync(TASKS_DIR, { recursive: true });
     fs.mkdirSync(BACKUP_DIR, { recursive: true });
-    const readJson = (f, fallback) => {
-      try { return JSON.parse(fs.readFileSync(path.join(DATA_DIR, f), 'utf8')); }
+    const readJsonFrom = (dir, f, fallback) => {
+      try { return JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8')); }
       catch (e) {
         if (e.code === 'ENOENT') return fallback;
-        throw new Error(`无法读取 data/${f}，请修复文件后重启: ${e.message}`);
+        throw new Error(`无法读取 ${path.join(dir, f)}，请修复文件后重启: ${e.message}`);
       }
     };
-    const savedConfig = readJson('config.json', {});
+    const savedConfig = readJsonFrom(DATA_DIR, 'config.json', {});
     this.config = Object.assign(defaultConfig(), savedConfig);
+    if (this.config.sharedDataDir && typeof this.config.sharedDataDir === 'string' && path.isAbsolute(this.config.sharedDataDir)) {
+      const candidate = path.resolve(this.config.sharedDataDir);
+      if (fs.existsSync(candidate) && fs.statSync(candidate).isDirectory()) {
+        STATE_DIR = candidate;
+        log('[store] 共享数据目录已启用:', STATE_DIR);
+      } else {
+        throw new Error(`sharedDataDir 不存在或不是目录: ${candidate}`);
+      }
+    }
+    const readJson = (f, fallback) => readJsonFrom(STATE_DIR, f, fallback);
+    if (typeof uploadStore === 'object' && uploadStore && STATE_DIR !== DATA_DIR) {
+      uploadStore.root = path.join(STATE_DIR, 'uploads');
+      uploadStore.sessions = null;
+      fs.mkdirSync(uploadStore.root, { recursive: true });
+    }
     if (process.env.CTF_OPS_ZCODE_CLI && savedConfig.zcodeCli !== process.env.CTF_OPS_ZCODE_CLI) {
       this.config.zcodeCli = process.env.CTF_OPS_ZCODE_CLI;
       if (!this._save('config.json', this.config)) throw new Error('无法保存启动器发现的 zcode 路径');
@@ -240,12 +257,13 @@ const store = {
     if (upgradeFactoryTemplates(this.templates)) this._save('templates.json', this.templates);
     // 首启落盘默认值
     if (!fs.existsSync(path.join(DATA_DIR, 'config.json'))) this._save('config.json', this.config);
-    if (!fs.existsSync(path.join(DATA_DIR, 'boards.json'))) this._save('boards.json', this.boards);
-    if (!fs.existsSync(path.join(DATA_DIR, 'templates.json'))) this._save('templates.json', this.templates);
-    if (!fs.existsSync(path.join(DATA_DIR, 'challenges.json'))) this._save('challenges.json', this.challenges);
+    if (!fs.existsSync(path.join(STATE_DIR, 'boards.json'))) this._save('boards.json', this.boards);
+    if (!fs.existsSync(path.join(STATE_DIR, 'templates.json'))) this._save('templates.json', this.templates);
+    if (!fs.existsSync(path.join(STATE_DIR, 'challenges.json'))) this._save('challenges.json', this.challenges);
   },
   _save(file, data) {
-    const p = path.join(DATA_DIR, file);
+    const dir = file === 'config.json' ? DATA_DIR : STATE_DIR;
+    const p = path.join(dir, file);
     const tmp = p + '.tmp';
     try {
       fs.writeFileSync(tmp, JSON.stringify(data, null, 1)); fs.renameSync(tmp, p);
