@@ -1659,6 +1659,58 @@ test('a large queue respects all slots and FIFO across repeated pump calls', asy
   assert.equal(tasks[16].sessionId, 'sess_pressure_16');
 });
 
+test('board slots cap concurrent challenges in that board without blocking other boards', async t => {
+  const app = harness(t), gate = deferred(), created = [];
+  app.store.config.maxConcurrent = 4;
+  app.store.boards.find(b => b.id === 'web').slots = 2;
+  const web = Array.from({ length: 4 }, (_, i) => app.add('board-slots-web-' + i));
+  const misc = app.add('board-slots-misc'); misc.boardId = 'misc';
+  for (const c of [...web, misc]) { c.status = 'queued'; app.queue.push(c.id); }
+  app.zc.req = async method => {
+    if (method === 'session/create') {
+      const sid = 'sess_board_slot_' + created.length; created.push(sid);
+      await gate.promise; return { result: { session: { sessionId: sid } } };
+    }
+    return { result: {} };
+  };
+  app.pump();
+  assert.equal(created.length, 3, 'two web challenges and one misc challenge start; the executor pool has room for four');
+  gate.resolve(); await tick();
+  assert.deepEqual(web.map(c => c.status), ['running', 'running', 'queued', 'queued']);
+  assert.equal(misc.status, 'running', 'the web slot limit does not hold back other boards');
+  assert.deepEqual([...app.queue], [web[2].id, web[3].id]);
+  app.turnCompleted(web[0]); await tick();
+  assert.deepEqual(web.map(c => c.status), ['idle', 'running', 'running', 'queued'], 'a finished web turn frees its slot for the next queued web card');
+  assert.deepEqual([...app.queue], [web[3].id]);
+});
+
+test('board slots gate dispatch and follow-ups and take effect immediately when changed', async t => {
+  const app = harness(t);
+  app.store.config.maxConcurrent = 4;
+  assert.equal((await api(app, 'PUT', '/api/boards/web', { slots: 1 })).status, 200);
+  assert.equal(app.store.boards.find(b => b.id === 'web').slots, 1);
+  const one = app.add('board-gate-one'), two = app.add('board-gate-two');
+  const misc = app.add('board-gate-misc'); misc.boardId = 'misc';
+  await app.dispatchChallenge(one, true);
+  assert.equal(one.status, 'running');
+  const queued = await app.dispatchChallenge(two, true);
+  assert.deepEqual([queued.queued, two.status], [true, 'queued']);
+  assert.ok(two.timeline.some(e => e.event === 'queued' && /板块并发已满/.test(e.note)));
+  assert.equal((await app.dispatchChallenge(misc, true)).ok, true, 'another board is unaffected by the web limit');
+  const idle = app.add('board-gate-idle');
+  Object.assign(idle, { sessionId: 'sess_board_gate_idle', status: 'idle' });
+  await assert.rejects(app.feedChallenge(idle, 'followup'), e => e.status === 429);
+  // Raising the limit through the board settings immediately drains the queue.
+  assert.equal((await api(app, 'PUT', '/api/boards/web', { slots: 4 })).status, 200);
+  for (let i = 0; i < 6; i++) await tick();
+  assert.deepEqual([two.status, app.queue.includes(two.id)], ['running', false]);
+  // Setting slots back to 0 removes the board-level limit entirely.
+  assert.equal((await api(app, 'PUT', '/api/boards/web', { slots: 0 })).status, 200);
+  const third = app.add('board-gate-three');
+  assert.equal((await app.dispatchChallenge(third, true)).ok, true);
+  assert.equal(third.status, 'running');
+});
+
 test('concurrent continuations obey the executor limit and rejected input remains unsent', async t => {
   const app = harness(t), tasks = Array.from({ length: 20 }, (_, i) => app.add('feed-limit-' + i));
   for (const c of tasks) { await app.dispatchChallenge(c, true); app.turnCompleted(c); }

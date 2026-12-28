@@ -160,6 +160,10 @@ function writeupArtifactStamp(c) {
   } catch { return null; }
 }
 
+// Filesystem mtimes come from a coarse clock on Linux (and 2 s resolution on FAT-like mounts), so a file written right
+// after attemptedAt can carry an mtime slightly below it. Tolerate that rounding here; older drafts stay far outside it.
+// Deliberately mtime only: utimes can backdate mtime, while ctime would be refreshed by such a touch and bless an old draft.
+const WRITEUP_CLOCK_TOLERANCE_MS = 2000;
 function isCurrentWriteup(c, action, file) {
   if (!file) return false;
   const stat = fs.statSync(file), before = action.artifactBefore;
@@ -169,7 +173,8 @@ function isCurrentWriteup(c, action, file) {
     return path.relative(dir, file) !== before.file || stat.size !== before.size || stat.mtimeMs !== before.mtimeMs
       || stat.ctimeMs !== before.ctimeMs || stat.ino !== before.ino;
   }
-  return Number(action.attemptedAt) > 0 && stat.mtimeMs >= action.attemptedAt;
+  const attemptedAt = Number(action.attemptedAt);
+  return attemptedAt > 0 && stat.mtimeMs >= attemptedAt - WRITEUP_CLOCK_TOLERANCE_MS;
 }
 
 function autoWriteup(c) {

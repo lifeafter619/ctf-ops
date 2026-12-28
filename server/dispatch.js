@@ -565,7 +565,7 @@ async function feedChallenge(c, text, options = {}) {
   if (c.status === 'draft' || c.status === 'queued') throw { status: 409, message: '卡片未在会话中' };
   const ex = resolveExecutor(c);
   if (ex !== zc) assertRemoteSessionRoute(c, ex.cfg);
-  if (poolFull(c)) throw httpError(429, '执行器并发已满，本次消息尚未发送；请等回合结束后重试');
+  if (poolFull(c)) throw httpError(429, '并发已满（执行器或板块），本次消息尚未发送；请等回合结束后重试');
   if (ex !== zc && !zc.desktop) return feedRemote(c, ex, text, options);
   const native = !!zc.desktop;
   if (c.sessionDir && c.sessionDir !== c.dir) throw httpError(409, '题目录已改名，请重新派发后继续');
