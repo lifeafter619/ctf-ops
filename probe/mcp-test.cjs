@@ -67,6 +67,15 @@ async function setup(t, token) {
   return { app, child, rpc, call, lines };
 }
 
+test('MCP attachment downloads reject IPv4-mapped loopback at sensitive ports', async t => {
+  const { call } = await setup(t);
+  const created = await call('push_challenge', { board: 'web', title: 'mapped-loopback' });
+  assert.equal(created.error, false, created.text);
+  const result = await call('add_attachments', { id: created.data.id, paths: ['http://[::ffff:7f00:1]:9231/file'] });
+  assert.equal(result.error, true);
+  assert.match(result.text, /拒绝访问本机敏感端口 9231/);
+});
+
 test('MCP config, creation, updates and prompt previews preserve Linux assignment semantics', async t => {
   const { call } = await setup(t);
   const linux = { hosts: [{ id: 'lab', name: 'Lab', enabled: true, source: 'ssh', alias: 'test-lab', os: 'Ubuntu 24.04' }], defaults: ['lab'], byBoard: {} };

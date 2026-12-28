@@ -41,7 +41,7 @@ async function cleanupCancelledUploads() {
     }
   } finally { cleaningUploads = false; }
 }
-setInterval(() => cleanupCancelledUploads().catch(e => logFailure('临时附件清理失败', e)), 60000);
+addInterval(() => cleanupCancelledUploads().catch(e => logFailure('临时附件清理失败', e)), 60000);
 const uploadReply = s => ({ id: s.id, name: s.name, size: s.size, offset: s.offset, chunkSize: CHUNK_SIZE, done: !!s.done });
 async function withResumableUpload(c, s, action) {
   uploadAllowed(c);
@@ -106,6 +106,7 @@ route('POST', /^\/api\/challenges\/(c_[0-9a-f]+)\/uploads\/([0-9a-f]{64})\/compl
     updateUpload(c, 'hashing', 0, s.size, s.name);
     await uploadStore.install(s, disk, executorIdOf(c) !== 'local');
     const entry = { origName: s.name, diskPath: path.relative(ROOT, disk), size: s.size };
+    const prevAttachments = c.attachments.map(a => ({ ...a }));
     const prior = c.attachments.find(a => a.origName.toLowerCase() === s.name.toLowerCase());
     if (prior) Object.assign(prior, entry); else c.attachments.push(entry);
     // 内容重复检测(2026-11 实战:浏览器重复下载产生 "GhostPlatoon (1).zip" 这类脏副本):
@@ -127,8 +128,11 @@ route('POST', /^\/api\/challenges\/(c_[0-9a-f]+)\/uploads\/([0-9a-f]{64})\/compl
         }
       }
     }
+    if (!store._save('challenges.json', store.challenges)) {
+      c.attachments = prevAttachments;
+      throw httpError(507, '附件已保存，清单保存失败，请重试');
+    }
     mirrorMeta(c);
-    if (!store._save('challenges.json', store.challenges)) throw httpError(507, '附件已保存，清单保存失败，请重试');
     const ex = executorIdOf(c) === 'local' ? null : resolveExecutor(c);
     if (ex?.engineOf(c) === 'zcode') {
       try {
@@ -159,8 +163,13 @@ route('DELETE', /^\/api\/challenges\/(c_[0-9a-f]+)\/uploads\/([0-9a-f]{64})$/, a
         remoteCleanupPending = true;
       }
     }
+    const localRetained = Boolean(s.signature && !s.done);
     if (!remoteCleanupPending) uploadStore.cancel(s);
-    json(res, 200, { ok: true, remoteCleanupPending });
+    if (c.attachmentSyncError && uploadStore.pending(c.id).length === 0) {
+      delete c.attachmentSyncError;
+      mirrorMeta(c); saveChallenges();
+    }
+    json(res, 200, { ok: true, remoteCleanupPending, localRetained });
   });
   sseSend({ type: 'refresh' });
 });
@@ -210,11 +219,15 @@ route('PUT', /^\/api\/challenges\/(c_[0-9a-f]+)\/attachments$/, async (req, res,
     if (!checkToken(req, urlObj)) throw httpError(401, '未授权：token 已失效');
     checkedTaskWrite(c, name);
     fs.renameSync(temporary, disk);
+    const prevAttachments = c.attachments.map(a => ({ ...a }));
     const existing = c.attachments.find(a => a.origName.toLowerCase() === name.toLowerCase());
     if (existing) existing.size = received;
     else c.attachments.push({ origName: name, diskPath: path.relative(ROOT, disk), size: received });
+    if (!store._save('challenges.json', store.challenges)) {
+      c.attachments = prevAttachments;
+      throw httpError(507, '附件已保存，清单保存失败，请重试');
+    }
     mirrorMeta(c);
-    if (!store._save('challenges.json', store.challenges)) { saveChallenges(); throw httpError(507, '附件已保存，清单保存失败，请重试'); }
     if (ex?.engineOf(c) === 'zcode') {
       try {
         updateUpload(c, 'waiting');

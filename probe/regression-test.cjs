@@ -7320,6 +7320,98 @@ test('account channels such as Start Plan answer theory questions through the zc
   assert.deepEqual([retried.status, retried.answers[0].kind, retried.model.reasoningLevel], ['done', '判断', 'max'], 'once the desktop is back the same question answers');
 });
 
+test('theory-question concurrency slots cover model lookup for creates and retries', async t => {
+  const app = harness(t), view = { providers: [{ providerId: 'account:test', models: [{ modelId: 'model' }] }] };
+  app.store.config.zcodeCli = path.join(app.root, 'zcode', 'test', 'zcode.cjs');
+  let gate = null, heldLookups = 0, nextSession = 0;
+  const event = (sessionId, type, payload = {}) => app.zc.notifyHandler({ method: 'session/event', params: { sessionId, type, payload } });
+  const desktop = { socket: new EventTarget(), forget: async () => {},
+    models: async () => { if (gate) { heldLookups++; return gate.promise; } return { result: view }; },
+    request: async (method, params) => {
+      if (method === 'session/create') return { result: { session: { sessionId: 'quiz_' + (++nextSession) } } };
+      if (method === 'session/send') setImmediate(() => {
+        event(params.sessionId, 'model.streaming', { kind: 'text_delta', delta: '答案：A' });
+        event(params.sessionId, 'turn.completed');
+      });
+      return { result: {} };
+    } };
+  app.zc.desktop = desktop;
+
+  async function holdSeven(request) {
+    const release = deferred(); gate = release; heldLookups = 0;
+    let settled = 0;
+    const pending = Array.from({ length: 7 }, (_, i) => request(i).then(response => { settled++; return response; }));
+    await new Promise(resolve => {
+      const timeout = setTimeout(resolve, 2000);
+      const check = () => {
+        if (heldLookups >= 7 || settled) { clearTimeout(timeout); resolve(); }
+        else setImmediate(check);
+      };
+      check();
+    });
+    const held = heldLookups;
+    gate = null; release.resolve({ result: view });
+    const responses = await Promise.all(pending);
+    assert.equal(held, 6, 'the seventh request must be refused while six model lookups are pending');
+    assert.equal(responses.filter(response => response.status === 429).length, 1);
+    assert.equal(responses.filter(response => response.status === 200).length, 6);
+    return responses;
+  }
+
+  const created = await holdSeven(i => api(app, 'POST', '/api/quiz', { text: 'question ' + i, wait: true }));
+  const ids = created.filter(response => response.status === 200).map(response => response.body.item.id);
+  const extra = await api(app, 'POST', '/api/quiz', { text: 'extra question', wait: true });
+  assert.equal(extra.status, 200);
+  ids.push(extra.body.item.id);
+  await holdSeven(i => api(app, 'POST', `/api/quiz/${ids[i]}/retry`, {}));
+  for (let i = 0; i < 100 && app.store.quiz.items.some(item => item.status === 'running'); i++)
+    await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(JSON.parse(JSON.stringify(app.store.quiz.items.map(item => [item.status, item.error]))), Array(7).fill(['done', '']));
+});
+
+test('deleting a theory question during desktop subscribe prevents the model send', async t => {
+  const app = harness(t), subscribed = deferred(), releaseSubscribe = deferred();
+  const view = { providers: [{ providerId: 'account:test', models: [{ modelId: 'model' }] }] };
+  app.store.config.zcodeCli = path.join(app.root, 'zcode', 'test', 'zcode.cjs');
+  let sends = 0;
+  app.zc.desktop = { socket: new EventTarget(), models: async () => ({ result: view }), forget: async () => {},
+    request: async method => {
+      if (method === 'session/create') return { result: { session: { sessionId: 'quiz_cancel' } } };
+      if (method === 'session/subscribe') { subscribed.resolve(); return releaseSubscribe.promise; }
+      if (method === 'session/send') sends++;
+      return { result: {} };
+    } };
+  const created = await api(app, 'POST', '/api/quiz', { text: 'question' });
+  const id = created.body.item.id;
+  await subscribed.promise;
+  assert.equal((await api(app, 'DELETE', `/api/quiz/${id}`)).status, 200);
+  releaseSubscribe.resolve({ result: {} });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(sends, 0, 'a deleted question must not start after subscribe finishes');
+});
+
+test('deleting a theory question during model lookup does not return it as active', async t => {
+  const app = harness(t), started = deferred(), release = deferred();
+  const view = { providers: [{ providerId: 'account:test', models: [{ modelId: 'model' }] }] };
+  app.store.config.zcodeCli = path.join(app.root, 'zcode', 'test', 'zcode.cjs');
+  let creates = 0;
+  app.zc.desktop = { socket: new EventTarget(), forget: async () => {},
+    models: async () => { started.resolve(); return release.promise; },
+    request: async method => {
+      if (method === 'session/create') creates++;
+      return { result: { session: { sessionId: 'quiz_lookup' } } };
+    } };
+  const creating = api(app, 'POST', '/api/quiz', { text: 'question' });
+  await started.promise;
+  const id = app.store.quiz.items[0].id;
+  assert.equal((await api(app, 'DELETE', `/api/quiz/${id}`)).status, 200);
+  release.resolve({ result: view });
+  const response = await creating;
+  assert.equal(response.body.removed, id, JSON.stringify(response));
+  assert.equal(creates, 0);
+  assert.equal(app.store.quiz.items.length, 0);
+});
+
 /* ---- 2026-11 奇安信杯实战复盘修复(决赛-ColdChain 静默卡死 / remote 收尾 writeup 落空 / 占位符候选等) ---- */
 
 test('placeholder flag echoes never reach the operator', t => {

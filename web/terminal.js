@@ -69,13 +69,23 @@ function scheduleTermRender(c) {
 const PREVIEW_INTERVAL_MS = 250;
 const dirtyPreviews = new Set();
 let previewTimer = 0;
+function termPreviewLine(t, fallbackTail = '') {
+  if (t && t.items.length) {
+    let text = '';
+    for (let i = t.items.length - 1; i >= 0 && text.length < 500; i--) {
+      if (t.items[i].k === 'text' && t.items[i].s) text = t.items[i].s + text;
+    }
+    return text.trimEnd().split('\n').pop().slice(-90);
+  }
+  return fallbackTail ? fallbackTail.trimEnd().split('\n').pop().slice(-90) : '';
+}
 function flushPreviews() {
   previewTimer = 0;
   for (const cid of dirtyPreviews) {
     const t = terms.get(cid), card = els.get(cid);
     if (!t || !card) continue;
     const live = t.liveEl?.isConnected ? t.liveEl : (t.liveEl = card.querySelector('.term-h .live'));
-    const text = (t.items.findLast(item => item.k === 'text')?.s || '').slice(-400).trimEnd().split('\n').pop().slice(-90);
+    const text = termPreviewLine(t);
     if (live.textContent !== text) live.textContent = text;
   }
   dirtyPreviews.clear();
@@ -158,6 +168,19 @@ function renderTermInc(t, box) {
     }
     const s = it.s.slice(i === t.r.i ? t.r.c : 0);
     if (!s) continue;
+    const parts = s.split('\n');
+    // Skip rows that the display limit would immediately discard.
+    const start = Math.max(0, parts.length - 4000 - (parts.at(-1) === '' ? 1 : 0));
+    const hasRows = start < parts.length - 1 || Boolean(parts[start]);
+    if (!hasRows) {
+      if (s.endsWith('\n')) {
+        t.r.atStart = true;
+        const cur = t.r.content?.isConnected ? t.r.content.lastElementChild : null;
+        if (cur) { cur._closed = true; releaseLineRaw(cur); }
+      }
+      t.r.i = i; t.r.c = it.s.length;
+      continue;
+    }
     let content = i === t.r.i ? t.r.content : null;
     if (!content?.isConnected) {
       const message = it.message, wrapper = el('section', 'output-message'), head = el('div', 'message-head');
@@ -173,33 +196,26 @@ function renderTermInc(t, box) {
       content = el('div', 'message-content'); wrapper.append(head, content); box.append(wrapper);
       t.r.atStart = true;
     }
-    const parts = s.split('\n');
-    // Skip rows that the display limit would immediately discard.
-    const start = Math.max(0, parts.length - 4000 - (parts.at(-1) === '' ? 1 : 0));
+    const batch = document.createDocumentFragment();
+    let tail = content.lastElementChild;
     for (let j = start; j < parts.length; j++) {
       const frag = parts[j];
       if (!frag && j === parts.length - 1) break;
       let ln = null;
-      if (j === 0 && !t.r.atStart) {
-        const lastLn = content.lastElementChild;
-        if (lastLn && lastLn.classList.contains('ln')) ln = lastLn;
-      }
-      if (ln) setLine(ln, (ln.dataset.raw || '') + frag);
+      if (j === 0 && !t.r.atStart && tail && tail.classList.contains('ln')) ln = tail;
+      if (ln) setLine(ln, (lineRaw.get(ln) || '') + frag);
       else {
-        const prev = content.lastElementChild;
-        if (prev?.dataset?.raw !== undefined && !flagHighlights.pending.has(prev) && flagHighlights.active?.line !== prev) delete prev.dataset.raw;
-        content.append(makeLn(frag)); box._rows++;
+        if (tail) { tail._closed = true; releaseLineRaw(tail); }
+        const created = makeLn(frag);
+        batch.append(created); tail = created; box._rows++;
       }
       t.r.atStart = j < parts.length - 1;
-      if (t.r.atStart) {
-        const cur = content.lastElementChild;
-        if (cur?.dataset?.raw !== undefined && !flagHighlights.pending.has(cur) && flagHighlights.active?.line !== cur) delete cur.dataset.raw;
-      }
+      if (t.r.atStart && tail) { tail._closed = true; releaseLineRaw(tail); }
     }
+    if (batch.childNodes.length) content.append(batch);
     if (s.endsWith('\n')) {
       t.r.atStart = true;
-      const cur = content.lastElementChild;
-      if (cur?.dataset?.raw !== undefined && !flagHighlights.pending.has(cur) && flagHighlights.active?.line !== cur) delete cur.dataset.raw;
+      if (tail) { tail._closed = true; releaseLineRaw(tail); }
     }
     t.r.i = i; t.r.c = it.s.length; t.r.content = content;
     trimTermRows(box);
@@ -209,12 +225,17 @@ function renderTermInc(t, box) {
   if (t.follow) box.scrollTop = box.scrollHeight;
 }
 function trimTermRows(box) {
-  while (box._rows > 4000) {
+  while (box._rows > 4000 && box.firstElementChild) {
     const first = box.firstElementChild, content = first.querySelector('.message-content');
-    if (content) { content.firstElementChild.remove(); if (!content.children.length) first.remove(); }
-    else first.remove();
-    box._rows--;
+    if (content) {
+      if (content.firstElementChild) { lineRaw.delete(content.firstElementChild); content.firstElementChild.remove(); box._rows--; }
+      if (!content.children.length) first.remove();
+    } else { first.remove(); box._rows--; }
   }
+}
+const lineRaw = new WeakMap();
+function releaseLineRaw(line) {
+  if (line && !flagHighlights.pending.has(line) && flagHighlights.active?.line !== line) lineRaw.delete(line);
 }
 function makeLn(s) { const d = el('div', 'ln'); setLine(d, s); return d; }
 const DEFAULT_FLAG_SOURCE = 'flag\\{[^}\\s]{1,64}\\}';
@@ -223,8 +244,12 @@ const flagHighlights = { source: null, worker: null, ready: false, timer: null, 
 function stopFlagHighlights() {
   clearTimeout(flagHighlights.timer);
   flagHighlights.worker?.terminate();
+  const activeLine = flagHighlights.active?.line;
+  const pendingLines = [...flagHighlights.pending.keys()];
   flagHighlights.worker = null; flagHighlights.active = null; flagHighlights.ready = false;
   flagHighlights.pending.clear(); flagHighlights.chars = 0;
+  if (activeLine && (activeLine._closed || activeLine.nextElementSibling || !activeLine.isConnected)) lineRaw.delete(activeLine);
+  for (const line of pendingLines) if (line._closed || line.nextElementSibling || !line.isConnected) lineRaw.delete(line);
 }
 function syncFlagHighlightSource() {
   const source = ST?.config?.flagRegex || '';
@@ -282,13 +307,13 @@ function queueFlagHighlight(line, text) {
         if (data.ready) state.ready = true;
         else {
           const job = state.active; state.active = null;
-          if (job && job.source === ST?.config?.flagRegex && job.line.dataset.raw === job.text) {
+          if (job && job.source === ST?.config?.flagRegex && lineRaw.get(job.line) === job.text) {
             const box = job.line.closest('.term-body');
             const follow = box && terms.get(box.id.slice(5))?.follow;
             paintFlagLine(job.line, job.text, data.ranges);
             if (follow) box.scrollTop = box.scrollHeight;
           }
-          if (job?.line?.dataset?.raw !== undefined && job.line.nextElementSibling && !state.pending.has(job.line)) delete job.line.dataset.raw;
+          if (job?.line && (job.line._closed || job.line.nextElementSibling || !job.line.isConnected) && !state.pending.has(job.line)) lineRaw.delete(job.line);
         }
         pumpFlagHighlights();
       };
@@ -300,6 +325,7 @@ function queueFlagHighlight(line, text) {
   while (state.pending.size > 256 || state.chars > 256 * 1024) {
     const [oldest, value] = state.pending.entries().next().value;
     state.pending.delete(oldest); state.chars -= value.length;
+    if (oldest._closed || oldest.nextElementSibling || !oldest.isConnected) lineRaw.delete(oldest);
   }
   pumpFlagHighlights();
 }
@@ -312,7 +338,8 @@ function paintFlagLine(ln, text, ranges) {
   ln.innerHTML = html + esc(text.slice(cursor));
 }
 function setLine(ln, text) {
-  ln.dataset.raw = text;
+  lineRaw.set(ln, text);
+  ln._closed = false;
   ln.className = 'ln'; ln.textContent = text;
   syncFlagHighlightSource();
   if (/^\s*FLAG:/i.test(text)) { ln.className = 'ln flagline'; ln.innerHTML = '<mark>' + esc(text) + '</mark>'; return; }

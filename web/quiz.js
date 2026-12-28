@@ -119,7 +119,7 @@ function renderQuiz() {
   for (const id of quizCards.keys()) if (!items.some(item => item.id === id)) quizCards.delete(id);
   $('#quiz-empty').hidden = items.length > 0;
   $('#quiz-list').replaceChildren(...items.map(item => {
-    const stamp = [item.rev, item.status, item.ms, item.reply?.length, item.error, !!ST?.linkToken, demoQuizSelection].join();
+    const stamp = [item.rev, item.status, item.ms, item.reply?.length, item.error, item.model?.modelId, item.model?.reasoningLevel, linkAuth(), demoQuizSelection].join();
     if (quizCards.get(item.id)?.stamp !== stamp) quizCards.set(item.id, { stamp, node: quizCard(item) });
     return quizCards.get(item.id).node;
   }));

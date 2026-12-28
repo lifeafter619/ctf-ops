@@ -61,16 +61,26 @@ function flushState() {
   store._save('config.json', store.config);
 }
 function stopExecutors() {
+  for (const id of bgIntervals) clearInterval(id);
   for (const ex of remoteExecutors.values()) ex.stop();
-  zc.stop();
+  return zc.stop();
 }
 // SIGTERM:systemd/容器/进程管理器;SIGHUP:Windows 上直接关闭「启动控制台」窗口。都要先落盘再退出
+let shuttingDown = false;
 for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, () => {
+  if (shuttingDown) return;
+  shuttingDown = true;
   log(`收到 ${signal}，退出中...`);
-  stopExecutors();
+  const closing = stopExecutors();
   flushAllLogs(true);
   flushState();
-  process.exit(0);
+  if (closing && typeof closing.then === 'function') {
+    let timer;
+    Promise.race([
+      closing.catch(() => {}),
+      new Promise(resolve => { timer = setTimeout(resolve, 1200); timer?.unref?.(); }),
+    ]).finally(() => { clearTimeout(timer); process.exit(0); });
+  } else process.exit(0);
 });
 // 崩溃兜底:未捕获异常先同步落盘状态再退出(防丢最后 500ms 的防抖数据);
 // 未处理的 rejection 只记录不退出——单点失败不该带走整场 CTF 的控制台

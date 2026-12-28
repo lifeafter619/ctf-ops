@@ -197,7 +197,7 @@ async function checkStaleRunning() {
   }
   }));
 }
-setInterval(correctStaleRunning, 30000);
+addInterval(correctStaleRunning, 30000);
 
 // app-server 进程死亡 → local 会话随之死亡(远程执行器的会话跑在各自 ssh 进程里,不受影响)
 zc.onDeath = () => {

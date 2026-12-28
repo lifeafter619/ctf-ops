@@ -223,6 +223,8 @@ async function qSubmit(f, b, start = false) {
     done = true;
     delete f._createdChallenge; delete f._submittedFields; f._fieldValues?.clear();
     f.querySelectorAll('[name=title],[name=desc],[name=hint],[name^=qf_]').forEach(i => i.value = '');
+    const lx = f.querySelector('.linux-selection');
+    if (lx) { lx._value = null; syncComposerLinux(b); }
     if (!start) toast('已保存：' + title, 'ok');
   } catch (e) {
     if (e.status === 404) { delete f._createdChallenge; delete f._submittedFields; toast('原题目已删除，附件已保留；请更换题名后重新录入', 'err'); }

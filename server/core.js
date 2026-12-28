@@ -41,6 +41,13 @@ const EMOJI_CHARS = '\\p{Extended_Pictographic}\\p{Emoji_Modifier}\\p{Regional_I
 const NOT_DECOR = new RegExp(`[^\\s\`*${EMOJI_CHARS}]`, 'u');
 const DECOR_WORDS = new RegExp(`^(?:[${EMOJI_CHARS}]+\\s+)+|(?:\\s+[${EMOJI_CHARS}]+)+$`, 'gu'); // 首尾用空白隔开的装饰
 const log =(...a) => console.log(new Date().toISOString().slice(11, 19), ...a);
+const bgIntervals = [];
+function addInterval(fn, ms) {
+  const id = setInterval(fn, ms);
+  id?.unref?.();
+  bgIntervals.push(id);
+  return id;
+}
 function logFailure(context, error) {
   console.error(`${context}: ${String(error.message || error).split(/\r?\n/)[0].slice(0, 240)}`);
   try {
@@ -201,6 +208,20 @@ const store = {
     };
     const savedConfig = readJson('config.json', {});
     this.config = Object.assign(defaultConfig(), savedConfig);
+    const rawLinux = this.config.linux && typeof this.config.linux === 'object' && !Array.isArray(this.config.linux) ? this.config.linux : {};
+    const linuxHostsList = Array.isArray(rawLinux.hosts) ? rawLinux.hosts.filter(h => h && typeof h.id === 'string') : [];
+    const validLinuxIds = new Set(linuxHostsList.map(h => h.id));
+    const cleanLinuxByBoard = {};
+    if (rawLinux.byBoard && typeof rawLinux.byBoard === 'object' && !Array.isArray(rawLinux.byBoard)) {
+      for (const [bid, ids] of Object.entries(rawLinux.byBoard)) {
+        if (Array.isArray(ids)) cleanLinuxByBoard[bid] = ids.filter(id => validLinuxIds.has(id));
+      }
+    }
+    this.config.linux = {
+      hosts: linuxHostsList,
+      defaults: Array.isArray(rawLinux.defaults) ? rawLinux.defaults.filter(id => validLinuxIds.has(id)) : [],
+      byBoard: cleanLinuxByBoard,
+    };
     if (process.env.CTF_OPS_ZCODE_CLI && savedConfig.zcodeCli !== process.env.CTF_OPS_ZCODE_CLI) {
       this.config.zcodeCli = process.env.CTF_OPS_ZCODE_CLI;
       if (!this._save('config.json', this.config)) throw new Error('无法保存启动器发现的 zcode 路径');
@@ -236,6 +257,13 @@ const store = {
       c.workspace ||= path.dirname(c.tasksRoot);
       // Existing local sessions are adopted by the native desktop; preserve history even before reconnecting.
       if (c.sessionId && c.nativeSession == null && ((!c.executor || c.executor === 'local') || c.remoteSession?.native)) c.nativeSession = true;
+      if (Array.isArray(c.linuxHostIds)) {
+        const kept = c.linuxHostIds.filter(id => validLinuxIds.has(id));
+        if (kept.length !== c.linuxHostIds.length) {
+          log('[linux] 启动时已忽略题目中失效的 Linux 主机 ID:', c.id);
+          c.linuxHostIds = kept;
+        }
+      }
       restoreWorkflow(c);
     }
     // 老数据回填执行器归属:未标或指向已删除执行器配置的统一回落 local(派发时会再校验)

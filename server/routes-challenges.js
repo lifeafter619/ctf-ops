@@ -5,20 +5,26 @@ const route = (method, pattern, handler) => routes.push({ method, pattern, handl
 
 // 页面 = console.html + 它引用的 web/ 样式与脚本,内联成一个文档。各文件 mtime 都没变就复用;
 // stat 失败(stamp 为 null)强制重读,页面缺失要报错而非静默空页
+const PAGE_CSP = "default-src 'self'; script-src 'self' 'unsafe-inline' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; worker-src 'self' blob:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
 let pageCache = { stamp: '', html: null };
+let uploadHashCache = { mtimeMs: -1, body: null };
 route('GET', /^\/$/, async (req, res) => {
   let stamp = null;
   try { stamp = pageFiles(ROOT).map(file => fs.statSync(file).mtimeMs).join(); } catch {}
   if (stamp === null || stamp !== pageCache.stamp || !pageCache.html) pageCache = { stamp, html: Buffer.from(renderPage(ROOT)) };
   res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store',
+    'Content-Security-Policy': PAGE_CSP,
     'X-Frame-Options': 'DENY',          // 防点击劫持:页面按钮有派发/删除等高危操作
     'Referrer-Policy': 'no-referrer' }); // 防令牌经引用头外泄
   res.end(pageCache.html);
 });
 route('GET', /^\/favicon\.ico$/, async (req, res) => { res.writeHead(204); res.end(); });
 route('GET', /^\/upload-hash\.js$/, (req, res) => {
+  const file = path.join(ROOT, 'upload-hash.js');
+  const mtimeMs = fs.statSync(file).mtimeMs;
+  if (uploadHashCache.mtimeMs !== mtimeMs || !uploadHashCache.body) uploadHashCache = { mtimeMs, body: fs.readFileSync(file) };
   res.writeHead(200, { 'Content-Type': 'text/javascript; charset=utf-8', 'Cache-Control': 'no-cache' });
-  res.end(fs.readFileSync(path.join(ROOT, 'upload-hash.js')));
+  res.end(req.method === 'HEAD' ? undefined : uploadHashCache.body);
 });
 
 route('GET', /^\/api\/stream$/, async (req, res, m, urlObj) => {
@@ -420,7 +426,7 @@ route('PUT', /^\/api\/challenges\/(c_[0-9a-f]+)$/, async (req, res, m) => {
     // 题名没变就不动目录(目录可能带着建题时加的 (2));变了则目录跟着改,撞名同样自动加序号
     const newDir = title === c.title ? c.dir : uniqueDir(sanitizeTitle(title), taskRoot(c), c);
     if (newDir !== c.dir) {
-      if (turnActive(c) || hasPendingUploads(c) || artifactPulls.has(c.id)) throw httpError(409, '回合、上传或产物回收进行中，请结束后改名');
+      if (turnActive(c) || c.status === 'queued' || hasPendingUploads(c) || artifactPulls.has(c.id)) throw httpError(409, '回合、排队、上传或产物回收进行中，请结束后改名');
       const newPath = path.join(taskRoot(c), newDir);
       const exists = fs.existsSync(challengeDir(c));
       if (exists) checkedTaskDir(c);
@@ -471,9 +477,19 @@ route('PUT', /^\/api\/challenges\/(c_[0-9a-f]+)$/, async (req, res, m) => {
 // 分块边界不切坏多字节字符;limit 下限 4 字节保证读取始终前进,调用方不会空转
 route('GET', /^\/api\/challenges\/(c_[0-9a-f]+)\/output$/, (req, res, m, urlObj) => {
   const c = challengeById(m[1]); if (!c) throw httpError(404, '题目不存在');
-  const limit = Math.min(200000, Math.max(4, Math.trunc(Number(urlObj.searchParams.get('limit'))) || 20000));
+  const limitParam = urlObj.searchParams.get('limit');
+  let rawLimit = 20000;
+  if (limitParam !== null) {
+    rawLimit = Number(limitParam);
+    if (!/^\d+$/.test(limitParam) || !Number.isSafeInteger(rawLimit) || rawLimit < 1) throw httpError(400, 'limit 需为正整数');
+  }
+  const limit = Math.min(200000, Math.max(4, rawLimit));
   const offsetParam = urlObj.searchParams.get('offset');
-  const rawOffset = offsetParam === null ? -limit : Math.trunc(Number(offsetParam)) || 0;
+  let rawOffset = -limit;
+  if (offsetParam !== null) {
+    rawOffset = Number(offsetParam);
+    if (!/^-?\d+$/.test(offsetParam) || !Number.isSafeInteger(rawOffset)) throw httpError(400, 'offset 需为安全整数');
+  }
   let file;
   try { file = checkedTaskFile(c, sessionLogPath(c)); }
   catch (e) { if (e.status === 404) return json(res, 200, { size: 0, offset: 0, next: 0, text: '', eof: true }); throw e; }
@@ -548,8 +564,12 @@ route('POST', /^\/api\/wp-(export|preview)$/, async (req, res, m) => {
   if (preview) return json(res, 200, { ok: true, ...result });
   if (result.exported.length && !store._save(filename, history))
     throw httpError(507, `WP 已写入 ${result.dir}，但导出记录保存失败，请勿重复提交`);
-  if (body.open === true && result.exported.length && process.platform === 'win32')
-    runProcess(path.join(path.dirname(SYSTEM32), 'explorer.exe'), [result.dir]);
+  if (body.open === true && result.exported.length && process.platform === 'win32') {
+    try {
+      const child = spawn(path.join(path.dirname(SYSTEM32), 'explorer.exe'), [result.dir], { detached: true, stdio: 'ignore' });
+      child.on('error', () => {}); child.unref();
+    } catch {}
+  }
   json(res, 200, { ok: true, ...result, unsolved: picked.length - solved.length });
 });
 

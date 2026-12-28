@@ -35,7 +35,7 @@ function matchCustomFlags(source, text, trimmed = false) {
     return [];
   } finally {
     context.source = ''; context.text = '';
-    flagRegexRelease.runInContext(context); // Release V8's legacy last-match input as well.
+    if (flagRegexContext === context) try { flagRegexRelease.runInContext(context); } catch {} // Release V8's legacy last-match input as well.
   }
 }
 const sessions = new Map(); // sessionId → {challengeId, rb, flagwin, turnOpen, seenEventAt, _lastEnd}
