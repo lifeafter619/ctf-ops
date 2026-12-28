@@ -4,6 +4,8 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const CHUNK_SIZE = 8 * 1024 * 1024;
+// Small files verify inline (keeping finish() synchronous for callers); larger ones stream so completion never blocks.
+const SYNC_VERIFY_LIMIT = 16 * 1024 * 1024;
 const error = (status, message) => Object.assign(new Error(message), { status });
 const digest = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
 function regular(file) {
@@ -15,6 +17,40 @@ function signature(file) {
   const s = regular(file);
   return s ? [s.size, s.mtimeMs, s.ctimeMs, s.ino].join(':') : '';
 }
+// Verifies stored bytes against the uploaded chunk manifest regardless of read boundaries (chunks count by byte position).
+function chunkVerifier(s) {
+  let index = 0, chunkHash = crypto.createHash('sha256'), bytes = 0;
+  return {
+    update(data) {
+      for (let start = 0; start < data.length;) {
+        const length = Math.min(data.length - start, CHUNK_SIZE - bytes % CHUNK_SIZE);
+        chunkHash.update(data.subarray(start, start + length));
+        start += length; bytes += length;
+        if (bytes % CHUNK_SIZE === 0 || bytes === s.size) {
+          if (chunkHash.digest('hex') !== s.hashes[index++]) throw error(422, 'Stored upload checksum mismatch');
+          chunkHash = crypto.createHash('sha256');
+        }
+      }
+    },
+    end() {
+      if (bytes !== s.size || index !== s.hashes.length) throw error(422, 'Stored upload incomplete during checksum verification');
+    },
+  };
+}
+function verifyFileSync(file, s) {
+  const verify = chunkVerifier(s), fd = fs.openSync(file, 'r');
+  try {
+    const buffer = Buffer.allocUnsafe(Math.min(CHUNK_SIZE, 1024 * 1024));
+    let count;
+    while ((count = fs.readSync(fd, buffer, 0, buffer.length, null)) > 0) verify.update(buffer.subarray(0, count));
+  } finally { fs.closeSync(fd); }
+  verify.end();
+}
+async function verifyFile(file, s) {
+  const verify = chunkVerifier(s);
+  for await (const data of fs.createReadStream(file, { highWaterMark: 1024 * 1024 })) verify.update(data);
+  verify.end();
+}
 class UploadStore {
   constructor(root, active = () => false) { this.root = root; this.active = active; this.sessions = null; this.busy = new Set(); }
   load() {
@@ -24,14 +60,19 @@ class UploadStore {
     const sessions = new Map();
     for (const name of fs.readdirSync(this.root)) {
       if (!/^[a-f0-9]{64}\.json$/.test(name)) continue;
-      const file = path.join(this.root, name); regular(file);
-      const s = JSON.parse(fs.readFileSync(file, 'utf8'));
-      if (s.id + '.json' !== name || !/^c_[a-z0-9_]+$/.test(s.owner) || !path.isAbsolute(s.dir)) throw error(500, 'Invalid saved upload');
-      // Older clients could persist a digest wrapped in a singleton array.
-      if (Array.isArray(s.hashes) && s.hashes.some(Array.isArray)) s.hashes = s.hashes.map(h => Array.isArray(h) ? String(h) : h);
-      this.validate(s, Number.MAX_SAFE_INTEGER);
-      if (!Number.isSafeInteger(s.offset) || s.offset < 0 || s.offset > s.size || (s.offset !== s.size && s.offset % CHUNK_SIZE)) throw error(500, 'Invalid upload offset');
-      sessions.set(s.id, s);
+      try {
+        const file = path.join(this.root, name); regular(file);
+        const s = JSON.parse(fs.readFileSync(file, 'utf8'));
+        if (!s || typeof s !== 'object' || s.id + '.json' !== name || !/^c_[a-z0-9_]+$/.test(s.owner) || !path.isAbsolute(s.dir)) throw error(500, 'Invalid saved upload');
+        // Older clients could persist a digest wrapped in a singleton array.
+        if (Array.isArray(s.hashes) && s.hashes.some(Array.isArray)) s.hashes = s.hashes.map(h => Array.isArray(h) ? String(h) : h);
+        this.validate(s, Number.MAX_SAFE_INTEGER);
+        if (!Number.isSafeInteger(s.offset) || s.offset < 0 || s.offset > s.size || (s.offset !== s.size && s.offset % CHUNK_SIZE)) throw error(500, 'Invalid upload offset');
+        sessions.set(s.id, s);
+      } catch (e) {
+        // Keep the unreadable receipt on disk for inspection; one corrupt file must not disable every upload.
+        console.error('[upload] 忽略损坏的上传凭据 ' + name + ': ' + (e.message || e));
+      }
     }
     this.sessions = sessions;
   }
@@ -140,22 +181,12 @@ class UploadStore {
       const stat = regular(source);
       if (!stat || stat.size !== s.size) throw error(409, 'Upload bytes missing; cancel and reselect file');
       const before = signature(source);
-      const hash = fullHash && crypto.createHash('sha256');
-      let index = 0, chunkHash = crypto.createHash('sha256'), bytes = 0;
+      const hash = fullHash && crypto.createHash('sha256'), verify = chunkVerifier(s);
       for await (const data of fs.createReadStream(source, { highWaterMark: 1024 * 1024 })) {
         if (hash) hash.update(data);
-        for (let start = 0; start < data.length;) {
-          const length = Math.min(data.length - start, CHUNK_SIZE - bytes % CHUNK_SIZE);
-          chunkHash.update(data.subarray(start, start + length));
-          start += length;
-          bytes += length;
-          if (bytes % CHUNK_SIZE === 0 || bytes === s.size) {
-            if (chunkHash.digest('hex') !== s.hashes[index++]) throw error(422, 'Stored upload checksum mismatch');
-            chunkHash = crypto.createHash('sha256');
-          }
-        }
+        verify.update(data);
       }
-      if (bytes !== s.size || index !== s.hashes.length) throw error(422, 'Stored upload incomplete during checksum verification');
+      verify.end();
       if (before !== signature(source)) throw error(409, 'Upload file changed during verification');
       // Persist the identity before rename so a lost response or crash can recover from final bytes.
       if (hash) { s.sha256 = hash.digest('hex'); this.persist(s); }
@@ -165,10 +196,44 @@ class UploadStore {
       return s;
     });
   }
+  // Content is verified, not only the metadata signature: a same-size overwrite inside one filesystem clock tick keeps
+  // size/mtime/ctime/ino identical on coarse-timestamp filesystems. A changed file resets the receipt to zero bytes so a
+  // retry must re-upload instead of blessing the replacement.
   finish(s) {
-    if (s.signature !== signature(path.join(s.dir, s.name))) throw error(409, 'Upload file changed during synchronization; reselect it to resume');
+    if (s.size <= SYNC_VERIFY_LIMIT) {
+      if (this.busy.has(s.id)) throw error(409, 'Upload operation already in progress');
+      this.busy.add(s.id);
+      try {
+        const file = path.join(s.dir, s.name), before = signature(file);
+        if (!s.signature || before !== s.signature) throw this.changedDuringSync(s);
+        try { verifyFileSync(file, s); }
+        catch (e) { if (e.status === 422) throw this.changedDuringSync(s); throw e; }
+        if (signature(file) !== before) throw this.changedDuringSync(s);
+        this.complete(s);
+      } finally { this.busy.delete(s.id); }
+      return;
+    }
+    return this.run(s, async () => {
+      const file = path.join(s.dir, s.name), before = signature(file);
+      if (!s.signature || before !== s.signature) throw this.changedDuringSync(s);
+      try { await verifyFile(file, s); }
+      catch (e) { if (e.status === 422) throw this.changedDuringSync(s); throw e; }
+      if (signature(file) !== before) throw this.changedDuringSync(s);
+      this.complete(s);
+    });
+  }
+  complete(s) {
     s.done = true;
     try { this.persist(s); } catch (e) { delete s.done; throw e; }
+  }
+  changedDuringSync(s) {
+    try {
+      const part = this.part(s);
+      if (regular(part)) fs.truncateSync(part, 0); else fs.closeSync(fs.openSync(part, 'wx'));
+      s.offset = 0; delete s.sha256; delete s.signature;
+      this.persist(s);
+    } catch {}
+    return error(409, 'Upload file changed during synchronization; reselect it to resume');
   }
   deferCancel(s, cleanup) {
     // Remote cleanup has its own durable backlog. Never evict an unprocessed remote deletion.

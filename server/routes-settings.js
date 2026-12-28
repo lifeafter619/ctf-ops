@@ -63,6 +63,7 @@ route('PUT', /^\/api\/boards\/([a-z0-9_]+)$/, async (req, res, m) => {
     store.boards = others.map((x, i) => (x.order = i + 1, x));
   }
   saveBoards(); sseSend({ type: 'refresh' });
+  if (body.slots !== undefined) pump(); // 提高/清空板块槽位后立即从队列放行
   json(res, 200, { ok: true, board: b });
 });
 route('DELETE', /^\/api\/boards\/([a-z0-9_]+)$/, async (req, res, m) => {

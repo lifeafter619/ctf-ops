@@ -182,15 +182,24 @@ function validateExecutors(list) {
   }
   return out;
 }
+// 板块级并发:board.slots 为 0/未设时不单独限制;>0 时该板块同时运行的题数不超过它(执行器上限仍同时生效)
+const boardSlotsOf = c => {
+  const n = Number(boardById(c.boardId)?.slots);
+  return Number.isInteger(n) && n > 0 ? n : 0;
+};
 // 并发闸按执行器分池:一台远程服务器满载不影响本机与其他服务器出队
 const runningCount = exId => store.challenges.filter(c => executorIdOf(c) === exId && turnActive(c) && !isAntigravityHistory(c)).length;
-const poolFull = c => runningCount(executorIdOf(c)) >= slotsOf(c);
+const runningInBoard = boardId => store.challenges.filter(c => c.boardId === boardId && turnActive(c) && !isAntigravityHistory(c)).length;
+const boardFull = c => { const slots = boardSlotsOf(c); return slots > 0 && runningInBoard(c.boardId) >= slots; };
+const poolFull = c => runningCount(executorIdOf(c)) >= slotsOf(c) || boardFull(c);
 const queuedReturnStatus = c => c.queuedFrom || (c.sessionId ? idleStatus(c) : 'draft');
 
 function enqueue(c) {
   c.queuedFrom = c.status; // A cancelled or failed redispatch returns to its existing session state.
   c.status = 'queued';
-  addTimeline(c, 'queued', `并发已满(${slotsOf(c)}@${executorIdOf(c)})`);
+  addTimeline(c, 'queued', boardFull(c)
+    ? `板块并发已满(${boardSlotsOf(c)}@${boardById(c.boardId)?.name || c.boardId})`
+    : `并发已满(${slotsOf(c)}@${executorIdOf(c)})`);
   queue.push(c.id);
   sseSend({ type: 'status', challengeId: c.id, data: 'queued' });
   mirrorMeta(c);
@@ -205,10 +214,13 @@ function pump() {
   // Operator-approved continuations that found the pool full take freed slots before new dispatches.
   for (const id of [...slotWaiters]) { slotWaiters.delete(id); const c = challengeById(id); if (c) autoWriteup(c); }
   if (!queue.length) return;
-  const byId = new Map(), active = new Map();
+  const byId = new Map(), active = new Map(), activeBoards = new Map();
   for (const c of managedChallenges()) {
     byId.set(c.id, c);
-    if (turnActive(c)) { const id = executorIdOf(c); active.set(id, (active.get(id) || 0) + 1); }
+    if (turnActive(c)) {
+      const id = executorIdOf(c); active.set(id, (active.get(id) || 0) + 1);
+      activeBoards.set(c.boardId, (activeBoards.get(c.boardId) || 0) + 1);
+    }
   }
   const desktopBusy = zc.desktop && now() < desktopBusyUntil;
   // 队列可能混多个执行器:local 引擎不在时只跳过 local 项,远程项照常出队
@@ -227,6 +239,8 @@ function pump() {
     if (remoteEx && ['unauthenticated', 'missing'].includes(remoteEx.engineStatus[remoteEx.engineOf(c)])) continue;
     if (starting.has(id)) continue; // Keep initialization entries in FIFO order until creation succeeds.
     if ((active.get(exId) || 0) >= slotsOf(c)) continue;
+    const boardSlots = boardSlotsOf(c);
+    if (boardSlots && (activeBoards.get(c.boardId) || 0) >= boardSlots) continue;
     startSession(c).catch(e => {
       // BUSY keeps the card queued and retries shortly; reporting each refusal would only flood the page.
       if (e?.code !== 'BUSY' && c.status !== 'queued') {
@@ -235,7 +249,10 @@ function pump() {
       }
     });
     // Initialization reserves synchronously; a synchronous failure has already released its slot.
-    if (turnActive(c)) active.set(exId, (active.get(exId) || 0) + 1);
+    if (turnActive(c)) {
+      active.set(exId, (active.get(exId) || 0) + 1);
+      activeBoards.set(c.boardId, (activeBoards.get(c.boardId) || 0) + 1);
+    }
   }
   } finally { pumping = false; }
 }

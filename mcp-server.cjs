@@ -10,7 +10,10 @@
  * 只有重置令牌和「一键导入 MCP」不开放:前者会让操作员的浏览器全部掉线,后者只对页面所在机器有意义。
  */
 const fs = require('node:fs');
+const http = require('node:http');
+const https = require('node:https');
 const path = require('node:path');
+const { Readable } = require('node:stream');
 const dns = require('node:dns').promises;
 const net = require('node:net');
 const { clipText, sanitizeFileName } = require('./attachment-name.cjs');
@@ -148,8 +151,12 @@ const checkHeaders = headers => {
 };
 function classifyIp(address) {
   let ip = String(address || '').toLowerCase();
-  const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(ip);
+  const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(ip), mappedHex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(ip);
   if (mapped) ip = mapped[1];
+  else if (mappedHex) {
+    const high = Number.parseInt(mappedHex[1], 16), low = Number.parseInt(mappedHex[2], 16);
+    ip = `${high >> 8}.${high & 255}.${low >> 8}.${low & 255}`;
+  }
   if (net.isIPv4(ip)) {
     const [a, b] = ip.split('.').map(Number);
     if (a === 127) return 'loopback';
@@ -167,14 +174,16 @@ async function validateDownloadUrl(rawUrl, allowLoopback, blockedLoopbackPorts) 
   let parsed;
   try { parsed = new URL(rawUrl); } catch { throw new Error('附件链接格式非法：' + rawUrl); }
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') throw new Error('附件链接仅支持 http(s)：' + rawUrl);
+  if (parsed.username || parsed.password) throw new Error('附件链接不能包含用户名或密码：' + rawUrl);
   const host = parsed.hostname.replace(/^\[|\]$/g, '');
   const port = Number(parsed.port || (parsed.protocol === 'https:' ? 443 : 80));
   let addresses;
-  if (net.isIP(host)) addresses = [{ address: host }];
+  if (net.isIP(host)) addresses = [{ address: host, family: net.isIP(host) }];
   else {
     try { addresses = await dns.lookup(host, { all: true }); }
     catch (error) { throw new Error(`附件域名解析失败 ${rawUrl}：${error.message}`); }
   }
+  if (!addresses.length) throw new Error(`附件域名没有解析地址：${rawUrl}`);
   let hasLoopback = false;
   for (const { address } of addresses) {
     const kind = classifyIp(address);
@@ -187,7 +196,26 @@ async function validateDownloadUrl(rawUrl, allowLoopback, blockedLoopbackPorts) 
     if (blockedLoopbackPorts.has(port))
       throw new Error(`拒绝访问本机敏感端口 ${port}：${rawUrl}`);
   }
-  return { parsed, isLoopback: hasLoopback };
+  return { parsed, isLoopback: hasLoopback, addresses };
+}
+function downloadRequest(url, headers, addresses) {
+  return new Promise((resolve, reject) => {
+    const transport = url.protocol === 'https:' ? https : http;
+    const request = transport.request(url, { headers, signal: AbortSignal.timeout(600000), autoSelectFamily: true,
+      // Use the validated addresses for the connection so a second DNS answer cannot bypass the checks above.
+      lookup(host, options, callback) {
+        if (typeof options === 'function') { callback = options; options = {}; }
+        const matches = addresses.filter(answer => !options.family || answer.family === options.family);
+        if (!matches.length) { const error = new Error(`No address for ${host}`); error.code = 'ENOTFOUND'; return callback(error); }
+        return options.all ? callback(null, matches) : callback(null, matches[0].address, matches[0].family);
+      } }, incoming => {
+      const status = incoming.statusCode || 0;
+      const entries = Object.entries(incoming.headers).flatMap(([name, value]) => Array.isArray(value)
+        ? value.map(item => [name, item]) : value === undefined ? [] : [[name, value]]);
+      resolve({ status, ok: status >= 200 && status < 300, headers: new Headers(entries), body: Readable.toWeb(incoming) });
+    });
+    request.on('error', reject); request.end();
+  });
 }
 async function download(url, headers, maxBytes) {
   let consolePort = 7891;
@@ -198,16 +226,17 @@ async function download(url, headers, maxBytes) {
   const blockedLoopbackPorts = new Set([9231, consolePort]);
   const initial = await validateDownloadUrl(url, true, blockedLoopbackPorts);
   const initialOrigin = initial.parsed.origin;
-  let current = initial.parsed, response;
+  let current = initial.parsed, addresses = initial.addresses, response;
   for (let hops = 0; ; hops++) {
     const sameOrigin = current.origin === initialOrigin;
-    try { response = await fetch(current.href, { headers: sameOrigin ? headers : {}, redirect: 'manual', signal: AbortSignal.timeout(600000) }); }
+    try { response = await downloadRequest(current, sameOrigin ? headers : {}, addresses); }
     catch (error) { throw new Error(`附件下载失败 ${current.href}：${error.cause?.message || error.message}`); }
     if (response.status >= 300 && response.status < 400 && response.headers.get('location')) {
       response.body?.cancel?.().catch(() => {});
       if (hops >= 5) throw new Error(`附件下载重定向次数过多：${url}`);
       const nextUrl = new URL(response.headers.get('location'), current).href;
-      current = (await validateDownloadUrl(nextUrl, initial.isLoopback, blockedLoopbackPorts)).parsed;
+      const next = await validateDownloadUrl(nextUrl, initial.isLoopback, blockedLoopbackPorts);
+      current = next.parsed; addresses = next.addresses;
       continue;
     }
     break;

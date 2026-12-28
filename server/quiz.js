@@ -223,6 +223,7 @@ async function quizAskDesktop(model, text, images, cancel) {
   try {
     if (cancel?.aborted) throw Object.assign(new Error('题目已删除，作答已取消'), { name: 'AbortError' });
     await call('session/subscribe', { sessionId: sid, deliveryKind: 'desktop-continuous' }, 15000);
+    if (cancel?.aborted) throw Object.assign(new Error('题目已删除，作答已取消'), { name: 'AbortError' });
     await call('session/send', { sessionId: sid, content: QUIZ_PROMPT + '\n不要使用任何工具，直接作答。\n\n题目：\n' + (text || '见附图。'),
       // 字段名以 zcode 自己的写法为准(kind / filename / mimeType / localPath):session/send 只认这一种,
       // 写成 { type, path } 会被整条丢掉且不报错,模型只收到「见附图」三个字
@@ -243,12 +244,17 @@ async function quizAskDesktop(model, text, images, cancel) {
     })().catch(() => {});
   }
 }
-async function quizRun(item) {
-  const started = now();
+function quizStart(item) {
   const controller = typeof AbortController === 'function' ? new AbortController() : null;
-  const cancel = { aborted: false, onAbort: null, abort() { this.aborted = true; controller?.abort(); this.onAbort?.(); } };
+  const cancel = { aborted: false, onAbort: null, signal: controller?.signal,
+    abort() { this.aborted = true; controller?.abort(); this.onAbort?.(); } };
   quizRunning.set(item.id, cancel);
+  return cancel;
+}
+async function quizRun(item, cancel) {
+  const started = now();
   try {
+    if (cancel.aborted) return;
     const channel = (await quizChannels()).find(value => value.providerId === item.model.providerId), spec = channel?.models.find(entry => entry.id === item.model.modelId);
     if (!spec) throw new Error('所选渠道或模型已不可用，请重新选择模型');
     if (cancel.aborted) return;
@@ -257,7 +263,7 @@ async function quizRun(item) {
       ? await quizAskDesktop(item.model, item.text, item.images.map((image, index) => ({ file: files[index], type: image.type })), cancel)
       : await quizAsk(channel, item.model.modelId, quizLevelParams(spec.map, item.model.reasoningLevel), item.text,
         await Promise.all(item.images.map(async (image, index) => ({ type: image.type, data: (await fs.promises.readFile(files[index])).toString('base64') }))),
-        controller?.signal);
+        cancel.signal);
     item.answers = parseQuizAnswers(item.reply); item.status = 'done'; item.error = '';
   } catch (error) {
     if (cancel.aborted) return;
@@ -271,13 +277,16 @@ async function quizRun(item) {
   quizSave(); sseSend({ type: 'quiz', item });
 }
 // 只登记为作答中(选不出模型就抛错);真正作答由调用方接着调 quizRun
-async function quizBegin(item) {
-  const model = quizModel(await quizChannels());
+async function quizBegin(item, cancel) {
+  const channels = await quizChannels();
+  if (cancel.aborted) return false;
+  const model = quizModel(channels);
   if (!model) throw httpError(503, quizDemo() ? '演示模式需要可直连的默认模型，请在设置中选择带 API Key 的渠道。'
     : '没有可用的模型渠道：请连接 zcode 桌面（Start Plan 等账号渠道经它作答），或在 zcode 里添加带 API Key 的渠道');
   // rev:页面据此丢弃晚到的旧快照(发题的 HTTP 应答可能比「已失败」的 SSE 事件晚到)
   Object.assign(item, { model, status: 'running', reply: '', answers: [], error: '', ms: 0, rev: (item.rev || 0) + 1 });
   quizSave(); sseSend({ type: 'quiz', item });
+  return true;
 }
 
 // --- 路由 ---
@@ -317,9 +326,18 @@ route('POST', /^\/api\/quiz$/, async (req, res, m, urlObj) => {
     });
   } catch (error) { quizRemove(item, true); throw error; } // 写到一半失败(磁盘满):已写的截图一并清掉
   quizStore().items.push(item);
-  try { await quizBegin(item); }
-  catch (error) { quizRemove(item, true); throw error; }
-  const done = quizRun(item);
+  const cancel = quizStart(item);
+  try {
+    if (!await quizBegin(item, cancel)) {
+      if (quizRunning.get(item.id) === cancel) quizRunning.delete(item.id);
+      json(res, 200, { ok: true, removed: item.id }); return;
+    }
+  }
+  catch (error) {
+    if (quizRunning.get(item.id) === cancel) quizRunning.delete(item.id);
+    quizRemove(item, true); throw error;
+  }
+  const done = quizRun(item, cancel);
   if (body.wait === true) await done; // MCP 等整段答案;页面不等,靠 SSE 回显
   json(res, 200, { ok: true, item });
 });
@@ -340,8 +358,18 @@ route('POST', /^\/api\/quiz\/(q_[0-9a-f]+)\/retry$/, async (req, res, m) => {
   if (quizRunning.size >= QUIZ_MAX_CONCURRENT) throw httpError(429, `同时作答的理论题已达上限（${QUIZ_MAX_CONCURRENT}），请稍后再试`);
   // 先占位再等桌面:否则两个并发的重试都能通过上面的检查,同一题跑两次模型
   const prior = item.status; item.status = 'running';
-  try { await quizBegin(item); } catch (error) { item.status = prior; throw error; }
-  quizRun(item);
+  const cancel = quizStart(item);
+  try {
+    if (!await quizBegin(item, cancel)) {
+      if (quizRunning.get(item.id) === cancel) quizRunning.delete(item.id);
+      json(res, 200, { ok: true, removed: item.id }); return;
+    }
+  }
+  catch (error) {
+    if (quizRunning.get(item.id) === cancel) quizRunning.delete(item.id);
+    item.status = prior; throw error;
+  }
+  quizRun(item, cancel);
   json(res, 200, { ok: true, item });
 });
 route('DELETE', /^\/api\/quiz\/(q_[0-9a-f]+)$/, async (req, res, m) => {

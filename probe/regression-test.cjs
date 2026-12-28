@@ -1659,6 +1659,58 @@ test('a large queue respects all slots and FIFO across repeated pump calls', asy
   assert.equal(tasks[16].sessionId, 'sess_pressure_16');
 });
 
+test('board slots cap concurrent challenges in that board without blocking other boards', async t => {
+  const app = harness(t), gate = deferred(), created = [];
+  app.store.config.maxConcurrent = 4;
+  app.store.boards.find(b => b.id === 'web').slots = 2;
+  const web = Array.from({ length: 4 }, (_, i) => app.add('board-slots-web-' + i));
+  const misc = app.add('board-slots-misc'); misc.boardId = 'misc';
+  for (const c of [...web, misc]) { c.status = 'queued'; app.queue.push(c.id); }
+  app.zc.req = async method => {
+    if (method === 'session/create') {
+      const sid = 'sess_board_slot_' + created.length; created.push(sid);
+      await gate.promise; return { result: { session: { sessionId: sid } } };
+    }
+    return { result: {} };
+  };
+  app.pump();
+  assert.equal(created.length, 3, 'two web challenges and one misc challenge start; the executor pool has room for four');
+  gate.resolve(); await tick();
+  assert.deepEqual(web.map(c => c.status), ['running', 'running', 'queued', 'queued']);
+  assert.equal(misc.status, 'running', 'the web slot limit does not hold back other boards');
+  assert.deepEqual([...app.queue], [web[2].id, web[3].id]);
+  app.turnCompleted(web[0]); await tick();
+  assert.deepEqual(web.map(c => c.status), ['idle', 'running', 'running', 'queued'], 'a finished web turn frees its slot for the next queued web card');
+  assert.deepEqual([...app.queue], [web[3].id]);
+});
+
+test('board slots gate dispatch and follow-ups and take effect immediately when changed', async t => {
+  const app = harness(t);
+  app.store.config.maxConcurrent = 4;
+  assert.equal((await api(app, 'PUT', '/api/boards/web', { slots: 1 })).status, 200);
+  assert.equal(app.store.boards.find(b => b.id === 'web').slots, 1);
+  const one = app.add('board-gate-one'), two = app.add('board-gate-two');
+  const misc = app.add('board-gate-misc'); misc.boardId = 'misc';
+  await app.dispatchChallenge(one, true);
+  assert.equal(one.status, 'running');
+  const queued = await app.dispatchChallenge(two, true);
+  assert.deepEqual([queued.queued, two.status], [true, 'queued']);
+  assert.ok(two.timeline.some(e => e.event === 'queued' && /板块并发已满/.test(e.note)));
+  assert.equal((await app.dispatchChallenge(misc, true)).ok, true, 'another board is unaffected by the web limit');
+  const idle = app.add('board-gate-idle');
+  Object.assign(idle, { sessionId: 'sess_board_gate_idle', status: 'idle' });
+  await assert.rejects(app.feedChallenge(idle, 'followup'), e => e.status === 429);
+  // Raising the limit through the board settings immediately drains the queue.
+  assert.equal((await api(app, 'PUT', '/api/boards/web', { slots: 4 })).status, 200);
+  for (let i = 0; i < 6; i++) await tick();
+  assert.deepEqual([two.status, app.queue.includes(two.id)], ['running', false]);
+  // Setting slots back to 0 removes the board-level limit entirely.
+  assert.equal((await api(app, 'PUT', '/api/boards/web', { slots: 0 })).status, 200);
+  const third = app.add('board-gate-three');
+  assert.equal((await app.dispatchChallenge(third, true)).ok, true);
+  assert.equal(third.status, 'running');
+});
+
 test('concurrent continuations obey the executor limit and rejected input remains unsent', async t => {
   const app = harness(t), tasks = Array.from({ length: 20 }, (_, i) => app.add('feed-limit-' + i));
   for (const c of tasks) { await app.dispatchChallenge(c, true); app.turnCompleted(c); }
@@ -7266,6 +7318,98 @@ test('account channels such as Start Plan answer theory questions through the zc
   await new Promise(resolve => setTimeout(resolve, 100));
   const retried = (await api(app, 'GET', '/api/quiz')).body.items.find(q => q.id === refused.id);
   assert.deepEqual([retried.status, retried.answers[0].kind, retried.model.reasoningLevel], ['done', '判断', 'max'], 'once the desktop is back the same question answers');
+});
+
+test('theory-question concurrency slots cover model lookup for creates and retries', async t => {
+  const app = harness(t), view = { providers: [{ providerId: 'account:test', models: [{ modelId: 'model' }] }] };
+  app.store.config.zcodeCli = path.join(app.root, 'zcode', 'test', 'zcode.cjs');
+  let gate = null, heldLookups = 0, nextSession = 0;
+  const event = (sessionId, type, payload = {}) => app.zc.notifyHandler({ method: 'session/event', params: { sessionId, type, payload } });
+  const desktop = { socket: new EventTarget(), forget: async () => {},
+    models: async () => { if (gate) { heldLookups++; return gate.promise; } return { result: view }; },
+    request: async (method, params) => {
+      if (method === 'session/create') return { result: { session: { sessionId: 'quiz_' + (++nextSession) } } };
+      if (method === 'session/send') setImmediate(() => {
+        event(params.sessionId, 'model.streaming', { kind: 'text_delta', delta: '答案：A' });
+        event(params.sessionId, 'turn.completed');
+      });
+      return { result: {} };
+    } };
+  app.zc.desktop = desktop;
+
+  async function holdSeven(request) {
+    const release = deferred(); gate = release; heldLookups = 0;
+    let settled = 0;
+    const pending = Array.from({ length: 7 }, (_, i) => request(i).then(response => { settled++; return response; }));
+    await new Promise(resolve => {
+      const timeout = setTimeout(resolve, 2000);
+      const check = () => {
+        if (heldLookups >= 7 || settled) { clearTimeout(timeout); resolve(); }
+        else setImmediate(check);
+      };
+      check();
+    });
+    const held = heldLookups;
+    gate = null; release.resolve({ result: view });
+    const responses = await Promise.all(pending);
+    assert.equal(held, 6, 'the seventh request must be refused while six model lookups are pending');
+    assert.equal(responses.filter(response => response.status === 429).length, 1);
+    assert.equal(responses.filter(response => response.status === 200).length, 6);
+    return responses;
+  }
+
+  const created = await holdSeven(i => api(app, 'POST', '/api/quiz', { text: 'question ' + i, wait: true }));
+  const ids = created.filter(response => response.status === 200).map(response => response.body.item.id);
+  const extra = await api(app, 'POST', '/api/quiz', { text: 'extra question', wait: true });
+  assert.equal(extra.status, 200);
+  ids.push(extra.body.item.id);
+  await holdSeven(i => api(app, 'POST', `/api/quiz/${ids[i]}/retry`, {}));
+  for (let i = 0; i < 100 && app.store.quiz.items.some(item => item.status === 'running'); i++)
+    await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(JSON.parse(JSON.stringify(app.store.quiz.items.map(item => [item.status, item.error]))), Array(7).fill(['done', '']));
+});
+
+test('deleting a theory question during desktop subscribe prevents the model send', async t => {
+  const app = harness(t), subscribed = deferred(), releaseSubscribe = deferred();
+  const view = { providers: [{ providerId: 'account:test', models: [{ modelId: 'model' }] }] };
+  app.store.config.zcodeCli = path.join(app.root, 'zcode', 'test', 'zcode.cjs');
+  let sends = 0;
+  app.zc.desktop = { socket: new EventTarget(), models: async () => ({ result: view }), forget: async () => {},
+    request: async method => {
+      if (method === 'session/create') return { result: { session: { sessionId: 'quiz_cancel' } } };
+      if (method === 'session/subscribe') { subscribed.resolve(); return releaseSubscribe.promise; }
+      if (method === 'session/send') sends++;
+      return { result: {} };
+    } };
+  const created = await api(app, 'POST', '/api/quiz', { text: 'question' });
+  const id = created.body.item.id;
+  await subscribed.promise;
+  assert.equal((await api(app, 'DELETE', `/api/quiz/${id}`)).status, 200);
+  releaseSubscribe.resolve({ result: {} });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(sends, 0, 'a deleted question must not start after subscribe finishes');
+});
+
+test('deleting a theory question during model lookup does not return it as active', async t => {
+  const app = harness(t), started = deferred(), release = deferred();
+  const view = { providers: [{ providerId: 'account:test', models: [{ modelId: 'model' }] }] };
+  app.store.config.zcodeCli = path.join(app.root, 'zcode', 'test', 'zcode.cjs');
+  let creates = 0;
+  app.zc.desktop = { socket: new EventTarget(), forget: async () => {},
+    models: async () => { started.resolve(); return release.promise; },
+    request: async method => {
+      if (method === 'session/create') creates++;
+      return { result: { session: { sessionId: 'quiz_lookup' } } };
+    } };
+  const creating = api(app, 'POST', '/api/quiz', { text: 'question' });
+  await started.promise;
+  const id = app.store.quiz.items[0].id;
+  assert.equal((await api(app, 'DELETE', `/api/quiz/${id}`)).status, 200);
+  release.resolve({ result: view });
+  const response = await creating;
+  assert.equal(response.body.removed, id, JSON.stringify(response));
+  assert.equal(creates, 0);
+  assert.equal(app.store.quiz.items.length, 0);
 });
 
 /* ---- 2026-11 奇安信杯实战复盘修复(决赛-ColdChain 静默卡死 / remote 收尾 writeup 落空 / 占位符候选等) ---- */
